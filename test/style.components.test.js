@@ -271,11 +271,11 @@ describe('侧栏', () => {
     noOld('left-sidebar-handle');
   });
 
-  it('.sidebar-panel：分组卡片底 surface.group（白 6%），边框 border.subtle，顶部内高光 shadow.highlight', () => {
+  it('.sidebar-panel：分组卡片底 surface.group（白 6%），边框 border.subtle，无阴影', () => {
     const panel = mount('.sidebar-stack', '<section class="sidebar-section sidebar-panel"></section>');
     expect(win(panel, 'background')).toBe('var(--color-surface-group)');
     expect(win(panel, 'border')).toEqual({ kind: 'set', width: 'var(--border-width-thin)', style: 'solid', color: 'var(--color-border-subtle)' });
-    expect(win(panel, 'box-shadow')).toBe('var(--shadow-highlight)');
+    expect(win(panel, 'box-shadow')).toBeNull();
     noOld('sidebar-panel');
   });
 

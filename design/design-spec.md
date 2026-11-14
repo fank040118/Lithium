@@ -17,7 +17,7 @@
 2. **浮起的元素叠白，压下去的元素叠黑**：深色表面上要「浮起」的元素（分组卡片、次要按钮、chip、输入框、卡片悬停）用白色 alpha；「凹下去」的元素（分段切换的槽、尺寸按钮底）用黑色 alpha。
 3. **层级靠填充明度和轮廓线，不靠阴影**：深色背景上黑色阴影几乎看不见，阴影只负责氛围。控件不新增描边，现有描边只保留在输入框（含搜索栏）、面板轮廓、功能色条和语言切换上。
 4. **不引入新色相**：除功能色外不再增加颜色。
-5. **数值走档位**：间距是 4 的倍数，字号 6 档，圆角 6 档，阴影 8 档。组件规则里的颜色、字号、阴影、模糊一律走 token；少量布局常量保留字面值，已知例外列在 §5.1 末尾，由测试的白名单限定（见 §8）。
+5. **数值走档位**：间距是 4 的倍数，字号 6 档，圆角 6 档，阴影 7 档。组件规则里的颜色、字号、阴影、模糊一律走 token；少量布局常量保留字面值，已知例外列在 §5.1 末尾，由测试的白名单限定（见 §8）。
 6. **可访问性**：文字对比度目标 >= 4.5，键盘焦点环对所在表面 >= 3。
 
 ---
@@ -143,7 +143,6 @@
 |---|---|---|---|
 | `color.border.subtle` | `alpha.white.10` | 叠白 | 面板轮廓：侧栏右边线、分组卡片边框、条目行边框、toast 与登录提示边框、语言切换边框 |
 | `color.border.strong` | `alpha.white.20` | 叠白 | 文件夹弹窗边框、语言切换悬停边框 |
-| `color.border.highlight` | `alpha.white.06` | 叠白 | 分组卡片顶部 1px 内高光（经 `shadow.highlight`） |
 | `color.border.menu` | `alpha.black.40` | 叠黑 | 右键菜单、引擎下拉的边框 |
 | `color.divider` | `alpha.white.10` | 叠白 | 菜单分隔线、引擎下拉页脚顶边、搜索栏内引擎触发的右侧分隔线 |
 
@@ -388,7 +387,6 @@ CSS 写法：
 | `shadow.modal` | `0 16 48 0 alpha.black.50` | 对话框 |
 | `shadow.drag` | `0 0 8 0 alpha.blue500.80` | 拖放指示线 |
 | `shadow.text` | `0 1 6 0 alpha.black.70`（CSS `text-shadow`） | 压在卡片图上的大卡片名、拖到主网格的提示 |
-| `shadow.highlight` | `inset 0 1 0 0 border.highlight` | 侧栏分组卡片顶部内高光 |
 
 输入框聚焦的光晕不建 token：直接写 `box-shadow: 0 0 0 3px var(--color-focus-glow)`，它是状态样式，不是层级。
 
@@ -591,7 +589,7 @@ chip 是 `radius.full` 的小胶囊，无悬停反馈，只出现在分组标题
 | 搜索栏 | `surface.glass.default` + `blur.glass` | `input.border` | `radius.full` | `shadow.panel` | `type.body.lg`，占位 `text.placeholder` |
 | 快捷方式卡片 / 加号卡 / 文件夹格 | `surface.glass.default` + `blur.glass` | 无 | `radius.lg` | `shadow.card` | 卡片名 `type.caption`、`text.primary` |
 | 侧栏 | `surface.panel` + `blur.sidebar` | 右边线 `border.subtle` | 右侧 `radius.xl` | `shadow.panel` | 标题 `type.title.md` |
-| 侧栏分组卡片 | `surface.group` | `border.subtle` | `radius.lg` | `shadow.highlight` | |
+| 侧栏分组卡片 | `surface.group` | `border.subtle` | `radius.lg` | 无 | |
 | 对话框 | `surface.dialog`，遮罩 `scrim` + `blur.scrim`，卡片自身不模糊 | 无 | `radius.lg` | `shadow.modal` | 标题 `type.title.lg`，正文 `type.body.md` |
 | 文件夹弹窗 | `surface.panel`，遮罩 `blur.backdrop`，自身不模糊 | `border.strong` | `radius.xl` | `shadow.popover` | 文件夹名 `type.title.lg` |
 | 右键菜单 / 引擎下拉 | `surface.menu` + `blur.menu` | `border.menu` | `radius.md` | `shadow.popover` | `type.label.md`，`text.secondary` |
