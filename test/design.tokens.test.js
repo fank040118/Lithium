@@ -127,18 +127,14 @@ describe('design/tokens.json 结构', () => {
     }
   });
 
-  it('阴影的颜色引用原始色，shadow.highlight 引用 border.highlight 是唯一例外', () => {
+  it('阴影的颜色引用原始色', () => {
     const shadows = tokens.filter((t) => t.type === 'shadow');
     for (const t of shadows) {
       expect(t.set).toBe('theme/dark');
       for (const layer of t.value) {
         const ref = resolveRef(layer.color, byName);
         expect(ref, `${t.name} 的颜色`).not.toBeNull();
-        if (t.name === 'shadow.highlight') {
-          expect(ref.name).toBe('color.border.highlight');
-        } else {
-          expect(ref.set, `${t.name} 引用了 ${ref.name}`).toBe('core');
-        }
+        expect(ref.set, `${t.name} 引用了 ${ref.name}`).toBe('core');
       }
     }
   });
@@ -158,8 +154,8 @@ describe('design/tokens.json 结构', () => {
 
   it('计数与设计规范一致', () => {
     const semanticColor = (t) => t.set === 'theme/dark' && t.type === 'color';
-    expect(count(semanticColor)).toBe(67); // 含 color.wallpaper.dim
-    expect(count((t) => t.type === 'shadow')).toBe(8);
+    expect(count(semanticColor)).toBe(66); // 含 color.wallpaper.dim
+    expect(count((t) => t.type === 'shadow')).toBe(7);
     expect(count(inGroup('space'))).toBe(12);
     expect(count(inGroup('radius'))).toBe(6);
     expect(count(inGroup('font.size'))).toBe(6);
@@ -185,7 +181,7 @@ describe('design/tokens.json 结构', () => {
       'motion.ease.standard',
     ]);
     const penpotSemantic = tokens.filter((t) => t.set === 'theme/dark' && t.type === 'color' && t.only !== 'css');
-    expect(penpotSemantic.length).toBe(64);
+    expect(penpotSemantic.length).toBe(63);
   });
 
   it('只做文档展示的 token：blur、z、motion.duration', () => {
@@ -242,7 +238,6 @@ describe('renderCss', () => {
     expect(renderCss(get('type.body.md'), byName)).toBe(
       'var(--font-weight-regular) var(--font-size-md)/var(--font-leading-normal) var(--font-family-ui)'
     );
-    expect(renderCss(get('shadow.highlight'), byName)).toBe('inset 0 1px 0 0 var(--color-border-highlight)');
     expect(renderCss(get('shadow.card'), byName)).toBe('0 4px 12px 0 var(--color-alpha-black-30)');
   });
 
@@ -306,6 +301,6 @@ describe('expectedCssBlocks', () => {
     expect(blocks.core).toContain('  --z-notice: 350;\n');
     expect(blocks.core).toContain('  --type-body-md: var(--font-weight-regular) var(--font-size-md)/var(--font-leading-normal) var(--font-family-ui);\n');
     expect(blocks.theme).toContain('  --color-wallpaper-dim: var(--color-alpha-black-85);\n');
-    expect(blocks.theme).toContain('  --shadow-highlight: inset 0 1px 0 0 var(--color-border-highlight);\n');
+    expect(blocks.theme).toContain('  --shadow-text: 0 1px 6px var(--color-alpha-black-70);\n');
   });
 });

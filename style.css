@@ -206,7 +206,6 @@ button, input, select, textarea {
   --color-wallpaper-dim: var(--color-alpha-black-85);
   --color-border-subtle: var(--color-alpha-white-10);
   --color-border-strong: var(--color-alpha-white-20);
-  --color-border-highlight: var(--color-alpha-white-06);
   --color-border-menu: var(--color-alpha-black-40);
   --color-divider: var(--color-alpha-white-10);
   --color-control-bg-default: var(--color-alpha-white-10);
@@ -268,7 +267,6 @@ button, input, select, textarea {
   --shadow-modal: 0 16px 48px 0 var(--color-alpha-black-50);
   --shadow-drag: 0 0 8px 0 var(--color-alpha-blue500-80);
   --shadow-text: 0 1px 6px var(--color-alpha-black-70);
-  --shadow-highlight: inset 0 1px 0 0 var(--color-border-highlight);
 }
 
 /* 减少动效：时长 token 全部置 0，transition / animation 立即完成。
@@ -429,7 +427,6 @@ body {
   border-radius: var(--radius-lg);
   background: var(--color-surface-group);
   border: var(--border-width-thin) solid var(--color-border-subtle);
-  box-shadow: var(--shadow-highlight);
 }
 
 .sidebar-head {

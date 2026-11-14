@@ -289,9 +289,9 @@ describe('描边：border / outline 的宽度只用 --border-width-thin / thick'
 // ---------------------------------------------------------------------------
 // 阴影
 
-const SHADOW_TOKENS = ['thumb', 'card', 'panel', 'popover', 'modal', 'drag', 'text', 'highlight'];
+const SHADOW_TOKENS = ['thumb', 'card', 'panel', 'popover', 'modal', 'drag', 'text'];
 
-describe('阴影：层级阴影只用 8 个 --shadow-* token', () => {
+describe('阴影：层级阴影只用 7 个 --shadow-* token', () => {
   const shadows = declsOf(/^(?:box|text)-shadow$/);
 
   it('不再有字面的 rgba / 十六进制阴影，也不再引用旧阴影变量', () => {
@@ -299,7 +299,7 @@ describe('阴影：层级阴影只用 8 个 --shadow-* token', () => {
     expect(bad.map((d) => `${d.sel}: ${d.value}`)).toEqual([]);
   });
 
-  it('引用到的 --shadow-* 都在 8 个之内，且都在主题块里定义过', () => {
+  it('引用到的 --shadow-* 都在 7 个之内，且都在主题块里定义过', () => {
     const used = new Set(shadows.flatMap((d) => [...d.value.matchAll(/var\(--shadow-([a-z]+)\)/g)].map((m) => m[1])));
     for (const u of used) expect(SHADOW_TOKENS, u).toContain(u);
     const theme = rules.find((r) => selectorKey(r) === ':root, [data-theme="dark"]');
@@ -309,7 +309,7 @@ describe('阴影：层级阴影只用 8 个 --shadow-* token', () => {
   it('状态型阴影不算层级阴影，只允许这几种形状（焦点光晕、滑块光圈、裁剪遮罩、警告内描边、把手条纹、none）', () => {
     const ok = [
       /^none$/,
-      /^var\(--shadow-(?:thumb|card|panel|popover|modal|drag|text|highlight)\)$/,
+      /^var\(--shadow-(?:thumb|card|panel|popover|modal|drag|text)\)$/,
       /^0 0 0 3px var\(--color-focus-glow\)$/,                                    // 输入框聚焦光晕，设计规范明写的字面值
       /^0 0 0 4px var\(--color-control-panel-hover\), var\(--shadow-thumb\)$/,
       /^0 0 0 9999px var\(--color-crop-mask\)$/,
@@ -336,7 +336,7 @@ describe('阴影：层级阴影只用 8 个 --shadow-* token', () => {
     expect(s('.folder-modal')).toBe('var(--shadow-popover)');
     expect(s('.dialog-card')).toBe('var(--shadow-modal)');
     expect(s('.icon-crop-handle')).toBe('var(--shadow-thumb)');
-    expect(s('.sidebar-panel')).toBe('var(--shadow-highlight)');
+    expect(s('.sidebar-panel')).toBeNull();
   });
 
   it('拖放指示线的蓝色发光用 --shadow-drag；压在图上的文字阴影用 --shadow-text（含 .move-to-main-hint）', () => {

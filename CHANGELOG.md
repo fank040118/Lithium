@@ -25,6 +25,7 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - The clock digits no longer shift in height when switching the interface language
 
 ### Changed
+- Removed the faint top highlight on sidebar group cards
 - All cloud operations now run through a single serial queue; cloud sync requests (Firestore reads and writes, token refresh) and account deletion time out after 20 seconds; sign-in, sign-up and email requests have no timeout
 - Deleting the account is now queued on the same sync queue, and no uploads are started while the deletion runs
 - When "Use local" fails, the conflict dialog stays open with an inline error so you can retry
