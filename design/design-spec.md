@@ -170,7 +170,7 @@
 | `color.text.danger` | `red.400` | 实色 | 危险与错误文字、危险图标（侧栏按钮上除外） |
 | `color.text.dangeronfill` | `red.300` | 实色 | 侧栏危险按钮（`control.panel.*` 上）的文字 |
 | `color.text.warning` | `amber.300` | 实色 | 警告文字 |
-| `color.icon.warning` | `amber.500` | 实色 | 警告图标。其余图标跟随所在文字色（`currentColor`），不另设 token |
+| `color.icon.warning` | `amber.500` | 实色 | 警告图标（冲突弹窗标题的图标）。其余图标跟随所在文字色（`currentColor`），不另设 token |
 
 **功能色**
 
