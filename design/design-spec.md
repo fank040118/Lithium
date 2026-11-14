@@ -559,7 +559,7 @@ chip 是 `radius.full` 的小胶囊，无悬停反馈，只出现在分组标题
 
 | 组件 | 填充 | 描边 | 文字 / 图标 |
 |---|---|---|---|
-| 状态条 · warning（冲突弹窗的账号提示） | `warning.bg` | `warning.border` | `text.warning` / `icon.warning` |
+| 状态条 · warning（冲突弹窗的账号提示） | `warning.bg` | `warning.border` | `text.warning` |
 | 状态 pill · default（侧栏同步状态） | `chip.bg` | 无 | `text.primary` |
 | 状态 pill · warning（同步冲突） | `warning.bg` | `warning.border`（内描边） | `text.warning` |
 | toast · default / danger | `surface.menu` + `blur.menu` | `border.subtle` / `danger.border` | `text.primary` / `text.danger` |
