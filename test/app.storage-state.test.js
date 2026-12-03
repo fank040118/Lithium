@@ -535,6 +535,15 @@ describe('app.js storage/state (batch 2, task 1)', () => {
       expect(app.getMainGridMaxWidth()).toBe(752);
     });
 
+    it('value=8 (= stored), persist=false: the preview shows the stored value, nothing is committed', async () => {
+      const setSpy = vi.spyOn(cs.storage.local, 'set');
+      await app.setMainGridColumns(8, false);
+
+      expect(applyMainGridColumns).toHaveBeenCalledWith(8);
+      expect(setSpy).not.toHaveBeenCalled();
+      expect(app.getMainGridMaxWidth()).toBe(752);
+    });
+
     it("value='15', persist=false: the preview is clamped to 12", async () => {
       await app.setMainGridColumns('15', false);
       expect(applyMainGridColumns).toHaveBeenCalledWith(12);

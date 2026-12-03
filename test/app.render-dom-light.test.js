@@ -46,10 +46,7 @@ describe('app.js render/dom-light layer', () => {
     app = loadAppModule();
   });
 
-  afterEach(async () => {
-    // Entries that commit fire-and-forget (the item entries' saveItems) take a few macrotasks
-    // under the data lock (stage 2 Task 11); let them land before this test's storage and DOM go.
-    await new Promise((resolve) => { setTimeout(resolve, 20); });
+  afterEach(() => {
     document.body.innerHTML = '';
     delete globalThis.t;
     delete globalThis.chrome;
@@ -1431,6 +1428,7 @@ describe('app.js render/dom-light layer', () => {
       // 'a' was already spliced out of the closure's `items` array by the
       // time the fire-and-forget .then() callback runs.
       expect(pruneOrphans).toHaveBeenCalledWith([]);
+      await vi.waitFor(() => expect(cs._data.lithium_data.fields.items).toEqual([])); // the commit has landed
     });
 
     it('does not throw when window.iconCache is undefined (no prune attempted)', async () => {
@@ -1443,7 +1441,7 @@ describe('app.js render/dom-light layer', () => {
       localApp.openDeleteConfirm('a');
 
       expect(() => localApp.confirmDelete()).not.toThrow();
-      await Promise.resolve();
+      await vi.waitFor(() => expect(cs._data.lithium_data.fields.items).toEqual([])); // the commit has landed
     });
   });
 
@@ -1555,6 +1553,7 @@ describe('app.js render/dom-light layer', () => {
 
       expect(ensureIconForUrl).toHaveBeenCalledWith('https://y.com', { force: false });
       expect(renderSpy).toHaveBeenCalledTimes(2); // the fire-and-forget async call after dataURL resolves
+      await vi.waitFor(() => expect(cs._data.lithium_data.fields.items.map((i) => i.name)).toContain('Y')); // commits landed
     });
 
     it('does not throw when window.iconCache is undefined (no favicon fetch attempted)', async () => {
@@ -1568,6 +1567,7 @@ describe('app.js render/dom-light layer', () => {
       const e = { preventDefault: vi.fn() };
 
       expect(() => localApp.handleSaveItem(e)).not.toThrow();
+      await vi.waitFor(() => expect(cs._data.lithium_data.fields.items.map((i) => i.name)).toContain('Z')); // the commit has landed
     });
   });
 
@@ -1774,9 +1774,12 @@ describe('app.js render/dom-light layer', () => {
       globalThis.captureGridPositions = vi.fn().mockReturnValue([]);
       globalThis.animateGridFlip = vi.fn();
 
+      const setSpy = vi.spyOn(cs.storage.local, 'set');
       localApp.handleContextAction('size-bogus');
+      for (let i = 0; i < 20; i += 1) await new Promise((r) => setTimeout(r, 0)); // a commit would land by now
 
-      await vi.waitFor(() => expect(cs._data.lithium_data.fields.items[0].size).toBe('1x1')); // unchanged: saveItems() never reached
+      expect(setSpy).not.toHaveBeenCalled(); // saveItems() never reached
+      expect(cs._data.lithium_data.fields.items[0].size).toBe('1x1');
       expect(globalThis.captureGridPositions).not.toHaveBeenCalled();
     });
 

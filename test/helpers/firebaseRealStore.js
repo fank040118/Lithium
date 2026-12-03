@@ -13,9 +13,10 @@ const realClearTimeout = globalThis.clearTimeout;
 // mirrors its snapshot onto the app globals on every `data` event — what app.js's applySnapshot does
 // on the page — so assertions on globalThis.items etc. see what the store landed.
 // Call unloadStoreModule() in afterEach.
-export async function bootRealStore(mockChrome, fields = {}, seedOptions = {}) {
+// `lockClient`: a lock double the test controls (default: an in-process one on real timers).
+export async function bootRealStore(mockChrome, fields = {}, seedOptions = {}, { lockClient: given = null } = {}) {
   Object.assign(mockChrome._data, seedStoreRecords(fields, seedOptions));
-  const lockClient = createInProcessLockClient({ setTimeout: realSetTimeout, clearTimeout: realClearTimeout });
+  const lockClient = given || createInProcessLockClient({ setTimeout: realSetTimeout, clearTimeout: realClearTimeout });
   const store = loadStoreModule({ storage: mockChrome.storage, lockClient });
   await store.load();
   const mirror = () => {
@@ -33,3 +34,5 @@ export async function bootRealStore(mockChrome, fields = {}, seedOptions = {}) {
   store.subscribe((event) => { if (event.type === 'data') mirror(); });
   return store;
 }
+
+export { realSetTimeout, realClearTimeout };

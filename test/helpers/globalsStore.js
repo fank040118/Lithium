@@ -10,7 +10,9 @@
 //    applyMainGridColumns, #engine-name); a rejected set is 'write-failed' with nothing assigned;
 //  - readSyncView / updateSync: the sync view last written (syncedCid = the landed cid); refresh()
 //    is a no-op (the globals are always current);
-//  - status(): writable, nothing quarantined. No quarantine API (as without a store before).
+//  - status(): writable, nothing quarantined. No quarantine API (as without a store before);
+//  - nextReplaceResult: a result object the next replace() returns instead of writing (tests of
+//    firebase.js's mapping of every non-ok status).
 // The real store's replace semantics are covered by test/store.replace.test.js and the world tests
 // (test/app.commit-entries.test.js, test/characterization/*); test/firebase.sync-download.test.js
 // runs firebase.js against the real store.
@@ -39,8 +41,14 @@ export function installGlobalsStore() {
       const fields = N().deepClone(globalsFields());
       return { fields, cid: cidOf(fields) };
     },
+    nextReplaceResult: null,
     async replace(fields, { expectedCid, sync, syntheticCloud = false, quarantine = null } = {}) {
       calls.replace.push({ fields, expectedCid, syntheticCloud, quarantine });
+      if (store.nextReplaceResult) {
+        const forced = store.nextReplaceResult;
+        store.nextReplaceResult = null;
+        return forced;
+      }
       if (cidOf(globalsFields()) !== expectedCid) return { status: 'local-changed', cid: cidOf(globalsFields()) };
       const landed = N().normalize(fields, 'local').fields;
       const cid = cidOf(landed);

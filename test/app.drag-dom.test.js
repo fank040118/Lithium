@@ -533,14 +533,20 @@ describe('app.js drag/dom-heavy layer', () => {
       app = loadAppModule();
     });
 
-    // Flush the async saveItems() chain (handleDrop does not await it).
-    const flushAsync = () => new Promise((r) => setTimeout(r, 0));
+    // Drain the async saveItems() chain (handleDrop does not await it): a commit under the data
+    // lock takes several macrotasks with the in-process lock double (stage 2 Task 11).
+    const flushAsync = async () => { for (let i = 0; i < 20; i += 1) await new Promise((r) => setTimeout(r, 0)); };
+    let dataWrites;
 
     // Real-DOM setup: load items from storage then render the grid so the
     // .grid-item-wrap[data-id] elements exist for updateDragStateForTarget.
+    // Writes of lithium_data after the load are counted (a "storage unchanged" case must see none).
     async function bootstrap() {
       await app.loadAll();
       app.render();
+      dataWrites = 0;
+      const realSet = cs.storage.local.set;
+      cs.storage.local.set = async (obj) => { if ('lithium_data' in obj) dataWrites += 1; return realSet(obj); };
     }
 
     it('case 1: when dragState is null, still calls preventDefault/stopPropagation once and does not throw', async () => {
@@ -557,7 +563,8 @@ describe('app.js drag/dom-heavy layer', () => {
       expect(e.stopPropagation).toHaveBeenCalledTimes(1);
       await flushAsync();
       // storage untouched: still the original two items in original order.
-      await vi.waitFor(() => expect(cs._data.lithium_data.fields.items.map((i) => i.id)).toEqual(['x1', 'x2']));
+      expect(dataWrites).toBe(0);
+      expect(cs._data.lithium_data.fields.items.map((i) => i.id)).toEqual(['x1', 'x2']);
     });
 
     it('case 2: dragging onto itself (activeId === resolvedTargetId) clears dragState and leaves items unchanged', async () => {
@@ -574,7 +581,8 @@ describe('app.js drag/dom-heavy layer', () => {
       expect(e.preventDefault).toHaveBeenCalledTimes(1);
       expect(e.stopPropagation).toHaveBeenCalledTimes(1);
       await flushAsync();
-      await vi.waitFor(() => expect(cs._data.lithium_data.fields.items.map((i) => i.id)).toEqual(['x1', 'x2']));
+      expect(dataWrites).toBe(0);
+      expect(cs._data.lithium_data.fields.items.map((i) => i.id)).toEqual(['x1', 'x2']);
     });
 
     it('case 3: real drop — x1 dragged after x2 (action="after") reorders items to [x2, x1] in storage and in the rendered DOM', async () => {
@@ -618,7 +626,8 @@ describe('app.js drag/dom-heavy layer', () => {
       await flushAsync();
       // removeItem returned null → handleDrop did `render(); return;` before
       // touching items or saveItems.
-      await vi.waitFor(() => expect(cs._data.lithium_data.fields.items.map((i) => i.id)).toEqual(['x1', 'x2']));
+      expect(dataWrites).toBe(0);
+      expect(cs._data.lithium_data.fields.items.map((i) => i.id)).toEqual(['x1', 'x2']);
     });
   });
 
