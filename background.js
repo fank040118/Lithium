@@ -43,16 +43,27 @@ const LithiumLockBroker = (() => {
       }
     }
 
+    function queuedOf(conn) {
+      return LOCKS.flatMap((lock) => queues[lock].filter((entry) => entry.conn === conn));
+    }
+
     // Lock order (deny 'order'): keyed by (port, holderId), so a reconnected page whose old port's
     // disconnect has not arrived yet is not refused (review I5); other holderIds are unaffected.
-    // Re-requesting a lock the holder already has would deadlock on itself and is refused the same way.
+    // The only legal second request of a holder is `data` while it HOLDS `sync`. Everything else is
+    // refused: re-requesting a lock it has (self-deadlock), `sync` while holding `data`, and any
+    // request while another of its requests is still queued (ruling R-T2a: grant order is not
+    // request order, so two outstanding requests can invert the lock order against another holder).
     function violatesOrder(conn, lock, holderId) {
       for (const grant of conn.grants.values()) {
         if (grant.holderId !== holderId) continue;
-        if (grant.lock === lock) return true;
-        if (grant.lock === 'data' && lock === 'sync') return true;
+        if (grant.lock === lock || grant.lock === 'data') return true;
       }
-      return false;
+      return queuedOf(conn).some((entry) => entry.holderId === holderId);
+    }
+
+    function hasReqId(conn, reqId) {
+      if (queuedOf(conn).some((entry) => entry.reqId === reqId)) return true;
+      return [...conn.grants.values()].some((grant) => grant.reqId === reqId);
     }
 
     function pump(lock) {
@@ -95,6 +106,12 @@ const LithiumLockBroker = (() => {
         const { reqId, lock, holderId, waitTimeout } = msg;
         if (!isId(reqId) || !LOCKS.includes(lock) || !isId(holderId)) {
           say('malformed request ignored', JSON.stringify(msg));
+          return;
+        }
+        // A reqId still outstanding on this port is a client bug; queuing it twice would make
+        // its grant and cancel ambiguous.
+        if (hasReqId(conn, reqId)) {
+          say('duplicate reqId ignored', JSON.stringify(reqId));
           return;
         }
         if (violatesOrder(conn, lock, holderId)) {

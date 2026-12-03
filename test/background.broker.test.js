@@ -199,6 +199,81 @@ describe('background lock broker: protocol, FIFO and lock order', () => {
     expect(a.grantFor('a3')).not.toBeNull();
   });
 
+  // Ruling R-T2a: one outstanding request per (port, holderId) besides "data while holding sync".
+  it('same holderId with queued data requesting sync is denied with order', async () => {
+    startWorld();
+    const w = await hello('page-w');
+    const a = await hello('page-a');
+    request(w, 'w1', 'data', 'hw');
+    request(a, 'a1', 'data', 'h1');
+    await world.clock.flush();
+    expect(debugState().queues.data).toEqual(['a1']);
+
+    request(a, 'a2', 'sync', 'h1');
+    await world.clock.flush();
+    expect(a.denyFor('a2')).toEqual({ type: 'deny', reqId: 'a2', reason: 'order' });
+    expect(debugState().queues.sync).toEqual([]);
+    expect(debugState().holders.sync).toBeNull();
+  });
+
+  it('same holderId with queued sync requesting data is denied with order', async () => {
+    startWorld();
+    const z = await hello('page-z');
+    const a = await hello('page-a');
+    request(z, 'z1', 'sync', 'hz');
+    request(a, 'a1', 'sync', 'h1');
+    await world.clock.flush();
+    expect(debugState().queues.sync).toEqual(['a1']);
+
+    request(a, 'a2', 'data', 'h1');
+    await world.clock.flush();
+    expect(a.denyFor('a2')).toEqual({ type: 'deny', reqId: 'a2', reason: 'order' });
+    expect(debugState().queues.data).toEqual([]);
+    expect(debugState().holders.data).toBeNull();
+  });
+
+  it('a queued holder asking for the other lock cannot invert the lock order against another holder', async () => {
+    startWorld();
+    const w = await hello('page-w');
+    const a = await hello('page-a');
+    const z = await hello('page-z');
+    request(w, 'w1', 'data', 'hw');
+    request(a, 'a1', 'data', 'h1'); // queued behind W
+    request(z, 'z1', 'sync', 'hz'); // Z holds sync
+    await world.clock.flush();
+    expect(z.grantFor('z1')).not.toBeNull();
+
+    request(a, 'a2', 'sync', 'h1'); // would later hold data while waiting for Z's sync
+    request(z, 'z2', 'data', 'hz'); // legal order: data while holding sync
+    await world.clock.flush();
+    expect(a.denyFor('a2')).toEqual({ type: 'deny', reqId: 'a2', reason: 'order' });
+    expect(z.denyFor('z2')).toBeNull();
+    expect(debugState().queues).toEqual({ data: ['a1', 'z2'], sync: [] });
+
+    // W releases: h1 gets data and waits for nothing else; Z gets data once h1 releases.
+    w.send('release', { grantId: w.grantFor('w1').grantId });
+    await world.clock.flush();
+    expect(a.grantFor('a1')).not.toBeNull();
+    a.send('release', { grantId: a.grantFor('a1').grantId });
+    await world.clock.flush();
+    expect(z.grantFor('z2')).not.toBeNull();
+    expect(debugState().holders).toEqual({ data: z.grantFor('z2').grantId, sync: z.grantFor('z1').grantId });
+  });
+
+  it('a reqId still outstanding on the port is not queued twice', async () => {
+    startWorld();
+    const w = await hello('page-w');
+    const a = await hello('page-a');
+    request(w, 'w1', 'data', 'hw');
+    request(a, 'r1', 'data', 'h1');
+    request(a, 'r1', 'data', 'h2');
+    request(w, 'w1', 'sync', 'hw2'); // w1 is already granted on this port
+    await world.clock.flush();
+    expect(debugState().queues).toEqual({ data: ['r1'], sync: [] });
+    expect(a.of('deny')).toEqual([]);
+    expect(w.of('grant')).toHaveLength(1);
+  });
+
   it("same holderId on a new port before the old port's disconnect is not denied", async () => {
     startWorld();
     const old = await hello('page-a');
@@ -210,8 +285,11 @@ describe('background lock broker: protocol, FIFO and lock order', () => {
     world.runtime.delayDisconnect('page-a', 1000);
     old.port.disconnect();
     const fresh = await hello('page-a');
-    request(fresh, 'r2', 'data', 'h1');
+    // Keyed by holderId alone, the old port's held data would make this sync request an order
+    // violation; then data under the held sync (the legal order) queues behind the old grant.
     request(fresh, 'r3', 'sync', 'h1');
+    await world.clock.flush();
+    request(fresh, 'r2', 'data', 'h1');
     await world.clock.flush();
     expect(fresh.denyFor('r2')).toBeNull();
     expect(fresh.denyFor('r3')).toBeNull();
