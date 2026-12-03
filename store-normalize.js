@@ -227,7 +227,9 @@
     }
 
     let type = entry.type;
-    if (type === undefined) {
+    // Stage-1 ruling (controller), to be recorded in spec §17: a null type
+    // carries no content, so it is treated like a missing one.
+    if (type === undefined || type === null) {
       type = 'link';
     } else if (!ITEM_TYPES.includes(type)) {
       // §9 stage 1: unknown types are not coerced; they are dropped and the
@@ -382,7 +384,9 @@
     if (src.selected_engine === undefined) {
       fields.selected_engine = cloud ? undefined : DEFAULT_SELECTED_ENGINE;
     } else if (!isNonEmptyString(src.selected_engine)) {
-      fields.selected_engine = DEFAULT_SELECTED_ENGINE;
+      // Stage-1 ruling (controller), to be recorded in spec §17: an invalid
+      // cloud scalar is "no opinion" (undefined), changed but not lossy.
+      fields.selected_engine = cloud ? undefined : DEFAULT_SELECTED_ENGINE;
       reshape(ctx);
     } else {
       fields.selected_engine = src.selected_engine;
@@ -392,13 +396,24 @@
 
     if (src.grid_columns === undefined) {
       fields.grid_columns = cloud ? undefined : DEFAULT_MAIN_GRID_COLUMNS;
-    } else if (!Number.isFinite(src.grid_columns)) {
-      fields.grid_columns = DEFAULT_MAIN_GRID_COLUMNS;
-      reshape(ctx);
     } else {
-      const clamped = clampMainGridColumns(src.grid_columns);
-      if (clamped !== src.grid_columns) reshape(ctx);
-      fields.grid_columns = clamped;
+      // Stage-1 ruling (controller), to be recorded in spec §17: numeric
+      // strings are parsed like the old clampMainGridColumns (parseInt, then
+      // clamp) and count as changed; anything still not finite is an invalid
+      // scalar: cloud -> undefined ("no opinion"), otherwise the default 8.
+      let value = src.grid_columns;
+      if (typeof value === 'string') {
+        value = parseInt(value, 10);
+        reshape(ctx);
+      }
+      if (!Number.isFinite(value)) {
+        fields.grid_columns = cloud ? undefined : DEFAULT_MAIN_GRID_COLUMNS;
+        reshape(ctx);
+      } else {
+        const clamped = clampMainGridColumns(value);
+        if (clamped !== value) reshape(ctx);
+        fields.grid_columns = clamped;
+      }
     }
 
     return {
@@ -413,8 +428,13 @@
   // Overview P3: after normalization the content equals the factory defaults.
   // The default folder name is accepted in every registered language, so a
   // language switch never turns untouched defaults into "edited" data.
+  // Stage-1 ruling (controller), to be recorded in spec §17: input whose
+  // normalization is lossy is never pristine, so "pristine" can never license
+  // silently overwriting data that held unrecognized entries.
   function isPristineContent(fields) {
-    const f = normalize(fields, 'local').fields;
+    const normalized = normalize(fields, 'local');
+    if (normalized.lossy) return false;
+    const f = normalized.fields;
 
     const expectedItems = getDefaultData();
     const expectedFolder = expectedItems.find(item => item.id === '3');

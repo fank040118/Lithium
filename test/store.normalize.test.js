@@ -220,7 +220,7 @@ describe('normalize: items', () => {
     expect(r.droppedCount).toBe(0);
   });
 
-  it.each(['banana', null, 5, ''])('normalize: items[*] unknown type %j is lossy and dropped', (bad) => {
+  it.each(['banana', 5, ''])('normalize: items[*] unknown type %j is lossy and dropped', (bad) => {
     const r = items([link(), link({ id: 'x', type: bad })]);
     expect(r.fields.items).toEqual([link()]);
     expect(r.lossy).toBe(true);
@@ -234,6 +234,15 @@ describe('normalize: items', () => {
     expect(r.fields.items[0].children).toEqual([link({ id: 'c1' })]);
     expect(r.lossy).toBe(true);
     expect(r.droppedCount).toBe(1);
+  });
+
+  // Stage-1 ruling (controller), spec §17: null type == missing type.
+  it('normalize: items[*] null type is changed (treated as link), not lossy', () => {
+    const r = items([link({ type: null })]);
+    expect(r.fields.items).toEqual([link()]);
+    expect(r.changed).toBe(true);
+    expect(r.lossy).toBe(false);
+    expect(r.droppedCount).toBe(0);
   });
 
   it.each([['missing', undefined], ['number', 7], ['empty', '']])(
@@ -456,6 +465,17 @@ describe('normalize: selected_engine', () => {
     },
   );
 
+  // Stage-1 ruling (controller), spec §17: invalid cloud scalars are "no opinion".
+  it.each([['number', 3], ['empty string', ''], ['object', {}]])(
+    'normalize: cloud selected_engine %s is undefined, changed but not lossy', (_label, bad) => {
+      const r = N.normalize({ selected_engine: bad }, 'cloud');
+      expect(r.fields.selected_engine).toBeUndefined();
+      expect(r.changed).toBe(true);
+      expect(r.lossy).toBe(false);
+      expect(r.droppedCount).toBe(0);
+    },
+  );
+
   it('normalize: a valid selected_engine is untouched', () => {
     const r = N.normalize({ selected_engine: 'bing' }, 'local');
     expect(r.fields.selected_engine).toBe('bing');
@@ -546,6 +566,36 @@ describe('normalize: grid_columns', () => {
       expect(r.fields.grid_columns).toBe(expected);
       expect(r.changed).toBe(true);
       expect(r.lossy).toBe(false);
+    },
+  );
+
+  // Stage-1 ruling (controller), spec §17: invalid cloud scalars are "no opinion".
+  it.each([['string', 'abc'], ['NaN', NaN], ['Infinity', Infinity], ['object', {}], ['empty string', '']])(
+    'normalize: cloud grid_columns %s is undefined, changed but not lossy', (_label, bad) => {
+      const r = N.normalize({ grid_columns: bad }, 'cloud');
+      expect(r.fields.grid_columns).toBeUndefined();
+      expect(r.changed).toBe(true);
+      expect(r.lossy).toBe(false);
+      expect(r.droppedCount).toBe(0);
+    },
+  );
+
+  it('normalize: cloud grid_columns out of range still clamps (changed)', () => {
+    const r = N.normalize({ grid_columns: 99 }, 'cloud');
+    expect(r.fields.grid_columns).toBe(12);
+    expect(r.changed).toBe(true);
+    expect(r.lossy).toBe(false);
+  });
+
+  // Stage-1 ruling (controller), spec §17: numeric strings parse like the old clamp.
+  it.each([['9', 9], [' 10 ', 10], ['3', 6], ['99', 12], ['8', 8]])(
+    'normalize: grid_columns string %j is parsed to %s and counts as changed', (input, expected) => {
+      for (const origin of ['local', 'cloud']) {
+        const r = N.normalize({ grid_columns: input }, origin);
+        expect(r.fields.grid_columns).toBe(expected);
+        expect(r.changed).toBe(true);
+        expect(r.lossy).toBe(false);
+      }
     },
   );
 
@@ -700,6 +750,21 @@ describe('isPristineContent', () => {
     const f = pristine();
     f.clocks = [{ id: 'c1', tz: 'Asia/Shanghai', city: '北京' }];
     expect(N.isPristineContent(f)).toBe(true);
+  });
+
+  // Stage-1 ruling (controller), spec §17: lossy input is never pristine.
+  it('pristine is false when normalizing the input is lossy', () => {
+    const withJunk = pristine();
+    withJunk.items.push('junk'); // dropped entry: remainder still equals the defaults
+    expect(N.isPristineContent(withJunk)).toBe(false);
+
+    const badEngines = pristine();
+    badEngines.engines = 'oops';
+    expect(N.isPristineContent(badEngines)).toBe(false);
+
+    const badClock = pristine();
+    badClock.clocks.push({ tz: '' });
+    expect(N.isPristineContent(badClock)).toBe(false);
   });
 
   it('does not mutate its input', () => {
