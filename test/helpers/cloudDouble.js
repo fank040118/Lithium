@@ -79,7 +79,7 @@ export function createCloudDouble({
   const refreshTokens = new Map(); // issued refresh token -> uid
   const deletedUids = new Set();
   const failures = new Map(); // op -> [spec]
-  const hangs = new Map(); // op -> count
+  const hangs = new Map(); // op -> [{ apply }]
   const acct = new Map(Object.entries(accounts).map(([email, a]) => [email, {
     password: a.password, uid: a.uid ?? uid, emailVerified: a.emailVerified ?? true,
   }]));
@@ -242,15 +242,15 @@ export function createCloudDouble({
     return respond(200, { kind: 'identitytoolkit#DeleteAccountResponse' });
   }
 
-  // securetoken: any refresh token is accepted (tests seed storage with arbitrary ones) and maps to
-  // the issuing account, else to the default uid; only a deleted account refuses.
+  // securetoken is strict: only a refresh token this cloud issued (sign-in / sign-up) or that a test
+  // seeded via seedRefreshToken is accepted; unknown or revoked ones get 400 INVALID_REFRESH_TOKEN.
   function refresh(body) {
-    if (body.grant_type !== 'refresh_token' || typeof body.refresh_token !== 'string' || body.refresh_token === '') {
+    if (body.grant_type !== 'refresh_token' || typeof body.refresh_token !== 'string') {
       return authError('INVALID_REFRESH_TOKEN');
     }
-    const u = refreshTokens.get(body.refresh_token) ?? uid;
+    const u = refreshTokens.get(body.refresh_token);
+    if (u === undefined) return authError('INVALID_REFRESH_TOKEN');
     if (deletedUids.has(u)) return authError('USER_NOT_FOUND');
-    refreshTokens.set(body.refresh_token, u);
     const found = accountByUid(u);
     return respond(200, {
       id_token: issueTokens(u, found ? found[0] : undefined, found ? found[1].emailVerified : true),
@@ -295,19 +295,26 @@ export function createCloudDouble({
     const target = route(method, url);
     requests.push({ method, url, body: options.body, op: target ? target.op : null });
     if (!target) return track(Promise.resolve(fsError(404, 'NOT_FOUND', `No route for ${method} ${url}`)));
-    const hung = hangs.get(target.op) || 0;
-    if (hung > 0) { // never settles, and is deliberately not tracked: flush() must not wait on it
-      hangs.set(target.op, hung - 1);
+    const hungQueue = hangs.get(target.op);
+    if (hungQueue && hungQueue.length > 0) {
+      const { apply } = hungQueue.shift();
+      // apply: the server processes the request (state change, preconditions, violation recording)
+      // and only the response is lost, i.e. a timeout with an unknown outcome.
+      if (apply) processed(target, method, url, options);
+      // Never settles, and is deliberately not tracked: flush() must not wait on it.
       return new Promise(() => {});
     }
     const queue = failures.get(target.op);
     if (queue && queue.length > 0) return track(injected(queue.shift()));
-    if (target.firestore !== undefined) {
-      return track(Promise.resolve(firestore(method, url, options, target.firestore)));
-    }
+    return track(Promise.resolve(processed(target, method, url, options)));
+  }
+
+  // Runs a routed request against the server state and returns the Response.
+  function processed(target, method, url, options) {
+    if (target.firestore !== undefined) return firestore(method, url, options, target.firestore);
     let body = {};
-    try { body = options.body ? JSON.parse(options.body) : {}; } catch { return track(Promise.resolve(authError('INVALID_JSON_PAYLOAD'))); }
-    return track(Promise.resolve(target.handle(body || {})));
+    try { body = options.body ? JSON.parse(options.body) : {}; } catch { return authError('INVALID_JSON_PAYLOAD'); }
+    return target.handle(body || {});
   }
 
   function assertOp(op) {
@@ -350,10 +357,22 @@ export function createCloudDouble({
       failures.get(op).push({ kind, status, errorStatus });
     },
 
-    // The next request of `op` never settles (and is not clock-tracked).
-    hangNext(op) {
+    // The next request of `op` never settles (and is not clock-tracked). Default: the request is NOT
+    // applied. With { apply: true } the server processes it first (write applied, response lost).
+    hangNext(op, { apply = false } = {}) {
       assertOp(op);
-      hangs.set(op, (hangs.get(op) || 0) + 1);
+      if (!hangs.has(op)) hangs.set(op, []);
+      hangs.get(op).push({ apply });
+    },
+
+    // Registers a refresh token (e.g. one preloaded into storage as _fb_refresh) for `forUid`.
+    seedRefreshToken(token, forUid = uid) {
+      refreshTokens.set(token, forUid);
+    },
+
+    // Makes a refresh token unusable (sign-out / session switch scenarios).
+    revokeRefreshToken(token) {
+      refreshTokens.delete(token);
     },
   };
 }

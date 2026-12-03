@@ -224,10 +224,33 @@ describe('cloud double: auth', () => {
     expect(res.status).toBe(404); // authorized, document absent
   });
 
-  it('refresh accepts an unissued (seeded) refresh token for the default uid', async () => {
+  it('refresh rejects an unknown refresh token with 400 INVALID_REFRESH_TOKEN', async () => {
     const { json } = setup();
+    const res = await json(TOKEN_URL, { grant_type: 'refresh_token', refresh_token: 'seed-refresh-token' });
+    expect(res.status).toBe(400);
+    expect((await res.json()).error.message).toBe('INVALID_REFRESH_TOKEN');
+  });
+
+  it('refresh accepts a seeded token for its uid', async () => {
+    const { cloud, json } = setup();
+    cloud.seedRefreshToken('seed-refresh-token', 'other-uid');
     const d = await (await json(TOKEN_URL, { grant_type: 'refresh_token', refresh_token: 'seed-refresh-token' })).json();
-    expect(d.user_id).toBe('test-uid');
+    expect(d.user_id).toBe('other-uid');
+    cloud.seedRefreshToken('default-seed');
+    const d2 = await (await json(TOKEN_URL, { grant_type: 'refresh_token', refresh_token: 'default-seed' })).json();
+    expect(d2.user_id).toBe('test-uid');
+  });
+
+  it('refresh rejects a revoked token (issued or seeded)', async () => {
+    const { cloud, json, signIn } = setup();
+    const { refreshToken } = await signIn();
+    cloud.seedRefreshToken('seeded');
+    for (const t of [refreshToken, 'seeded']) {
+      cloud.revokeRefreshToken(t);
+      const res = await json(TOKEN_URL, { grant_type: 'refresh_token', refresh_token: t });
+      expect(res.status).toBe(400);
+      expect((await res.json()).error.message).toBe('INVALID_REFRESH_TOKEN');
+    }
   });
 
   it('signUp creates an account that can sign in; duplicate email is rejected', async () => {
@@ -332,6 +355,40 @@ describe('cloud double: requests, failures, hangs', () => {
     expect(settled).toBe(false);
     expect(cloud.requests.at(-1).method).toBe('GET');
     expect((await fs('GET')).res.status).toBe(404); // next one is normal
+  });
+
+  it('hangNext does not apply the request by default', async () => {
+    const { cloud, signIn } = setup();
+    const { idToken } = await signIn();
+    cloud.hangNext('PATCH');
+    void cloud.fetch(docUrl('test-uid', '?currentDocument.exists=false'), {
+      method: 'PATCH', headers: { Authorization: `Bearer ${idToken}` }, body: JSON.stringify({ fields: settings() }),
+    });
+    expect(cloud.getDoc('test-uid')).toBeNull();
+  });
+
+  it('hangNext({ apply: true }) applies the write, checks preconditions, then never settles', async () => {
+    const { cloud, clock, signIn } = setup();
+    const { idToken } = await signIn();
+    const patch = (query) => cloud.fetch(docUrl('test-uid', query), {
+      method: 'PATCH', headers: { Authorization: `Bearer ${idToken}` }, body: JSON.stringify({ fields: settings() }),
+    });
+    cloud.hangNext('PATCH', { apply: true });
+    let settled = false;
+    patch('?currentDocument.exists=false').then(() => { settled = true; }, () => { settled = true; });
+    await clock.flush();
+    expect(settled).toBe(false);
+    expect(cloud.getDoc('test-uid')).not.toBeNull(); // write applied, response lost
+    // a precondition failure on an applied-hang changes nothing
+    cloud.hangNext('PATCH', { apply: true });
+    const before = cloud.getDoc('test-uid');
+    void patch('?currentDocument.exists=false'); // already exists -> rejected server-side
+    expect(cloud.getDoc('test-uid')).toEqual(before);
+    // and a precondition-less one is still recorded as a violation
+    cloud.hangNext('PATCH', { apply: true });
+    void patch('');
+    expect(preconditionViolations).toHaveLength(1);
+    preconditionViolations.splice(0);
   });
 
   it('is shared by several pages of a world', async () => {
