@@ -57,10 +57,12 @@ let toastTimer = null;
 // Data persistence goes through LithiumStore only (D1: the store is the single
 // writer of the synced fields and the wallpaper prefs). The data globals below
 // (items, customEngines, selectedEngineId, clocks, mainGridColumns) are a
-// read-only mirror of the store snapshot (D9): only applySnapshot() assigns
-// them, from the store's events. Write entries submit a LithiumMutations
-// mutator through runCommit(); what the page then shows comes back as a `data`
-// event.
+// mirror of the store snapshot (D9), assigned by applySnapshot() from the
+// store's events. Write entries submit a LithiumMutations mutator through
+// runCommit(); what the page then shows comes back as a `data` event.
+// Transitional until stage 2 Task 12: the item entries still edit `items` in
+// place before committing the whole list (saveItems); a write that does not
+// land puts the mirror back (reportCommitResult).
 
 // Set after the first blocked write so the read-only toast is shown only once
 // per page session; repeated edits must not spam the user.
@@ -80,8 +82,10 @@ async function markSyncedDataChanged(options = {}) {
 // Resolves the CommitResult.
 async function runCommit(mutator, opts) {
   const result = await LithiumStore.commit(mutator, opts);
-  if (result.status === 'ok') await markSyncedDataChanged();
-  else reportCommitResult(result);
+  // write-unknown may have landed: mark it too, so it is compared before any landing over it
+  // (a spurious compare is the safe direction).
+  if (result.status === 'ok' || result.status === 'write-unknown') await markSyncedDataChanged();
+  if (result.status !== 'ok') reportCommitResult(result);
   return result;
 }
 
@@ -385,7 +389,9 @@ function resyncFromStore({ force = false } = {}) {
 function handleStoreEvent(event) {
   if (event.type === 'data' || event.type === 'status') resyncFromStore();
   if (event.type === 'status') syncReadFailedNotice();
-  if (event.type === 'prefs') refreshPrefsFromStore();
+  if (event.type === 'prefs') {
+    refreshPrefsFromStore().catch((err) => console.warn('[Lithium] Failed to apply preferences:', err));
+  }
 }
 
 // Wallpaper and its blur/dim effects are preferences, independent of the data

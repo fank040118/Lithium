@@ -208,11 +208,12 @@ describe('cloud landing through replace (D10, review I2)', () => {
     expect(page.run('items.map((i) => i.id)')).toEqual(['c1', 'c2']);
   });
 
-  it('another page committing during the GET makes the landing local-changed and its edit survives', async () => {
+  // Review I2 / Task 11a review I-1, ruling R-T11f: page A's own rev counters cannot see page B's
+  // edit, but B's commit persists the rev pair (runCommit -> markSyncedDataChanged), which A re-reads
+  // before judging the pull. B's edit is never landed over: the pull ends in a conflict.
+  it('another page committing during the GET: its edit survives as a conflict, never landed over', async () => {
     const { world, pages: [a, b] } = await syncedWorld({ pages: 2 });
     world.cloud.setDoc(S.UID, S.docFields(S.CLOUD_ITEMS));
-    // Page A has not heard of B's write when it judges the pull (events reach it late).
-    world.storage.delayEvents(a.id, 5000);
     const realFetch = a.window.fetch;
     let armed = true;
     a.window.fetch = (url, options) => {
@@ -231,6 +232,26 @@ describe('cloud landing through replace (D10, review I2)', () => {
     expect(a.run('fbGetSyncConflict()')).not.toBeNull();
     expect(a.consoleLog.some((l) => l.includes('Data fork'))).toBe(false);
   });
+
+  // The common timing: A has already applied B's data event when it pulls.
+  it('another page\'s edit already applied on this page is not landed over by its pull', async () => {
+    const { world, pages: [a, b] } = await syncedWorld({ pages: 2 });
+    await S.runSettled(world, b, "findItem(items, 'l1').name = 'EditedOnB'; saveItems()");
+    await world.clock.advance(50);
+    expect(a.run("findItem(items, 'l1').name")).toBe('EditedOnB');
+    expect(a.run('_isDirty()')).toBe(false); // A's own counters never saw the edit
+    world.cloud.setDoc(S.UID, S.docFields(S.CLOUD_ITEMS));
+
+    const landed = await S.runSettled(world, a, "syncFromCloud({ mode: 'forced' })");
+
+    expect(landed).toBe(false);
+    expect(stored(world).items.find((i) => i.id === 'l1').name).toBe('EditedOnB');
+    expect(a.run('fbGetSyncConflict()')).not.toBeNull();
+  });
+
+  // Remaining Task 13 window (R-T11f): B's commit has landed and A has heard of it, but B's rev pair
+  // is not persisted yet when A reads storage; only the cid vs syncedCid rule closes it.
+  it.todo('Task 13: an edit committed but not yet marked by its page is not landed over (cid vs syncedCid)');
 
   it('two pages landing the same cloud content at once raise no conflict', async () => {
     const { world, pages: [a, b] } = await syncedWorld({ pages: 2 });

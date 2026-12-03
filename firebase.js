@@ -585,7 +585,7 @@ async function _readSyncStorage() {
   if (!s) return { ok: false };
   let d;
   try {
-    d = (await s.get(['_fb_refresh', FB_CLOUD_UPDATE_TIME_KEY, FB_CLOUD_SYNC_TS_KEY])) || {};
+    d = (await s.get(['_fb_refresh', FB_CLOUD_UPDATE_TIME_KEY, FB_CLOUD_SYNC_TS_KEY, FB_EDIT_REV_KEY, FB_SYNCED_REV_KEY])) || {};
   } catch {
     return { ok: false };
   }
@@ -596,7 +596,17 @@ async function _readSyncStorage() {
     baselinePresent: FB_CLOUD_UPDATE_TIME_KEY in d || FB_CLOUD_SYNC_TS_KEY in d,
     stored,
     storedValid: stored.kind !== 'unknown',
+    // Ruling R-T11f: the rev pair as last persisted by ANY page. Another tab's committed edit
+    // bumps it (app.js runCommit -> markLocalCloudDataChanged -> _saveRevState), which this
+    // page's in-memory counters cannot see. Task 13 replaces this with cid vs syncedCid.
+    persistedDirty: _normalizeTs(d[FB_EDIT_REV_KEY]) !== _normalizeTs(d[FB_SYNCED_REV_KEY]),
   };
+}
+
+// Dirty for a landing decision (ruling R-T11f): this page's edits, or another tab's edit not
+// yet uploaded (the persisted rev pair from a storage read). Errs toward a compare.
+function _dirtyForLanding(read) {
+  return _isDirty() || !!(read && read.persistedDirty);
 }
 
 // Absent and Absent, or Known and Known at the same nanosecond.
@@ -1938,7 +1948,7 @@ async function _pullCore(ctx, {
   // local state: only choose-cloud may land a different cloud. resolve-cloud
   // skips detection entirely (it applies the cloud side by explicit user choice).
   let skippedFields = [];
-  if (mode !== 'resolve-cloud' && (pendingRules || _isDirty() || compareWhenClean)) {
+  if (mode !== 'resolve-cloud' && (pendingRules || _dirtyForLanding(read) || compareWhenClean)) {
     const { equal, skippedFields: skipped } = _compareSnapshots(local.fields, cloudSnap);
     if (!equal) return recordDifferent();
     // Same content: land it as usual, which clears the pending conflict and
@@ -1982,7 +1992,7 @@ async function _pullCore(ctx, {
   if (!ctx.alive()) return sessionChanged();
   if (result.status === 'local-changed') {
     return _afterLocalChanged(ctx, {
-      store, cloudSnap, cloudBaseline, cloudTsMs, syncedView, recordDifferent, sessionChanged,
+      store, cloudSnap, cloudChanged: cloudNorm.changed, cloudBaseline, cloudTsMs, syncedView, recordDifferent, sessionChanged,
       repull: () => (relanded
         ? null
         : _pullCore(ctx, { mode, trigger, compareWhenClean, relanded: true })),
@@ -2056,11 +2066,12 @@ function _landingNotWritten(status, sessionChanged) {
 //  - a clean local state: pull again in this task, at most once (`repull`
 //    returns null the second time, and the task then skips as local-changed);
 //  - dirty and different: a conflict (the other page's edit survives).
-// Clean (ruling R-T11c) is the legacy _isDirty() until Task 13; since this
-// page's rev counters cannot see another page's edit, the record on display
-// must also be the one the sync view marks as synced (syncedCid).
+// Clean (ruling R-T11f, until Task 13's cid rule): not dirty for a landing
+// (this page's revs nor the persisted pair, re-read now), and the record on
+// display is the one the sync view marks as synced (syncedCid): another
+// page's commit may land before its rev pair is persisted.
 async function _afterLocalChanged(ctx, {
-  store, cloudSnap, cloudBaseline, cloudTsMs, syncedView, recordDifferent, sessionChanged, repull,
+  store, cloudSnap, cloudChanged, cloudBaseline, cloudTsMs, syncedView, recordDifferent, sessionChanged, repull,
 }) {
   // The page may not have heard of the other page's write yet: re-read it first.
   await store.refresh();
@@ -2068,20 +2079,24 @@ async function _afterLocalChanged(ctx, {
   try {
     syncedCid = (await store.readSyncView()).view.syncedCid;
   } catch { /* unknown: judged dirty */ }
+  const read = await _readSyncStorage();
   if (!ctx.alive()) return sessionChanged();
   const now = store.snapshot();
   const revNow = _editRev;
   if (now.fields === null) return _landingNotWritten('read-only', sessionChanged);
   const { equal, skippedFields } = _compareSnapshots(now.fields, cloudSnap);
   if (equal) {
-    const exact = skippedFields.length === 0;
+    // Exact: every field compared and the cloud already in canonical form. Otherwise the local
+    // form is re-uploaded (a skipped field's local value, I8; a lossless reshape's canonical form,
+    // as after a landing), so the record is not marked synced.
+    const exact = skippedFields.length === 0 && !cloudChanged;
     const u = await store.updateSync((view) => ({ ...syncedView(view), ...(exact ? { syncedCid: now.cid } : {}) }));
     if (!ctx.alive()) return sessionChanged();
     if (u.status !== 'ok') return _landingNotWritten(u.status, sessionChanged);
     // Transitional legacy bookkeeping, as for a landing (Tasks 13/14 remove it).
     if (!(await _adoptCloudVersion(ctx, cloudBaseline, { syncedRev: revNow }))) return sessionChanged();
     if (!exact) {
-      // Local values for fields the cloud skipped are re-uploaded (I8), as after a landing.
+      // Re-upload the local form, as after a landing (see `exact`).
       if (_editRev === revNow) _editRev = revNow + 1;
       await _saveRevState();
       if (!ctx.alive()) return sessionChanged();
@@ -2093,7 +2108,7 @@ async function _afterLocalChanged(ctx, {
     if (_isDirty()) scheduleSyncToCloud();
     return { applied: true, outcome: 'adopted' };
   }
-  const clean = !_isDirty() && syncedCid !== null && syncedCid === now.cid;
+  const clean = read.ok && !_dirtyForLanding(read) && syncedCid !== null && syncedCid === now.cid;
   if (!clean) return recordDifferent();
   const again = repull();
   if (again) return again;
@@ -2220,6 +2235,8 @@ function _syncErrorToastKey(code) {
     case 'quota': return 'toast.syncQuotaFailed';
     case 'payload-too-large': return 'toast.syncPayloadTooLarge';
     case 'storage-read-only': return 'toast.syncStorageReadOnly';
+    // Another tab changed the data while this pull ran (it skipped instead of landing).
+    case 'local-changed': return 'store.toast.busy';
     case 'quarantined': return 'store.toast.quarantined';
     case 'cloud-backup-missing': return 'store.toast.cloudBackupFailed';
     case 'storage-unavailable': return 'toast.syncStorageUnavailable';
