@@ -1,0 +1,72 @@
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import vm from 'node:vm';
+
+// Ruling F11: storage seeds in the stage-2 shape. Returns the keys to spread into a storage seed so
+// the store loads them on its 'ok' row (spec §4.3): a valid lithium_data record over `fields` and a
+// lithium_migration marker. `fields` are merged over the defaults as given, NOT normalized, so a
+// test can seed lossy content on purpose. Task 13 extends this (sync view / syncedCid options).
+//
+// Options: `record` overrides record fields (cid, rev, anc, ...); `syncedCid` adds a
+// lithium_sync_transit with that syncedCid (null: none).
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+let defaultsCache = null;
+
+// The store's own defaults (zh-CN, as loadStoreModule and world pages boot), from the real scripts
+// evaluated in a private context (the test's global may not have them, e.g. before a page boots).
+export function defaultFields() {
+  if (!defaultsCache) {
+    // Just enough of a page for i18n.js to boot headless.
+    const context = vm.createContext({
+      console,
+      navigator: { languages: ['zh-CN'], language: 'zh-CN' },
+      localStorage: { getItem: () => null, setItem() {} },
+      document: { readyState: 'complete', documentElement: null, querySelectorAll: () => [], addEventListener() {} },
+      CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init && init.detail; } },
+      dispatchEvent() {},
+      addEventListener() {},
+    });
+    context.globalThis = context;
+    context.window = context;
+    for (const file of ['i18n.js', 'i18n.zh.js', 'i18n.en.js', 'store-normalize.js']) {
+      vm.runInContext(readFileSync(path.join(ROOT, file), 'utf8'), context);
+    }
+    context.I18N.setLang('zh-CN');
+    defaultsCache = JSON.stringify(context.LithiumNormalize.normalize({}, 'local').fields);
+  }
+  return JSON.parse(defaultsCache);
+}
+
+let seq = 0;
+
+export function seedStoreRecords(fields = {}, { record = {}, syncedCid = null } = {}) {
+  seq += 1;
+  const cid = `seed-cid-${seq}`;
+  const seed = {
+    lithium_data: {
+      schema: 1,
+      inc: `seed-inc-${seq}`,
+      rev: 1,
+      cid,
+      base: null,
+      anc: [cid],
+      pristine: false,
+      editTs: 0,
+      writer: 'seed',
+      grant: { instanceId: 'seed', grantId: 'seed:1' },
+      fields: { ...defaultFields(), ...JSON.parse(JSON.stringify(fields)) },
+      ...record,
+    },
+    lithium_migration: { from: 'seed', to: 1, at: 0 },
+  };
+  if (syncedCid !== null) seed.lithium_sync_transit = { schema: 1, syncedCid: syncedCid === true ? seed.lithium_data.cid : syncedCid, baselineInvalid: false };
+  return seed;
+}
+
+// The fields of the lithium_data record in a storage dump (or null when there is none).
+export function storedFields(dump) {
+  const data = dump && dump.lithium_data;
+  return data && typeof data === 'object' ? data.fields : null;
+}
