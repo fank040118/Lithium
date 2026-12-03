@@ -1840,10 +1840,8 @@ describe('app.js render/dom-light layer', () => {
       await localApp.loadAll();
 
       localApp.handleContextAction('remove-wallpaper');
-      await Promise.resolve();
-      await Promise.resolve();
-
-      expect(cs._data.startpage_wallpaper).toBeUndefined();
+      // The removal goes through the store's data lock (stage 2 Task 8): a grant takes a macrotask.
+      await vi.waitFor(() => expect(cs._data.startpage_wallpaper).toBeUndefined());
     });
 
     it('opens clock settings (real showClockSettings call) for the "clock-settings" action', () => {

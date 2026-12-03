@@ -406,7 +406,7 @@ describe('prefs', () => {
     });
     await store.load();
     const before = store.status();
-    await expect(store.prefs.get()).resolves.toEqual({ wallpaper: null, blur: 0, dim: 0 });
+    await expect(store.prefs.get()).resolves.toEqual({ wallpaper: null, blur: 0, dim: 0, readFailed: true });
     expect(store.status()).toEqual(before);
     expect(before.load).toBe('ok');
     expect(before.readOnly).toBe(false);
@@ -414,10 +414,10 @@ describe('prefs', () => {
 
   it('returns stored values with clamping and ignores wrong types', async () => {
     boot({ startpage_wallpaper: 'data:x', startpage_wallpaper_blur: 99, startpage_wallpaper_dim: -5 });
-    await expect(store.prefs.get()).resolves.toEqual({ wallpaper: 'data:x', blur: 20, dim: 0 });
+    await expect(store.prefs.get()).resolves.toEqual({ wallpaper: 'data:x', blur: 20, dim: 0, readFailed: false });
     cs._data.startpage_wallpaper = 123;
     cs._data.startpage_wallpaper_blur = '5';
-    await expect(store.prefs.get()).resolves.toEqual({ wallpaper: null, blur: 0, dim: 0 });
+    await expect(store.prefs.get()).resolves.toEqual({ wallpaper: null, blur: 0, dim: 0, readFailed: false });
   });
 
   it('prefs.get works while the data load is read-failed', async () => {

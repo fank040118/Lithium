@@ -91,3 +91,20 @@ export async function signInThroughForm(world, page, email, password = 'pw') {
   page.document.getElementById('login-submit-btn').click();
   await world.clock.flush();
 }
+
+// Runs `code` on the page and advances the world clock in small steps until the promise it returns
+// settles. Store writes hold the data lock (stage 2 Task 8), and the lock round trip to the
+// background runs on the world clock, so awaiting page.run() alone would never settle.
+export async function runSettled(world, page, code, { stepMs = 10, maxMs = 10000 } = {}) {
+  let settled = false;
+  let value;
+  let error;
+  Promise.resolve(page.run(code)).then(
+    (v) => { settled = true; value = v; },
+    (e) => { settled = true; error = e; },
+  );
+  for (let waited = 0; !settled && waited < maxMs; waited += stepMs) await world.clock.advance(stepMs);
+  if (!settled) throw new Error(`runSettled: ${code} did not settle within ${maxMs} ms`);
+  if (error) throw error;
+  return value;
+}

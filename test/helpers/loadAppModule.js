@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { createInProcessLockClient } from './inProcessLockClient.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_SRC = readFileSync(path.join(__dirname, '../../app.js'), 'utf8');
@@ -109,7 +110,16 @@ export function loadAppModule({ keepStore = false } = {}) {
   (0, eval)(RECORDS_SRC);
   (0, eval)(LOCK_CLIENT_SRC);
   (0, eval)(MIGRATE_SRC);
-  if (!keepStore) (0, eval)(STORE_SRC);
+  if (!keepStore) {
+    // The store's write entry points hold the data lock (stage 2 Task 8); app tests have no
+    // background, so the store gets the in-process lock double (like loadStoreModule).
+    globalThis.LithiumStoreBootConfig = { lockClient: createInProcessLockClient() };
+    try {
+      (0, eval)(STORE_SRC);
+    } finally {
+      delete globalThis.LithiumStoreBootConfig;
+    }
+  }
   (0, eval)(APP_SRC_NO_INIT);
   const mod = {};
   for (const name of EXPORTED_NAMES) {

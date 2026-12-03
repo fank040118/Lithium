@@ -218,8 +218,8 @@ describe('app.js on LithiumStore', () => {
     expect(page.run('wallpaperDim')).toBe(80);
 
     page.run('wallpaperBlur = 3; wallpaperDim = 20');
-    await page.run('saveWallpaperEffects()');
-    await page.run('removeWallpaperAction()');
+    await S.runSettled(world, page, 'saveWallpaperEffects()');
+    await S.runSettled(world, page, 'removeWallpaperAction()');
     expect(world.storage.dump()).toMatchObject({ startpage_wallpaper_blur: 3, startpage_wallpaper_dim: 20 });
     expect(world.storage.dump().startpage_wallpaper).toBeUndefined();
     expect(dataWrites(world).every((w) => w.file === 'store.js')).toBe(true);
@@ -232,7 +232,7 @@ describe('app.js on LithiumStore', () => {
     expect(page.run('wallpaper')).toBe('data:image/png;base64,AAAA');
     world.storage.failNext('remove', new Error('quota'));
 
-    await page.run('removeWallpaperAction()');
+    await S.runSettled(world, page, 'removeWallpaperAction()');
     await world.clock.advance(100);
 
     expect(page.run('wallpaper')).toBe('data:image/png;base64,AAAA');

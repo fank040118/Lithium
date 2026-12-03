@@ -689,5 +689,9 @@ describe('two pages against the real broker (stage-0 world)', () => {
     // The generated item id shows both pages hold the one record that was written.
     expect(fieldsOf(a)).toEqual(stored.fields);
     expect(fieldsOf(b)).toEqual(stored.fields);
+    // Both snapshots carry the cid of that one record (snapshot() exposes it from Task 8).
+    const cidOf = (p) => p.run('LithiumStore.snapshot().cid');
+    expect(cidOf(a)).toBe(stored.cid);
+    expect(cidOf(b)).toBe(stored.cid);
   });
 });

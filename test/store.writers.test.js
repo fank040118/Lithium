@@ -108,8 +108,8 @@ describe('storage.local writers (D1)', () => {
     await page.run('saveClocks()');
     page.run('setMainGridColumns(10, true)');
     page.run('wallpaperBlur = 4');
-    await page.run('saveWallpaperEffects()');
-    await page.run('removeWallpaperAction()');
+    await S.runSettled(world, page, 'saveWallpaperEffects()');
+    await S.runSettled(world, page, 'removeWallpaperAction()');
     await world.clock.advance(S.DEBOUNCE_MS + 100);
 
     const writes = localWrites(world);

@@ -6,6 +6,10 @@ import { mountAuthDom } from './helpers/authDomFixture.js';
 import { installUiMocks } from './helpers/uiMocks.js';
 import { cleanupFbInitIntercepts, installFbInitEventTracking } from './helpers/fbInitIntercepts.js';
 import { setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute } from './helpers/setupSignedInFirebase.js';
+import { createInProcessLockClient } from './helpers/inProcessLockClient.js';
+
+const REAL_SET_TIMEOUT = globalThis.setTimeout;
+const REAL_CLEAR_TIMEOUT = globalThis.clearTimeout;
 
 // Stage 1 Task 5: firebase.js respects the store (spec §9 stage 1, §6.7, D11, D12, S-L6).
 //   - a read-only page never syncs: no startup pull, every queued task skips with storage-read-only;
@@ -92,9 +96,12 @@ async function boot({ localItems = [link('a')], patch } = {}) {
   };
 }
 
-// The real store over the same chrome.storage, loaded (status ok, nothing quarantined).
+// The real store over the same chrome.storage, loaded (status ok, nothing quarantined). Its write
+// entry points hold the data lock (stage 2 Task 8); the lock double runs on real timers so a pull
+// awaited under vi's fake timers still gets its grant.
 async function realStore() {
-  const store = loadStoreModule({ storage: storage.storage });
+  const lockClient = createInProcessLockClient({ setTimeout: REAL_SET_TIMEOUT, clearTimeout: REAL_CLEAR_TIMEOUT });
+  const store = loadStoreModule({ storage: storage.storage, lockClient });
   await store.load();
   writes.length = 0;
   return store;
