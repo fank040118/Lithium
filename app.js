@@ -953,11 +953,13 @@ function openIconCropper(img) {
 async function handleWallpaperUpload(e) {
   const file = e.target.files[0];
   if (!file) return;
+  const previous = wallpaper;
   try {
     wallpaper = await processWallpaper(file);
     await saveWallpaper();
     applyWallpaper();
   } catch (err) {
+    wallpaper = previous; // not persisted: keep memory consistent with what is stored
     console.error('Wallpaper upload failed:', err);
     showToast(getWallpaperUploadErrorMessage(err), 'error');
   }
@@ -965,8 +967,16 @@ async function handleWallpaperUpload(e) {
 }
 
 async function removeWallpaperAction() {
+  const previous = wallpaper;
   wallpaper = null;
-  await saveWallpaper();
+  try {
+    await saveWallpaper();
+  } catch (err) {
+    // Not persisted: keep memory and view consistent with what is stored.
+    console.warn('[Lithium] Failed to remove the wallpaper:', err);
+    wallpaper = previous;
+    showToast(t('store.toast.writeFailed'), 'error');
+  }
   applyWallpaper();
 }
 

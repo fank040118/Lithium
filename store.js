@@ -52,13 +52,21 @@
     }
   }
 
-  function readLegacyLocalStorage(keys) {
+  // `strict` (the main read outside the extension, where sp_ keys ARE the storage):
+  // a throwing getItem propagates so load() ends in read-failed (spec §4.3) instead of
+  // looking like an empty install that the first edit would overwrite. The best-effort
+  // migration path reads non-strict: an unreadable key is just not migrated.
+  function readLegacyLocalStorage(keys, { strict = false } = {}) {
     const ls = localStorageOrNull();
     const result = {};
     if (!ls) return result;
     for (const k of keys) {
       let v = null;
-      try { v = ls.getItem('sp_' + k); } catch { /* unreadable: treat as absent */ }
+      if (strict) {
+        v = ls.getItem('sp_' + k);
+      } else {
+        try { v = ls.getItem('sp_' + k); } catch { /* unreadable: treat as absent */ }
+      }
       if (v === null) continue;
       try { result[k] = JSON.parse(v); } catch { result[k] = v; }
     }
@@ -83,7 +91,7 @@
       };
     }
     return {
-      async get(keys) { return readLegacyLocalStorage(Array.isArray(keys) ? keys : [keys]); },
+      async get(keys) { return readLegacyLocalStorage(Array.isArray(keys) ? keys : [keys], { strict: true }); },
       async set(obj) {
         const ls = localStorageOrNull();
         if (!ls) throw new Error('storage unavailable');

@@ -369,6 +369,20 @@ describe('sp_ localStorage migration (§8.1)', () => {
     }
   });
 
+  // Spec §4.3: outside the extension the sp_ keys are the storage, so an unreadable one is a failed read, not an empty install.
+  it('outside the extension a throwing localStorage read is read-failed and nothing is written', async () => {
+    localStorage.setItem('sp_startpage_items', JSON.stringify([link({ id: 'legacy' })]));
+    boot();
+    delete globalThis.chrome;
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('denied'); });
+    const status = await store.load();
+    expect(status).toMatchObject({ load: 'read-failed', readOnly: true });
+    expect(store.snapshot().fields).toBeNull();
+    expect(await store.saveFields({ grid_columns: 10 })).toBe('read-only');
+    expect(setItemSpy).not.toHaveBeenCalled();
+  });
+
   it('does not touch localStorage when there is no extension storage', async () => {
     localStorage.setItem('sp_startpage_items', JSON.stringify([link({ id: 'legacy' })]));
     boot();

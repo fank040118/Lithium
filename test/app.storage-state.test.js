@@ -700,8 +700,27 @@ describe('app.js storage/state (batch 2, task 1)', () => {
         appNoChrome = loadAppModule();
       });
 
-      // The sp_ adapter treats an unreadable key as absent (store.js), so a read cannot fail here; what can
-      // fail is the write, which must surface as write-failed instead of throwing out of saveItems().
+      // Original P2 Task 3 safety test, adapted to the store: an unreadable localStorage is read-failed (§4.3)
+      // and later edits never reach setItem.
+      it('blocks localStorage writes after a failed loadAll()', async () => {
+        // jsdom's localStorage is a Proxy: spying on the instance does not
+        // intercept, so target the shared Storage prototype instead.
+        vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+          throw new Error('legacy read failed');
+        });
+        const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        vi.spyOn(globalThis, 'showToast').mockImplementation(() => {});
+
+        await appNoChrome.loadAll();
+        expect(globalThis.LithiumStore.status()).toMatchObject({ load: 'read-failed', readOnly: true });
+
+        await appNoChrome.saveItems();
+
+        expect(setItemSpy).not.toHaveBeenCalled();
+      });
+
+      // A write that fails must surface as write-failed instead of throwing out of saveItems().
       it('a localStorage write failure toasts write-failed and marks nothing', async () => {
         const markMock = vi.fn().mockResolvedValue();
         globalThis.markLocalCloudDataChanged = markMock;

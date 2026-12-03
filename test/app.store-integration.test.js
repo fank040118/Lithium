@@ -224,6 +224,23 @@ describe('app.js on LithiumStore', () => {
     expect(dataWrites(world).every((w) => w.file === 'store.js')).toBe(true);
   });
 
+  // Review M1: a failed prefs write must not leave the UI claiming the wallpaper is gone.
+  it('a failed wallpaper removal toasts write-failed and keeps the wallpaper applied', async () => {
+    const world = seededWorld({ startpage_wallpaper: 'data:image/png;base64,AAAA' });
+    const page = await world.openPage();
+    expect(page.run('wallpaper')).toBe('data:image/png;base64,AAAA');
+    world.storage.failNext('remove', new Error('quota'));
+
+    await page.run('removeWallpaperAction()');
+    await world.clock.advance(100);
+
+    expect(page.run('wallpaper')).toBe('data:image/png;base64,AAAA');
+    expect(world.storage.dump().startpage_wallpaper).toBe('data:image/png;base64,AAAA');
+    expect(page.document.getElementById('wallpaper-bg').style.backgroundImage).toContain('AAAA');
+    expect(toastOf(page).textContent).toBe(page.run("t('store.toast.writeFailed')"));
+    expect(toastOf(page).textContent).not.toBe('');
+  });
+
   it('wallpaper preferences still load when the data read failed', async () => {
     const world = S.newWorld();
     world.storage.seed({ ...S.localKeys(S.LOCAL_ITEMS), startpage_wallpaper_blur: 5 });
