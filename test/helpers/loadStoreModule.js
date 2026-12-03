@@ -11,7 +11,7 @@ const read = (name) => readFileSync(path.join(ROOT, name), 'utf8');
 export function loadStoreModule({ storage }) {
   delete globalThis.browser;
   globalThis.chrome = { storage };
-  for (const file of ['i18n.js', 'i18n.zh.js', 'i18n.en.js', 'lock-params.js', 'store-normalize.js', 'store-lock-client.js', 'store.js']) {
+  for (const file of ['i18n.js', 'i18n.zh.js', 'i18n.en.js', 'lock-params.js', 'store-normalize.js', 'store-records.js', 'store-lock-client.js', 'store.js']) {
     (0, eval)(read(file));
   }
   globalThis.I18N.setLang('zh-CN');
@@ -21,6 +21,7 @@ export function loadStoreModule({ storage }) {
 export function unloadStoreModule() {
   delete globalThis.LithiumStore;
   delete globalThis.LithiumNormalize;
+  delete globalThis.LithiumRecords;
   delete globalThis.LithiumLockClient;
   delete globalThis.LITHIUM_LOCK_PARAMS;
   delete globalThis.validateLockParams;
