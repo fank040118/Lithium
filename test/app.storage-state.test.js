@@ -149,7 +149,8 @@ describe('app.js storage/state (batch 2, task 1)', () => {
 
       await app.loadPrefs();
 
-      await app.saveWallpaperEffects();
+      await app.saveWallpaperEffect('blur');
+      await app.saveWallpaperEffect('dim');
       expect(cs._data.startpage_wallpaper_blur).toBe(20);
       expect(cs._data.startpage_wallpaper_dim).toBe(0);
     });
@@ -207,7 +208,7 @@ describe('app.js storage/state (batch 2, task 1)', () => {
 
   // ---- save* persistence (stage 2 Task 11: commits through runCommit) ----
   // Closure state is populated via loadAll() (see file header note). saveWallpaper and
-  // saveWallpaperEffects deliberately do NOT call markSyncedDataChanged.
+  // saveWallpaperEffect deliberately do NOT call markSyncedDataChanged.
 
   describe('saveItems', () => {
     it('an unchanged mirror commits nothing and marks nothing (D3)', async () => {
@@ -265,7 +266,7 @@ describe('app.js storage/state (batch 2, task 1)', () => {
     it.each([
       ['stale', null], ['unchanged', null],
       ['lock-timeout', 'store.toast.busy'], ['lock-lost', 'store.toast.busy'],
-      ['write-failed', 'store.toast.writeFailed'], ['write-unknown', 'store.toast.writeFailed'],
+      ['write-failed', 'store.toast.writeFailed'],
       ['quarantined-lossy', 'store.toast.writeFailed'],
     ])('%s -> %s', (status, key) => {
       app.reportCommitResult({ status });
@@ -279,6 +280,12 @@ describe('app.js storage/state (batch 2, task 1)', () => {
     ])('aborted %s -> %s', (reason, key) => {
       app.reportCommitResult({ status: 'aborted', reason });
       expect(toastSpy).toHaveBeenCalledWith(key, 'error');
+    });
+
+    it('write-unknown asks in the store dialog instead of a toast (Task 11b)', () => {
+      app.reportCommitResult({ status: 'write-unknown', cid: 'c-unknown' });
+      expect(toastSpy).not.toHaveBeenCalled();
+      expect(document.getElementById('store-dialog-overlay').classList.contains('hidden')).toBe(false);
     });
 
     it('accepts a bare status string (prefs.set)', () => {
@@ -316,18 +323,18 @@ describe('app.js storage/state (batch 2, task 1)', () => {
     });
   });
 
-  describe('saveWallpaperEffects', () => {
+  describe('saveWallpaperEffect', () => {
     // Known limitation: wallpaperBlur/wallpaperDim are closure-private with no
     // public setter, so only the default {0, 0} state is testable here.
-    it('persists default blur=0 and dim=0, does NOT call markSyncedDataChanged', async () => {
+    it('persists only the given key (blur=0), does NOT call markSyncedDataChanged', async () => {
       const markMock = vi.fn().mockResolvedValue();
       globalThis.markLocalCloudDataChanged = markMock;
 
       await app.loadAll();
-      await app.saveWallpaperEffects();
+      await app.saveWallpaperEffect('blur');
 
       expect(cs._data.startpage_wallpaper_blur).toBe(0);
-      expect(cs._data.startpage_wallpaper_dim).toBe(0);
+      expect(cs._data).not.toHaveProperty('startpage_wallpaper_dim');
       expect(markMock).not.toHaveBeenCalled();
     });
   });
@@ -736,8 +743,8 @@ describe('app.js storage/state (batch 2, task 1)', () => {
         await appNoChrome.setMainGridColumns(10, true);
 
         expect(setItemSpy).not.toHaveBeenCalled();
-        // The reason-specific copy (store.toast.lockUnavailable) comes with stage 2 Task 11b.
-        expect(toastSpy).toHaveBeenCalledWith(globalThis.t('toast.syncStorageReadOnly'), 'error');
+        // The read-only reason table (Task 11b): lock-unavailable has its own copy.
+        expect(toastSpy).toHaveBeenCalledWith(globalThis.t('store.toast.lockUnavailable'), 'error');
         expect(markMock).not.toHaveBeenCalled();
       });
     });

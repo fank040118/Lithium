@@ -81,11 +81,32 @@
         readOnlyAction: '本地数据读取失败，无法执行此操作；请刷新页面后重试。',
         busy: '其他标签页正在保存，请稍后重试。',
         targetMissing: '该项已在其他标签页中被修改或删除，本次修改未保存。',
+        forked: '你刚才的修改被其他标签页的保存覆盖，页面已显示最新内容；如有需要请重新修改。',
+        lockUnavailable: '扩展的后台暂时不可用，本页为只读，修改不会保存；请稍后刷新页面。',
+        reloadRequired: '扩展已更新或重新加载，本页无法再保存；请刷新页面。',
+        updateRequired: '本地数据来自更新版本的 Lithium，本页为只读；请更新扩展。',
+      },
+
+      dialog: {
+        writeUnknown: {
+          title: '无法确认是否已保存',
+          body: '刚才的修改可能没有保存成功。可以重新保存一次，或忽略。',
+          forkedBody: '刚才的修改与其他标签页的保存同时发生，已被覆盖。可以重新保存一次，或忽略。',
+          resave: '重新保存',
+          ignore: '忽略',
+        },
+        clocksChanged: {
+          title: '时钟已在其他地方修改',
+          body: '打开设置后，时钟已在其他标签页中被修改。要用你的设置覆盖，还是放弃本次修改？',
+          overwrite: '覆盖',
+          discard: '放弃',
+        },
       },
 
       quarantine: {
         title: '有数据无法识别',
         body: '{count} 条数据无法识别，已备份。继续同步会从云端移除它们。',
+        bodyWithCloud: '{count} 项数据无法识别，已备份；云端也有无法识别的数据，已备份。继续同步会从云端移除这些内容。',
         continue: '继续同步',
         notNow: '暂不同步',
         sidebarHint: '有无法识别的数据，云同步已暂停。',

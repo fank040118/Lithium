@@ -240,8 +240,11 @@ describe('app.js on LithiumStore', () => {
     expect(page.run('wallpaperBlur')).toBe(7);
     expect(page.run('wallpaperDim')).toBe(80);
 
-    page.run('wallpaperBlur = 3; wallpaperDim = 20');
-    await S.runSettled(world, page, 'saveWallpaperEffects()');
+    // One slider at a time, as the UI does (each release commits its own key).
+    page.run('wallpaperBlur = 3');
+    await S.runSettled(world, page, "saveWallpaperEffect('blur')");
+    page.run('wallpaperDim = 20');
+    await S.runSettled(world, page, "saveWallpaperEffect('dim')");
     await S.runSettled(world, page, 'removeWallpaperAction()');
     expect(world.storage.dump()).toMatchObject({ startpage_wallpaper_blur: 3, startpage_wallpaper_dim: 20 });
     expect(world.storage.dump().startpage_wallpaper).toBeUndefined();

@@ -81,11 +81,32 @@
         readOnlyAction: 'Local data could not be read, so this action is unavailable. Reload the page and try again.',
         busy: 'Another tab is saving. Please try again in a moment.',
         targetMissing: 'This item was changed or removed in another tab, so your edit was not saved.',
+        forked: 'Your last change was overwritten by a save in another tab. The page shows the latest content; make the change again if needed.',
+        lockUnavailable: 'The extension background is unavailable right now. This page is read-only and changes are not saved; reload the page later.',
+        reloadRequired: 'The extension was updated or reloaded, so this page can no longer save. Reload the page.',
+        updateRequired: 'Your local data comes from a newer version of Lithium. This page is read-only; update the extension.',
+      },
+
+      dialog: {
+        writeUnknown: {
+          title: 'Could not confirm the save',
+          body: 'Your last change may not have been saved. You can save it again, or ignore this.',
+          forkedBody: 'Your last change happened at the same time as a save in another tab and was overwritten. You can save it again, or ignore this.',
+          resave: 'Save again',
+          ignore: 'Ignore',
+        },
+        clocksChanged: {
+          title: 'Clocks changed elsewhere',
+          body: 'The clocks were changed in another tab after you opened the settings. Overwrite them with your settings, or discard your changes?',
+          overwrite: 'Overwrite',
+          discard: 'Discard',
+        },
       },
 
       quarantine: {
         title: 'Some data was not recognized',
         body: '{count} item(s) could not be recognized and were backed up. Continuing to sync will remove them from the cloud.',
+        bodyWithCloud: '{count} item(s) could not be recognized and were backed up, and the cloud also has data that could not be recognized (backed up). Continuing to sync will remove them from the cloud.',
         continue: 'Continue syncing',
         notNow: 'Not now',
         sidebarHint: 'Some data was not recognized, so cloud sync is paused.',

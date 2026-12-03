@@ -108,7 +108,7 @@ describe('storage.local writers (D1)', () => {
     await S.runSettled(world, page, "runCommit(LithiumMutations.setWholeField('clocks', [{ id: 'c9', tz: 'Asia/Tokyo', key: 'tokyo' }]))");
     await S.runSettled(world, page, 'setMainGridColumns(10, true)');
     page.run('wallpaperBlur = 4');
-    await S.runSettled(world, page, 'saveWallpaperEffects()');
+    await S.runSettled(world, page, "saveWallpaperEffect('blur')");
     await S.runSettled(world, page, 'removeWallpaperAction()');
     await world.clock.advance(S.DEBOUNCE_MS + 100);
 

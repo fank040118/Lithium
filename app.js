@@ -64,9 +64,9 @@ let toastTimer = null;
 // place before committing the whole list (saveItems); a write that does not
 // land puts the mirror back (reportCommitResult).
 
-// Set after the first blocked write so the read-only toast is shown only once
-// per page session; repeated edits must not spam the user.
-let _storageReadOnlyToastShown = false;
+// Read-only notices already shown on this page (one per notice key): repeated
+// blocked edits must not spam the user.
+const _readOnlyNoticesShown = new Set();
 
 async function markSyncedDataChanged(options = {}) {
   // A read-only page (failed read) holds an empty view; marking it as a local
@@ -79,25 +79,64 @@ async function markSyncedDataChanged(options = {}) {
 // Commits `mutator` (LithiumMutations) through the store. On 'ok' the sync
 // layer is told about the local change (ruling F10; stage 2 Task 13 moves dirty
 // tracking to cids and removes this call); every other result is reported.
-// Resolves the CommitResult.
-async function runCommit(mutator, opts) {
+// `hooks.onPreconditionFailed(result)`: the entry's own answer to an
+// aborted('precondition-failed') (the clock panel's overwrite / discard
+// question). Resolves the CommitResult.
+async function runCommit(mutator, opts, hooks = {}) {
   const result = await LithiumStore.commit(mutator, opts);
   // write-unknown may have landed: mark it too, so it is compared before any landing over it
   // (a spurious compare is the safe direction).
   if (result.status === 'ok' || result.status === 'write-unknown') await markSyncedDataChanged();
-  if (result.status !== 'ok') reportCommitResult(result);
+  if (result.status !== 'ok') {
+    reportCommitResult(result, {
+      // "Save again" re-runs the same mutator (a fresh commit at the queue tail).
+      onRetry: () => runCommit(mutator, opts, hooks),
+      onPreconditionFailed: hooks.onPreconditionFailed,
+    });
+  }
   return result;
 }
 
 // Aborts the user caused by acting on something another page changed (spec §4.4).
 const TARGET_MISSING_REASONS = Object.freeze(['target-missing', 'parent-missing']);
 
+// The notice for a page that refuses writes, by why it is read-only (Task 11
+// read-only reason table). A lock client that can never reconnect (the
+// extension was reloaded or updated) needs a page reload whatever the reason.
+// null: no reason yet (the first load is still running), nothing to say.
+function readOnlyNoticeKey() {
+  const lockState = typeof LithiumStore.lockState === 'function' ? LithiumStore.lockState() : null;
+  if (lockState === 'terminal') return 'store.toast.reloadRequired';
+  switch (LithiumStore.status().readOnlyReason) {
+    case 'read-failed':
+    case 'page-failed':
+      return 'toast.syncStorageReadOnly';
+    case 'lock-unavailable': return 'store.toast.lockUnavailable';
+    case 'unsupported-schema': return 'store.toast.updateRequired';
+    default: return null;
+  }
+}
+
+// Once per page and notice key.
+function showReadOnlyNotice() {
+  const key = readOnlyNoticeKey();
+  if (!key) {
+    console.warn('[Lithium] Write skipped: the store has not finished loading.');
+    return;
+  }
+  console.warn('[Lithium] Storage write skipped: the store is read-only, not overwriting stored data.');
+  if (_readOnlyNoticesShown.has(key)) return;
+  _readOnlyNoticesShown.add(key);
+  showToast(t(key), 'error');
+}
+
 // Tells the user about a non-ok write result (ruling F22) and puts the page
 // back on what the store holds: write entries may have touched the mirror
 // before committing (the transitional whole-items commits), and a write that
 // did not land must not stay on screen. Accepts a status string (prefs.set) or
-// a result object.
-function reportCommitResult(result) {
+// a result object. `onRetry`: re-runs the write (offered for write-unknown);
+// `onPreconditionFailed`: see runCommit.
+function reportCommitResult(result, { onRetry = null, onPreconditionFailed = null } = {}) {
   const r = typeof result === 'string' ? { status: result } : (result || { status: 'write-failed' });
   if (r.status === 'ok') return;
   resyncFromStore({ force: true });
@@ -111,20 +150,19 @@ function reportCommitResult(result) {
       return;
     case 'read-only':
     case 'lock-unavailable':
-      // During the first load there is no reason yet: the write was just too early.
-      if (r.status === 'read-only' && !LithiumStore.status().readOnlyReason) {
-        console.warn('[Lithium] Write skipped: the store has not finished loading.');
-        return;
-      }
-      console.warn('[Lithium] Storage write skipped: the store is read-only, not overwriting stored data.');
-      if (!_storageReadOnlyToastShown) {
-        _storageReadOnlyToastShown = true;
-        showToast(t('toast.syncStorageReadOnly'), 'error');
-      }
+      showReadOnlyNotice();
+      return;
+    case 'write-unknown':
+      console.warn('[Lithium] Write outcome unknown:', r.cid || '', r.forked ? '(forked)' : '');
+      showWriteUnknownDialog(r, onRetry);
       return;
     case 'aborted':
       if (TARGET_MISSING_REASONS.includes(r.reason)) {
         showToast(t('store.toast.targetMissing'), 'error');
+        return;
+      }
+      if (r.reason === 'precondition-failed' && typeof onPreconditionFailed === 'function') {
+        onPreconditionFailed(r);
         return;
       }
       break;
@@ -136,6 +174,102 @@ function reportCommitResult(result) {
   }
   console.warn('[Lithium] Write not saved:', r.status, r.reason || '');
   showToast(t('store.toast.writeFailed'), 'error');
+}
+
+// ---- Store dialog (stage-2 temporary UI, overview P9) ----
+// One alert dialog for the store's questions (write outcome unknown, clocks
+// changed elsewhere), built on the stage-1 quarantine prompt's overlay and
+// dialog classes; stage 4 replaces it with the designed dialogs. A new
+// question replaces the one on display. `key` identifies what it is about.
+let _storeDialog = null; // { key } while shown
+
+function storeDialogElements() {
+  let overlay = document.getElementById('store-dialog-overlay');
+  if (!overlay) {
+    overlay = document.createElement('div');
+    overlay.id = 'store-dialog-overlay';
+    overlay.className = 'overlay overlay-mid hidden';
+    overlay.setAttribute('role', 'alertdialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-labelledby', 'store-dialog-title');
+    overlay.innerHTML = '<div class="dialog-card"><h2 id="store-dialog-title" class="dialog-title"></h2>'
+      + '<p id="store-dialog-body" class="dialog-text"></p><div id="store-dialog-actions" class="dialog-actions"></div></div>';
+    document.body.appendChild(overlay);
+  }
+  return {
+    overlay,
+    title: overlay.querySelector('#store-dialog-title'),
+    body: overlay.querySelector('#store-dialog-body'),
+    actions: overlay.querySelector('#store-dialog-actions'),
+  };
+}
+
+// actions: [{ id, labelKey, onClick }] in display order; every action closes the dialog first.
+function showStoreDialog({ key = null, titleKey, bodyKey, bodyParams, actions }) {
+  const el = storeDialogElements();
+  el.title.textContent = t(titleKey);
+  el.body.textContent = t(bodyKey, bodyParams);
+  el.actions.replaceChildren(...actions.map((action) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn-secondary';
+    btn.dataset.action = action.id;
+    btn.textContent = t(action.labelKey);
+    btn.addEventListener('click', () => {
+      hideStoreDialog();
+      if (typeof action.onClick === 'function') action.onClick();
+    });
+    return btn;
+  }));
+  el.overlay.classList.remove('hidden');
+  _storeDialog = { key };
+  return _storeDialog;
+}
+
+function hideStoreDialog() {
+  document.getElementById('store-dialog-overlay')?.classList.add('hidden');
+  _storeDialog = null;
+}
+
+// ---- Write outcome unknown and data forks (spec §4.4 commit verdict, D29; R5-n4) ----
+// cids this page already asked about, and writes it already told of a fork of: one notice each.
+const _writeUnknownCids = new Set();
+const _forkNoticeCids = new Set();
+
+const writeUnknownKey = (cid) => `write-unknown:${cid}`;
+
+function showWriteUnknownDialog(result, onRetry) {
+  const cid = result.cid || null;
+  if (cid !== null) {
+    if (_writeUnknownCids.has(cid)) return;
+    _writeUnknownCids.add(cid);
+  }
+  const actions = [{ id: 'ignore', labelKey: 'store.dialog.writeUnknown.ignore' }];
+  if (typeof onRetry === 'function') {
+    actions.push({ id: 'resave', labelKey: 'store.dialog.writeUnknown.resave', onClick: () => { onRetry(); } });
+  }
+  showStoreDialog({
+    key: cid === null ? null : writeUnknownKey(cid),
+    titleKey: 'store.dialog.writeUnknown.title',
+    bodyKey: result.forked ? 'store.dialog.writeUnknown.forkedBody' : 'store.dialog.writeUnknown.body',
+    actions,
+  });
+}
+
+// A write of this page was overwritten by another one (fork, D29). The open
+// question about that write switches to the fork copy; otherwise one toast per
+// overwritten write. A read-only page says nothing (ruling R-T11a): it cannot
+// act on it and already shows its read-only notice.
+function handleForkEvent(event) {
+  if (!event.mine || LithiumStore.status().readOnly) return;
+  const cid = event.overwrittenCid;
+  if (_storeDialog && _storeDialog.key === writeUnknownKey(cid)) {
+    document.getElementById('store-dialog-body').textContent = t('store.dialog.writeUnknown.forkedBody');
+    return;
+  }
+  if (_writeUnknownCids.has(cid) || _forkNoticeCids.has(cid)) return; // already asked / told
+  _forkNoticeCids.add(cid);
+  showToast(t('store.toast.forked'), 'error');
 }
 
 const $ = (sel) => document.querySelector(sel);
@@ -270,16 +404,23 @@ function applyMainGridColumns(columns = mainGridColumns) {
   updateGridColumnsControls(columns);
 }
 
-// persist false: the slider is still moving, only the preview changes (the
-// mirror keeps the stored value). persist true: commits the value; the page
-// follows the store's data event (an unchanged value re-renders from the store).
+// The grid slider's value while it is being dragged (null otherwise): a data
+// event during the drag re-renders around it instead of snapping it back.
+let _gridColumnsPreview = null;
+
+// persist=false: the slider is still moving (`input`), only the preview changes
+// (the mirror keeps the stored value). persist=true: the drag ended (`change`):
+// commits the value once (spec §4.4 "continuous controls commit when the
+// operation ends"); the page follows the store's data event.
 function setMainGridColumns(value, persist = false) {
   const nextValue = clampMainGridColumns(value);
   if (!persist) {
+    _gridColumnsPreview = nextValue;
     applyMainGridColumns(nextValue);
     updateGridItemSizes();
     return Promise.resolve(null);
   }
+  _gridColumnsPreview = null;
   return runCommit(LithiumMutations.setGridColumns(nextValue));
 }
 
@@ -357,7 +498,7 @@ async function loadAll() {
 
 // Everything on the page that shows the synced fields (D9: the values the store read).
 function renderDataViews() {
-  applyMainGridColumns();
+  applyMainGridColumns(_gridColumnsPreview ?? mainGridColumns);
   render();
   const engineName = $('#engine-name');
   if (engineName) engineName.textContent = getSelectedEngine().name;
@@ -387,6 +528,7 @@ function resyncFromStore({ force = false } = {}) {
 // recovery load or a read-only transition may change the snapshot without a
 // data event) re-sync the page; `prefs` re-reads the wallpaper (cross-page).
 function handleStoreEvent(event) {
+  if (event.type === 'fork') handleForkEvent(event);
   if (event.type === 'data' || event.type === 'status') resyncFromStore();
   if (event.type === 'status') syncReadFailedNotice();
   if (event.type === 'prefs') {
@@ -396,11 +538,28 @@ function handleStoreEvent(event) {
 
 // Wallpaper and its blur/dim effects are preferences, independent of the data
 // status (P-L3): they load even when the data read failed.
+// A failed preference read shows 0 / no wallpaper but says so (addendum C
+// prefs row): the effect sliders are then disabled so they cannot commit the
+// zeros over the stored values.
+let _prefsReadFailed = false;
+// The effect slider being dragged ('blur' | 'dim' | null): a prefs event during
+// the drag keeps its value.
+let _effectDragging = null;
+
+function updateEffectSlidersEnabled() {
+  for (const id of ['#wallpaper-blur-range', '#wallpaper-dim-range']) {
+    const range = $(id);
+    if (range) range.disabled = _prefsReadFailed;
+  }
+}
+
 async function loadPrefs() {
   const prefs = await LithiumStore.prefs.get();
+  _prefsReadFailed = prefs.readFailed === true;
   wallpaper = prefs.wallpaper;
   wallpaperBlur = prefs.blur;
   wallpaperDim = prefs.dim;
+  updateEffectSlidersEnabled();
 }
 
 // Transitional (stage 2 Task 11; Task 12 replaces it with per-item mutators):
@@ -414,23 +573,31 @@ function saveItems() {
 async function refreshPrefsFromStore() {
   const prefs = await LithiumStore.prefs.get();
   if (prefs.readFailed) return;
+  _prefsReadFailed = false;
   wallpaper = prefs.wallpaper;
-  wallpaperBlur = prefs.blur;
-  wallpaperDim = prefs.dim;
+  if (_effectDragging !== 'blur') wallpaperBlur = prefs.blur;
+  if (_effectDragging !== 'dim') wallpaperDim = prefs.dim;
+  updateEffectSlidersEnabled();
   applyWallpaper();
   applyWallpaperEffects();
 }
 
-async function saveWallpaper() {
-  const result = await LithiumStore.prefs.set({ wallpaper });
-  // The message names the storage so getWallpaperUploadErrorMessage() reports
-  // the usual cause (the quota) to the user.
-  if (result !== 'ok') throw new Error('Wallpaper storage write failed');
+// Writes the wallpaper preference. Never throws (addendum C, review m9):
+// resolves prefs.set's status, the callers report it and roll back.
+function saveWallpaper() {
+  return LithiumStore.prefs.set({ wallpaper });
 }
 
-async function saveWallpaperEffects() {
-  const result = await LithiumStore.prefs.set({ blur: wallpaperBlur, dim: wallpaperDim });
-  if (result !== 'ok') showToast(t('store.toast.writeFailed'), 'error');
+// Commits only the effect whose slider was released (`key`: 'blur' | 'dim';
+// addendum C prefs row): a slider never writes the other value. Nothing is
+// committed after a failed preference read. Resolves the status ('read-failed'
+// when nothing was committed for that reason).
+async function saveWallpaperEffect(key) {
+  if (_prefsReadFailed) return 'read-failed';
+  const value = key === 'blur' ? wallpaperBlur : wallpaperDim;
+  const result = await LithiumStore.prefs.set({ [key]: value });
+  if (result !== 'ok') reportCommitResult(result);
+  return result;
 }
 
 function applyWallpaperEffects() {
@@ -1004,28 +1171,36 @@ async function handleWallpaperUpload(e) {
   const file = e.target.files[0];
   if (!file) return;
   const previous = wallpaper;
+  e.target.value = '';
+  let processed;
   try {
-    wallpaper = await processWallpaper(file);
-    await saveWallpaper();
-    applyWallpaper();
+    processed = await processWallpaper(file);
   } catch (err) {
-    wallpaper = previous; // not persisted: keep memory consistent with what is stored
+    // Only the image processing step reports through getWallpaperUploadErrorMessage().
     console.error('Wallpaper upload failed:', err);
     showToast(getWallpaperUploadErrorMessage(err), 'error');
+    return;
   }
-  e.target.value = '';
+  wallpaper = processed;
+  const result = await saveWallpaper();
+  if (result !== 'ok') {
+    wallpaper = previous; // not persisted: keep memory consistent with what is stored
+    // A failed write of a large image is almost always the quota (addendum C, review m3).
+    if (result === 'write-failed') showToast(t('toast.wallpaperSaveFailedQuota'), 'error');
+    else reportCommitResult(result);
+  }
+  applyWallpaper();
 }
 
 async function removeWallpaperAction() {
   const previous = wallpaper;
   wallpaper = null;
-  try {
-    await saveWallpaper();
-  } catch (err) {
+  const result = await saveWallpaper();
+  if (result !== 'ok') {
     // Not persisted: keep memory and view consistent with what is stored.
-    console.warn('[Lithium] Failed to remove the wallpaper:', err);
+    console.warn('[Lithium] Failed to remove the wallpaper:', result);
     wallpaper = previous;
-    showToast(t('store.toast.writeFailed'), 'error');
+    reportCommitResult(result); // write-failed -> store.toast.writeFailed
   }
   applyWallpaper();
 }
@@ -1471,6 +1646,9 @@ function getCurrentType() {
 // Driven by LithiumStore's `quarantine` events. Reuses the existing overlay /
 // dialog / button classes only; stage 4 replaces it with the designed dialog.
 let quarantinePromptDismissedAt = null; // `at` of the record the user chose "not now" for
+// The record the prompt shows (spec §17 row 31): a choice is made about THIS record, so resolve()
+// gets it as `prompted` and answers 'record-changed' if the stored one moved on since.
+let quarantinePromptRecord = null;
 let quarantineUiBound = false;
 
 function getQuarantineStore() {
@@ -1478,14 +1656,19 @@ function getQuarantineStore() {
   return store && store.quarantine ? store : null;
 }
 
+// With cloud backups referenced (cloudBackupKeys, M-2) the prompt says the cloud
+// has unrecognized content too: one "continue" covers both (user ruling 2026-12-03).
 function renderQuarantinePromptText(q) {
   const body = $('#store-quarantine-body');
-  if (body) body.textContent = t('store.quarantine.body', { count: q ? q.droppedCount : 0 });
+  if (!body) return;
+  const cloudLossy = !!q && Array.isArray(q.cloudBackupKeys) && q.cloudBackupKeys.length > 0;
+  body.textContent = t(cloudLossy ? 'store.quarantine.bodyWithCloud' : 'store.quarantine.body', { count: q ? q.droppedCount : 0 });
 }
 
 function showQuarantinePrompt(q) {
   const overlay = $('#store-quarantine-overlay');
   if (!overlay) return;
+  quarantinePromptRecord = q;
   renderQuarantinePromptText(q);
   overlay.classList.remove('hidden');
 }
@@ -1512,12 +1695,20 @@ function syncQuarantineUi() {
 async function handleQuarantineChoice(choice) {
   const store = getQuarantineStore();
   if (!store) return;
+  const prompted = quarantinePromptRecord;
   if (choice === 'not-now') {
-    const q = store.quarantine.get();
-    if (q) quarantinePromptDismissedAt = q.at;
+    if (prompted) quarantinePromptDismissedAt = prompted.at;
     hideQuarantinePrompt();
   }
-  const result = await store.quarantine.resolve(choice);
+  const result = await store.quarantine.resolve(choice, { prompted });
+  // The stored record moved on since the prompt was shown (a cloud backup was appended, another
+  // page replaced it): ask again about the current one, nothing was written.
+  if (result === 'record-changed') {
+    const current = store.quarantine.get();
+    if (current && current.consent === null) showQuarantinePrompt(current);
+    else syncQuarantineUi();
+    return;
+  }
   // 'not-now' saves nothing, so it has nothing to report as failed (ledger T3).
   if (result !== 'ok' && choice === 'continue') {
     showToast(t('store.quarantine.writeFailed'), 'error');
@@ -1925,7 +2116,12 @@ function renderClockSettings() {
     : `<p class="clock-limit-msg">${escapeHtml(t('dialog.clockSettings.atLimit', { max: MAX_CLOCKS }))}</p>`);
 }
 
+// The stored clocks the open panel started from (Q5): a submit commits only
+// while the store still holds them.
+let clockPanelExpected = null;
+
 function showClockSettings() {
+  clockPanelExpected = deepClone(clocks);
   tempClocks = deepClone(getDisplayClocks());
   renderClockSettings();
   $('#clock-overlay').classList.remove('hidden');
@@ -1947,10 +2143,38 @@ function saveClockSettings() {
       key: opt.dataset.key || getCityKeyForTz(sel.value) || null,
     });
   });
+  const expectedPrev = clockPanelExpected ?? deepClone(clocks);
   hideClockSettings();
-  // The panel's starting point is not compared yet (stage 2 Task 11b adds the
-  // expectedPrev check and the overwrite / discard question, Q5).
-  return runCommit(LithiumMutations.setWholeField('clocks', newClocks));
+  clockPanelExpected = null;
+  return commitClocks(expectedPrev, newClocks);
+}
+
+// Commits the clock list while the store still holds `expectedPrev`. If another
+// page changed the clocks since the panel opened, the user is asked (Q5):
+// overwrite re-submits against the clocks stored now, discard keeps theirs.
+function commitClocks(expectedPrev, next) {
+  return runCommit(LithiumMutations.setClocks(expectedPrev, next), undefined, {
+    onPreconditionFailed: () => askClocksOverwrite(next),
+  });
+}
+
+function askClocksOverwrite(next) {
+  showStoreDialog({
+    key: 'clocks-changed',
+    titleKey: 'store.dialog.clocksChanged.title',
+    bodyKey: 'store.dialog.clocksChanged.body',
+    actions: [
+      { id: 'discard', labelKey: 'store.dialog.clocksChanged.discard' },
+      {
+        id: 'overwrite',
+        labelKey: 'store.dialog.clocksChanged.overwrite',
+        onClick: () => {
+          const current = LithiumStore.snapshot().fields;
+          if (current) commitClocks(current.clocks, next);
+        },
+      },
+    ],
+  });
 }
 
 const SVG_EXTERNAL_LINK = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>';
@@ -2297,17 +2521,25 @@ function setupEventListeners() {
   const dimRange = $('#wallpaper-dim-range');
   if (blurRange) {
     blurRange.addEventListener('input', (e) => {
+      _effectDragging = 'blur';
       wallpaperBlur = parseInt(e.target.value, 10);
       applyWallpaperEffects();
     });
-    blurRange.addEventListener('change', () => saveWallpaperEffects());
+    blurRange.addEventListener('change', () => {
+      _effectDragging = null;
+      saveWallpaperEffect('blur');
+    });
   }
   if (dimRange) {
     dimRange.addEventListener('input', (e) => {
+      _effectDragging = 'dim';
       wallpaperDim = parseInt(e.target.value, 10);
       applyWallpaperEffects();
     });
-    dimRange.addEventListener('change', () => saveWallpaperEffects());
+    dimRange.addEventListener('change', () => {
+      _effectDragging = null;
+      saveWallpaperEffect('dim');
+    });
   }
 
   $('#icon-upload-btn').addEventListener('click', () => {
@@ -2587,7 +2819,7 @@ window.addEventListener('lithium:langchange', () => {
   // Quarantine prompt (if open): the body text carries the localized count.
   const quarantineOverlay = $('#store-quarantine-overlay');
   if (quarantineOverlay && !quarantineOverlay.classList.contains('hidden')) {
-    renderQuarantinePromptText(getQuarantineStore()?.quarantine.get() ?? null);
+    renderQuarantinePromptText(quarantinePromptRecord ?? getQuarantineStore()?.quarantine.get() ?? null);
   }
 
   // Toast: in-flight messages already committed are intentionally left as-is.

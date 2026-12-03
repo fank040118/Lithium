@@ -1503,10 +1503,21 @@
     return status();
   }
 
+  // The lock client's state ('ready' | 'connecting' | 'unavailable' | 'terminal' | ...), for the
+  // page's read-only notice: 'terminal' (the extension context is gone) needs a page reload.
+  function lockState() {
+    try {
+      return getLockClient().state();
+    } catch {
+      return null;
+    }
+  }
+
   globalThis.LithiumStore = Object.freeze({
     load: reload,
     failClosed,
     status,
+    lockState,
     snapshot,
     commit,
     rebuild,

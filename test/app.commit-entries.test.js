@@ -98,7 +98,7 @@ describe('non-item write entries keep another page\'s concurrent change (spec §
     const { world, a, b } = await twoPages();
     a.run('wallpaperBlur = 4');
 
-    await runConcurrently(world, [[a, 'saveWallpaperEffects()'], [b, 'setMainGridColumns(11, true)']]);
+    await runConcurrently(world, [[a, "saveWallpaperEffect('blur')"], [b, 'setMainGridColumns(11, true)']]);
 
     expect(world.storage.dump().startpage_wallpaper_blur).toBe(4);
     expect(stored(world).grid_columns).toBe(11);
@@ -129,7 +129,7 @@ describe('the page follows the store (D9)', () => {
     a.run("wallpaper = 'data:image/png;base64,BBBB'");
     await S.runSettled(world, a, 'saveWallpaper()');
     a.run('wallpaperDim = 30');
-    await S.runSettled(world, a, 'saveWallpaperEffects()');
+    await S.runSettled(world, a, "saveWallpaperEffect('dim')");
     await world.clock.advance(100);
 
     expect(b.run('wallpaper')).toBe('data:image/png;base64,BBBB');
@@ -363,5 +363,354 @@ describe('write results on the page (ruling F22)', () => {
     globalThis.LithiumStore.failClosed();
     app.syncReadFailedNotice();
     expect(hint().classList.contains('hidden')).toBe(false);
+  });
+});
+
+// ---- Task 11b: the UX on top of runCommit ----------------------------------------------------
+
+// One page on the app module (no world): the store over a mock storage, the page subscribed like init().
+async function bootUnit({ seed = seedStoreRecords({}), lockClient, failGet } = {}) {
+  installAppDomFixture();
+  globalThis.t = (key, params) => (params && params.count !== undefined ? `${key}:${params.count}` : key);
+  const cs = createMockChromeStorage(seed);
+  if (failGet) {
+    const realGet = cs.storage.local.get;
+    cs.storage.local.get = async (keys) => {
+      const list = Array.isArray(keys) ? keys : [keys];
+      if (failGet(list)) throw new Error('read failed');
+      return realGet(keys);
+    };
+  }
+  globalThis.chrome = { storage: { local: cs.storage.local } };
+  const app = loadAppModule(lockClient ? { lockClient } : {});
+  await app.loadAll();
+  await app.loadPrefs();
+  globalThis.LithiumStore.subscribe(app.handleStoreEvent);
+  const toastSpy = vi.spyOn(globalThis, 'showToast').mockImplementation(() => {});
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  return { app, cs, toastSpy };
+}
+
+const dialog = () => document.getElementById('store-dialog-overlay');
+const dialogOpen = () => !!dialog() && !dialog().classList.contains('hidden');
+const dialogBody = () => document.getElementById('store-dialog-body').textContent;
+const clickDialog = (action) => document.querySelector(`#store-dialog-actions [data-action="${action}"]`).click();
+// A LithiumStore whose commit answers from `results` (then the real one), every call recorded.
+function scriptedCommits(results) {
+  const real = globalThis.LithiumStore;
+  const calls = [];
+  globalThis.LithiumStore = {
+    ...real,
+    commit: (mutator, opts) => {
+      calls.push(mutator);
+      return results.length > 0 ? Promise.resolve(results.shift()) : real.commit(mutator, opts);
+    },
+  };
+  return calls;
+}
+
+describe('Task 11b: write-unknown and forks (spec §4.4 verdict, D29; R5-n4, R-T11a)', () => {
+  afterEach(() => {
+    document.body.innerHTML = '';
+    delete globalThis.chrome;
+    delete globalThis.t;
+    vi.restoreAllMocks();
+  });
+
+  it('write-unknown dialog offers resave and dedups by cid', async () => {
+    const { app } = await bootUnit();
+    const calls = scriptedCommits([
+      { status: 'write-unknown', cid: 'w1' },
+      { status: 'write-unknown', cid: 'w1' },
+    ]);
+    const mutator = globalThis.LithiumMutations.setGridColumns(10);
+
+    await app.runCommit(mutator);
+    expect(dialogOpen()).toBe(true);
+    expect(dialogBody()).toBe('store.dialog.writeUnknown.body');
+
+    clickDialog('resave'); // re-runs the same mutator; the same cid is not asked about again
+    await vi.waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1]).toBe(mutator);
+    expect(dialogOpen()).toBe(false);
+
+    await app.runCommit(mutator); // third call: the real store
+    expect(calls[2]).toBe(mutator);
+    expect(globalThis.LithiumStore.snapshot().fields.grid_columns).toBe(10);
+    expect(dialogOpen()).toBe(false);
+  });
+
+  it('a forked write-unknown shows the fork copy; ignore closes it', async () => {
+    const { app } = await bootUnit();
+    scriptedCommits([{ status: 'write-unknown', cid: 'w2', forked: true }]);
+    await app.runCommit(globalThis.LithiumMutations.setGridColumns(9));
+    expect(dialogBody()).toBe('store.dialog.writeUnknown.forkedBody');
+    clickDialog('ignore');
+    expect(dialogOpen()).toBe(false);
+  });
+
+  it('a fork of the write an open write-unknown dialog asks about replaces its copy instead of a second notice', async () => {
+    const { app, toastSpy } = await bootUnit();
+    scriptedCommits([{ status: 'write-unknown', cid: 'w3' }]);
+    await app.runCommit(globalThis.LithiumMutations.setGridColumns(9));
+
+    app.handleStoreEvent({ type: 'fork', mine: true, overwrittenCid: 'w3', cid: 'x' });
+
+    expect(dialogBody()).toBe('store.dialog.writeUnknown.forkedBody');
+    expect(toastSpy).not.toHaveBeenCalled();
+  });
+
+  it('a fork of this page\'s write shows the forked toast once; others\' forks and read-only pages show none', async () => {
+    const { app, toastSpy } = await bootUnit();
+    app.handleStoreEvent({ type: 'fork', mine: false, overwrittenCid: 'o1', cid: 'x' });
+    expect(toastSpy).not.toHaveBeenCalled();
+    app.handleStoreEvent({ type: 'fork', mine: true, overwrittenCid: 'm1', cid: 'x' });
+    app.handleStoreEvent({ type: 'fork', mine: true, overwrittenCid: 'm1', cid: 'x' });
+    expect(toastSpy.mock.calls.filter(([key]) => key === 'store.toast.forked')).toHaveLength(1);
+
+    globalThis.LithiumStore.failClosed();
+    toastSpy.mockClear();
+    app.handleStoreEvent({ type: 'fork', mine: true, overwrittenCid: 'm2', cid: 'x' });
+    expect(toastSpy).not.toHaveBeenCalledWith('store.toast.forked', 'error');
+  });
+});
+
+describe('Task 11b: read-only notices by reason', () => {
+  afterEach(() => {
+    document.body.innerHTML = '';
+    delete globalThis.chrome;
+    delete globalThis.t;
+    vi.restoreAllMocks();
+  });
+
+  it('unsupported-schema refuses edits with updateRequired, once per page', async () => {
+    const seed = seedStoreRecords({}, { record: { schema: 2 } });
+    const { app, toastSpy } = await bootUnit({ seed });
+    expect(globalThis.LithiumStore.status().readOnlyReason).toBe('unsupported-schema');
+
+    await app.setMainGridColumns(10, true);
+    await app.setMainGridColumns(11, true);
+
+    expect(toastSpy.mock.calls).toEqual([['store.toast.updateRequired', 'error']]);
+    expect(document.getElementById('store-read-failed-hint').classList.contains('hidden')).toBe(true);
+  });
+
+  it('a terminal lock client asks for a reload', async () => {
+    const client = createInProcessLockClient();
+    client.setUnavailable(true);
+    const terminal = { ...client, state: () => 'terminal' };
+    const { app, toastSpy } = await bootUnit({ seed: {}, lockClient: terminal });
+    expect(globalThis.LithiumStore.status().readOnlyReason).toBe('lock-unavailable');
+
+    await app.setMainGridColumns(10, true);
+
+    expect(toastSpy).toHaveBeenCalledWith('store.toast.reloadRequired', 'error');
+  });
+});
+
+describe('Task 11b: clock panel question (Q5)', () => {
+  afterEach(() => S.assertWorldsClean());
+
+  async function changedElsewhere() {
+    const { world, a, b } = await twoPages({ clocks: [CLOCK_A] });
+    a.run('showClockSettings()');
+    a.document.getElementById('clock-list').innerHTML = '<select class="clock-tz-select"><option value="Europe/London" data-key="london" selected></option></select>';
+    await S.runSettled(world, b, `runCommit(LithiumMutations.setWholeField('clocks', [${JSON.stringify(CLOCK_B)}]))`);
+    await world.clock.advance(50);
+    await S.runSettled(world, a, 'saveClockSettings()');
+    const overlay = a.document.getElementById('store-dialog-overlay');
+    expect(overlay.classList.contains('hidden')).toBe(false);
+    expect(a.document.getElementById('store-dialog-body').textContent).toBe(a.run("t('store.dialog.clocksChanged.body')"));
+    expect(stored(world).clocks).toEqual([CLOCK_B]); // nothing written yet
+    return { world, a };
+  }
+
+  it('clock panel submit after a remote clock change asks overwrite or discard: overwrite', async () => {
+    const { world, a } = await changedElsewhere();
+    a.document.querySelector('#store-dialog-actions [data-action="overwrite"]').click();
+    await world.clock.advance(500);
+    expect(stored(world).clocks).toEqual([{ id: expect.any(String), tz: 'Europe/London', key: 'london' }]);
+  });
+
+  it('clock panel submit after a remote clock change asks overwrite or discard: discard', async () => {
+    const { world, a } = await changedElsewhere();
+    a.document.querySelector('#store-dialog-actions [data-action="discard"]').click();
+    await world.clock.advance(500);
+    expect(stored(world).clocks).toEqual([CLOCK_B]);
+    expect(a.run('clocks')).toEqual([CLOCK_B]);
+  });
+});
+
+describe('Task 11b: sliders (spec §4.4 continuous controls; addendum C prefs row)', () => {
+  afterEach(() => S.assertWorldsClean());
+
+  const slide = (page, id, value, type) => {
+    const el = page.document.getElementById(id);
+    el.value = String(value);
+    el.dispatchEvent(new page.window.Event(type));
+  };
+  const dataWriteCount = (world) => world.storage.writes.filter((w) => w.area === 'local' && w.keys.includes('lithium_data')).length;
+
+  it('grid slider commits once on change, not on input', async () => {
+    const { world, a } = await twoPages();
+    const before = dataWriteCount(world);
+    for (const v of [9, 10, 11]) slide(a, 'grid-columns-range', v, 'input');
+    await world.clock.advance(500);
+    expect(dataWriteCount(world)).toBe(before);
+    expect(a.document.documentElement.style.getPropertyValue('--rt-main-grid-max-width')).toBe('1040px');
+
+    slide(a, 'grid-columns-range', 11, 'change');
+    await world.clock.advance(500);
+    expect(dataWriteCount(world)).toBe(before + 1);
+    expect(stored(world).grid_columns).toBe(11);
+  });
+
+  it('a data event during a grid slider drag keeps the preview', async () => {
+    const { world, a, b } = await twoPages();
+    slide(a, 'grid-columns-range', 11, 'input');
+    await S.runSettled(world, b, "selectEngine('bing')");
+    await world.clock.advance(100);
+    expect(a.run('selectedEngineId')).toBe('bing'); // the event was applied
+    expect(a.document.getElementById('grid-columns-range').value).toBe('11');
+    expect(a.document.documentElement.style.getPropertyValue('--rt-main-grid-max-width')).toBe('1040px');
+  });
+
+  it('wallpaper effect slider commits only its own key', async () => {
+    const { world, a } = await twoPages({}, { startpage_wallpaper_blur: 5, startpage_wallpaper_dim: 40 });
+    const before = world.storage.writes.length;
+    slide(a, 'wallpaper-dim-range', 25, 'input');
+    slide(a, 'wallpaper-dim-range', 25, 'change');
+    await world.clock.advance(500);
+    const prefsWrites = world.storage.writes.slice(before).filter((w) => w.keys.some((k) => k.startsWith('startpage_wallpaper')));
+    expect(prefsWrites.map((w) => w.keys)).toEqual([['startpage_wallpaper_dim']]);
+    expect(world.storage.dump()).toMatchObject({ startpage_wallpaper_blur: 5, startpage_wallpaper_dim: 25 });
+  });
+
+  it('a prefs event during an effect slider drag keeps the dragged value', async () => {
+    const { world, a, b } = await twoPages({}, { startpage_wallpaper_blur: 5, startpage_wallpaper_dim: 40 });
+    slide(a, 'wallpaper-blur-range', 12, 'input');
+    b.run('wallpaperDim = 10');
+    await S.runSettled(world, b, "saveWallpaperEffect('dim')");
+    await world.clock.advance(100);
+    expect(a.run('wallpaperDim')).toBe(10); // the other key follows the store
+    expect(a.run('wallpaperBlur')).toBe(12); // the dragged one is kept
+    expect(a.document.getElementById('wallpaper-blur-range').value).toBe('12');
+  });
+});
+
+describe('Task 11b: wallpaper results (addendum C, review m3 / m9)', () => {
+  afterEach(() => {
+    document.body.innerHTML = '';
+    delete globalThis.chrome;
+    delete globalThis.t;
+    delete globalThis.processWallpaper;
+    vi.restoreAllMocks();
+  });
+
+  const upload = (app) => app.handleWallpaperUpload({ target: { files: [new Blob(['x'])], value: 'f' } });
+
+  it('effect sliders do not commit when prefs read failed', async () => {
+    const { app, cs } = await bootUnit({ failGet: (keys) => keys.includes('startpage_wallpaper_blur') });
+    expect(document.getElementById('wallpaper-blur-range').disabled).toBe(true);
+    expect(document.getElementById('wallpaper-dim-range').disabled).toBe(true);
+    const setSpy = vi.spyOn(cs.storage.local, 'set');
+
+    expect(await app.saveWallpaperEffect('blur')).toBe('read-failed');
+    expect(setSpy).not.toHaveBeenCalled();
+  });
+
+  it('wallpaper write-failed shows the quota message', async () => {
+    const { app, cs, toastSpy } = await bootUnit({ seed: { ...seedStoreRecords({}), startpage_wallpaper: 'data:old' } });
+    globalThis.processWallpaper = async () => 'data:new';
+    vi.spyOn(cs.storage.local, 'set').mockRejectedValue(new Error('QUOTA_BYTES quota exceeded'));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await upload(app);
+
+    expect(toastSpy).toHaveBeenCalledWith('toast.wallpaperSaveFailedQuota', 'error');
+    expect(cs._data.startpage_wallpaper).toBe('data:old');
+    expect(document.getElementById('wallpaper-bg').style.backgroundImage).toContain('data:old');
+  });
+
+  it('wallpaper removal write-failed shows writeFailed and keeps the wallpaper', async () => {
+    const { app, cs, toastSpy } = await bootUnit({ seed: { ...seedStoreRecords({}), startpage_wallpaper: 'data:old' } });
+    vi.spyOn(cs.storage.local, 'remove').mockRejectedValue(new Error('quota'));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await app.removeWallpaperAction();
+
+    expect(toastSpy).toHaveBeenCalledWith('store.toast.writeFailed', 'error');
+    expect(cs._data.startpage_wallpaper).toBe('data:old');
+    expect(document.getElementById('wallpaper-bg').style.backgroundImage).toContain('data:old');
+  });
+
+  it('wallpaper save during a busy lock shows the busy toast', async () => {
+    const lockClient = createInProcessLockClient({ waitTimeout: 30 });
+    const { app, cs, toastSpy } = await bootUnit({ seed: { ...seedStoreRecords({}), startpage_wallpaper: 'data:old' }, lockClient });
+    globalThis.processWallpaper = async () => 'data:new';
+    const held = await lockClient.acquire('data', { holderId: 'other-page' });
+
+    await upload(app);
+
+    expect(toastSpy).toHaveBeenCalledWith('store.toast.busy', 'error');
+    expect(cs._data.startpage_wallpaper).toBe('data:old');
+    held.release();
+  });
+});
+
+describe('Task 11b: quarantine prompt (spec §17 row 31; addendum A quarantine API row, M-2)', () => {
+  afterEach(() => {
+    document.body.innerHTML = '';
+    delete globalThis.chrome;
+    delete globalThis.t;
+    vi.restoreAllMocks();
+  });
+
+  const record = (over = {}) => ({ origin: 'local', droppedCount: 2, backupKey: 'lithium_backup_1', consent: null, at: 1, cloudBackupKeys: [], ...over });
+  const body = () => document.getElementById('store-quarantine-body').textContent;
+  const promptOpen = () => !document.getElementById('store-quarantine-overlay').classList.contains('hidden');
+
+  // The real store's quarantine API with resolve / get scripted.
+  function scriptedQuarantine({ resolve, get }) {
+    const real = globalThis.LithiumStore;
+    globalThis.LithiumStore = { ...real, quarantine: { ...real.quarantine, resolve, get } };
+  }
+
+  it('quarantine choice passes the record shown in the prompt', async () => {
+    const { app } = await bootUnit();
+    const shown = record();
+    const resolve = vi.fn(async () => 'ok');
+    scriptedQuarantine({ resolve, get: () => record({ at: 99 }) });
+    app.showQuarantinePrompt(shown);
+
+    await app.handleQuarantineChoice('continue');
+
+    expect(resolve).toHaveBeenCalledWith('continue', { prompted: shown });
+  });
+
+  it('record-changed re-renders the quarantine prompt instead of a write-failed toast', async () => {
+    const { app, toastSpy } = await bootUnit();
+    const current = record({ at: 2, cloudBackupKeys: ['lithium_backup_9'] });
+    const resolve = vi.fn(async () => 'record-changed');
+    scriptedQuarantine({ resolve, get: () => current });
+    app.showQuarantinePrompt(record());
+
+    await app.handleQuarantineChoice('continue');
+
+    expect(toastSpy).not.toHaveBeenCalled();
+    expect(promptOpen()).toBe(true);
+    expect(body()).toBe('store.quarantine.bodyWithCloud:2');
+    // The next choice is about the record now shown.
+    resolve.mockResolvedValue('ok');
+    await app.handleQuarantineChoice('continue');
+    expect(resolve).toHaveBeenLastCalledWith('continue', { prompted: current });
+  });
+
+  it('quarantine prompt mentions cloud lossy when cloudBackupKeys is non-empty', async () => {
+    const { app } = await bootUnit();
+    app.showQuarantinePrompt(record());
+    expect(body()).toBe('store.quarantine.body:2');
+    app.showQuarantinePrompt(record({ cloudBackupKeys: ['lithium_backup_7'] }));
+    expect(body()).toBe('store.quarantine.bodyWithCloud:2');
   });
 });

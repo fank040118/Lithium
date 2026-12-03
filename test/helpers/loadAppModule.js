@@ -39,7 +39,7 @@ const EXPORTED_NAMES = [
   // (markSyncedDataChanged, migrateLegacyLocalStorage, loadAll); Task 2/3
   // use the rest — listed up front so neither task needs to modify this helper.
   'markSyncedDataChanged', 'loadAll', 'loadPrefs', 'getDisplayClocks',
-  'saveItems', 'saveWallpaper', 'saveWallpaperEffects', 'pruneWeatherCache',
+  'saveItems', 'saveWallpaper', 'saveWallpaperEffect', 'pruneWeatherCache',
   'fetchWeatherForAllCities', 'getAllEngines', 'getSelectedEngine',
   'updateGridColumnsControls', 'setMainGridColumns',
   // Batch 3: render/dom-light functions (41 total across Tasks 1-5), added
@@ -93,6 +93,8 @@ const EXPORTED_NAMES = [
   // Stage 2 Task 11: the store mirror and the commit entry.
   'applySnapshot', 'resyncFromStore', 'handleStoreEvent', 'renderDataViews', 'refreshPrefsFromStore',
   'runCommit', 'reportCommitResult',
+  // Stage 2 Task 11b: store dialog, write-unknown / fork notices, clocks question.
+  'showStoreDialog', 'hideStoreDialog', 'showWriteUnknownDialog', 'handleForkEvent', 'commitClocks',
 ];
 
 // app.js is a classic (non-module) script: its top-level `function`
