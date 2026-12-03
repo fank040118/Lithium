@@ -151,6 +151,41 @@ describe("resolve('continue') against the locked re-read", () => {
     expect(h.events).toEqual([]);
   });
 
+  // Task 11c review: a non-ok consent write keeps its own status, and the in-lock re-read's
+  // quarantine adoption event still goes out after the release.
+  describe('a consent write that is not ok', () => {
+    // Another page changed the record after this load (no storage event), so the locked re-read
+    // adopts it; `beforeWrite` runs as the consent write reaches guardedWrite.
+    async function resolveWith(beforeWrite) {
+      const store = await loaded(withPending());
+      h.cs._data.lithium_quarantine = pending({ at: 9 });
+      const realGuarded = h.client.guardedWrite;
+      h.client.guardedWrite = (grants, fn) => {
+        beforeWrite(store);
+        return realGuarded(grants, fn);
+      };
+      return store;
+    }
+
+    it('lock-lost: the grant is lost before the issue', async () => {
+      const store = await resolveWith(() => {
+        for (const g of h.client.grants()) h.client.forceInvalidate(g.grantId);
+      });
+      expect(await store.quarantine.resolve('continue')).toBe('lock-lost');
+      expect(h.writes()).toBe(0);
+      expect(h.events).toEqual([{ type: 'quarantine' }]);
+      expect(store.quarantine.get().at).toBe(9);
+    });
+
+    it('read-only: the store failed closed before the issue', async () => {
+      const store = await resolveWith((s) => s.failClosed());
+      expect(await store.quarantine.resolve('continue')).toBe('read-only');
+      expect(h.writes()).toBe(0);
+      // failClosed's own events, then the frame's in-lock adoption event.
+      expect(h.events).toEqual([{ type: 'status' }, { type: 'quarantine' }, { type: 'quarantine' }]);
+    });
+  });
+
   it('resolve with a broken lithium_data shell still resolves (no record check, review I5)', async () => {
     const store = await loaded(withPending());
     h.cs._data.lithium_data = { schema: 1, cid: 42 }; // another page broke it after this load

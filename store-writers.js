@@ -252,8 +252,8 @@
     async function commit(mutator, { kind = 'edit', expectRev } = {}) {
       if (typeof mutator !== 'function') throw new TypeError('LithiumStore.commit: mutator must be a function');
       if (kind !== 'edit') throw new TypeError(`LithiumStore.commit: kind must be 'edit', got ${kind}`);
-      return runCommit(kind, (draft, ctx) => {
-        const verdict = mutator(draft, ctx);
+      return runCommit(kind, (draft, versions) => {
+        const verdict = mutator(draft, versions);
         if (isPlainObject(verdict) && verdict.abort !== undefined) return { abort: verdict.abort };
         return { fields: draft };
       }, expectRev);
