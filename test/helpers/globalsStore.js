@@ -7,12 +7,15 @@
 //    and, between a pull's snapshot and its landing, gets local-changed (D10). `anc` is
 //    [cid, syncedCid]: every edit descends from the synced record (the B2 non-descendant cases run
 //    against the real store);
-//  - replace(fields, { expectedCid, sync, syntheticCloud, quarantine }): local-changed when the
-//    globals moved, else writes `lithium_data` ({ cid, fields }) and the sync view in one set to
-//    chrome.storage.local and assigns the globals, then calls the page hooks the app's data event
+//  - replace(fields, { expectedCid, sessionId, sync, syntheticCloud, quarantine }): like the store
+//    (stage 3a Task 3, D8), sessionId is required (a non-empty string or null; anything else
+//    throws) and session-changed with nothing written when the stored lithium_auth has another
+//    sessionId; then local-changed when the globals moved, else writes `lithium_data`
+//    ({ cid, fields }) and the sync view in one set to chrome.storage.local and assigns the globals, then calls the page hooks the app's data event
 //    would (render, applyMainGridColumns, #engine-name); a rejected set is 'write-failed' with
 //    nothing assigned;
-//  - readSyncView / updateSync: the sync view in storage, through the store's own mapping
+//  - readSyncView / updateSync(mutator, { sessionId }): the sync view in storage (updateSync with the
+//    same sessionId CAS as replace), through the store's own mapping
 //    (LithiumMigrate.syncViewFromRead / syncViewWrites: the v1 baseline keys, the baseline uid and
 //    lithium_sync_transit), so baseline seeds and assertions on those keys see the real shape;
 //  - markSynced(): records the current globals as the synced record (syncedCid = cid), what a
@@ -68,6 +71,18 @@ function authViewOf(raw) {
 
 const LEGACY_AUTH_KEYS = ['_fb_refresh', '_fb_uid', '_fb_email_verified', '_fb_email'];
 
+// The store's sessionId argument rule and the sessionId of the stored lithium_auth (null when none).
+function checkSessionId(name, sessionId) {
+  if (!(sessionId === null || (typeof sessionId === 'string' && sessionId !== ''))) {
+    throw new TypeError(`globalsStore.${name}: sessionId must be a non-empty string or null`);
+  }
+}
+async function storedSessionId() {
+  const read = (await local().get(['lithium_auth'])) || {};
+  const auth = R().usableAuthRecord(read.lithium_auth);
+  return auth ? auth.sessionId : null;
+}
+
 export function installGlobalsStore() {
   const calls = { replace: [], updateSync: [], updateAuth: [] };
   const listeners = new Set();
@@ -103,13 +118,15 @@ export function installGlobalsStore() {
     nextReplaceResult: null,
     // The record's editTs as snapshot() reports it (a test sets it, as a commit would stamp it).
     editTs: 0,
-    async replace(fields, { expectedCid, sync, syntheticCloud = false, quarantine = null } = {}) {
-      calls.replace.push({ fields, expectedCid, syntheticCloud, quarantine });
+    async replace(fields, { expectedCid, sessionId, sync, syntheticCloud = false, quarantine = null } = {}) {
+      checkSessionId('replace', sessionId);
+      calls.replace.push({ fields, expectedCid, sessionId, syntheticCloud, quarantine });
       if (store.nextReplaceResult) {
         const forced = store.nextReplaceResult;
         store.nextReplaceResult = null;
         return forced;
       }
+      if ((await storedSessionId()) !== sessionId) return { status: 'session-changed' };
       if (cidOf(globalsFields()) !== expectedCid) return { status: 'local-changed', cid: cidOf(globalsFields()) };
       const landed = N().normalize(fields, 'local').fields;
       const cid = cidOf(landed);
@@ -133,8 +150,10 @@ export function installGlobalsStore() {
       if (engineName && typeof globalThis.getSelectedEngine === 'function') engineName.textContent = globalThis.getSelectedEngine().name;
       return { status: 'ok', cid };
     },
-    async updateSync(mutator) {
+    async updateSync(mutator, { sessionId } = {}) {
+      checkSessionId('updateSync', sessionId);
       calls.updateSync.push(mutator);
+      if ((await storedSessionId()) !== sessionId) return { status: 'session-changed' };
       let set;
       try {
         const { view: prev, transit } = await readView();

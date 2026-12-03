@@ -364,7 +364,7 @@ describe('every write sets base to the cid read inside the lock (D29 premise)', 
   it('replace', async () => {
     const store = await loaded();
     moved();
-    const result = await store.replace({ ...defaults(), items: [] }, { expectedCid: 'c4', sync: (v) => v });
+    const result = await store.replace({ ...defaults(), items: [] }, { sessionId: null, expectedCid: 'c4', sync: (v) => v });
     expect(result).toMatchObject({ status: 'ok' });
     expect(stored()).toMatchObject({ base: 'c4', rev: 5 });
   });
@@ -389,7 +389,7 @@ describe('status and lock discipline', () => {
     await h.store.commit(addItem('l2'));
     expect(h.acquires).toHaveLength(1);
     h.acquires.length = 0;
-    await h.store.updateSync((v) => v);
+    await h.store.updateSync((v) => v, { sessionId: null });
     await h.store.prefs.set({ blur: 3 });
     await h.store.quarantine.resolve('continue');
     expect(h.acquires).toHaveLength(3);
@@ -400,8 +400,8 @@ describe('status and lock discipline', () => {
     h.client.setUnavailable(true);
     expect(await store.commit(addItem('l2'))).toEqual({ status: 'lock-unavailable' });
     expect(await store.rebuild({ ...defaults() })).toEqual({ status: 'lock-unavailable' });
-    expect(await store.replace({ ...defaults() }, { expectedCid: 'c3', sync: (v) => v })).toEqual({ status: 'lock-unavailable' });
-    expect(await store.updateSync((v) => v)).toEqual({ status: 'lock-unavailable' });
+    expect(await store.replace({ ...defaults() }, { sessionId: null, expectedCid: 'c3', sync: (v) => v })).toEqual({ status: 'lock-unavailable' });
+    expect(await store.updateSync((v) => v, { sessionId: null })).toEqual({ status: 'lock-unavailable' });
     expect(await store.prefs.set({ blur: 3 })).toBe('lock-unavailable');
     expect(await store.quarantine.resolve('continue')).toBe('lock-unavailable');
     expect(await store.quarantine.backupCloudRaw({ a: 1 })).toEqual({ status: 'lock-unavailable' });
@@ -534,8 +534,10 @@ describe('writes during a pending initialization (review B1; review #2 I1, #3 I1
   });
 
   it.each([
-    ['replace', (store) => store.replace({ ...defaults() }, { expectedCid: 'not-the-migrated-cid', sync: (v) => v }), { status: 'local-changed' }],
-    ['updateSync', (store) => store.updateSync((v) => ({ ...v, baseUid: 'u1' })), { status: 'ok' }],
+    // The caller's session is the one the pending plan shows (A1-4), which the in-lock
+    // initialization writes (A3-1b).
+    ['replace', (store) => store.replace({ ...defaults() }, { sessionId: store.readAuth().sessionId, expectedCid: 'not-the-migrated-cid', sync: (v) => v }), { status: 'local-changed' }],
+    ['updateSync', (store) => store.updateSync((v) => ({ ...v, baseUid: 'u1' }), { sessionId: store.readAuth().sessionId }), { status: 'ok' }],
     ['prefs.set', (store) => store.prefs.set({ blur: 3 }), 'ok'],
     ['quarantine.resolve', (store) => store.quarantine.resolve('continue'), 'ok'],
     ['backupCloudRaw', (store) => store.quarantine.backupCloudRaw({ a: 1 }), { status: 'ok' }],
@@ -627,8 +629,9 @@ describe('writes during a pending initialization (review B1; review #2 I1, #3 I1
   });
 
   it.each([
-    ['replace', (store) => store.replace({ ...defaults() }, { expectedCid: 'x', sync: (v) => v })],
-    ['updateSync', (store) => store.updateSync((v) => v)],
+    ['replace', (store) => store.replace({ ...defaults() }, { sessionId: null, expectedCid: 'x', sync: (v) => v })],
+    ['updateSync', (store) => store.updateSync((v) => v, {
+  sessionId: null })],
   ])('%s whose in-lock initialization loses the grant returns lock-lost without writing', async (_n, call) => {
     const store = await bootBusy({ startpage_items: [link()] }, loseGrantOnLockedInitRead(1));
     expect(await settle(call(store))).toEqual({ status: 'lock-lost' });

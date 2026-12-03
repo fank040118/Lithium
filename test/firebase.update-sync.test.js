@@ -71,7 +71,9 @@ describe('adoption through updateSync', () => {
   it('adopting a cloud version for another account clears syncedCid', async () => {
     const fb = loadFirebaseModule();
     const { storage } = await setupSignedInFirebase(fb);
-    const ctx = { alive: () => true };
+    const store = globalThis.LithiumStore;
+    const sessionId = store.readAuth().sessionId;
+    const ctx = { alive: () => true, sessionId };
     // _adoptCloudVersion is not in the loader's export list: called as the classic-script global.
     const transit = () => storage._data.lithium_sync_transit;
     expect(transit().syncedCid).toEqual(expect.any(String));
@@ -82,13 +84,13 @@ describe('adoption through updateSync', () => {
     expect(transit().syncedCid).toBe(synced);
 
     for (const before of ['other-uid', null]) {
-      await globalThis.LithiumStore.updateSync((view) => ({ ...view, baseUid: before, syncedCid: synced }));
+      await store.updateSync((view) => ({ ...view, baseUid: before, syncedCid: synced }), { sessionId });
       expect(await globalThis._adoptCloudVersion(ctx, { kind: 'absent' })).toBe(true);
       expect(transit().syncedCid).toBeNull();
       expect(storage._data[UID_KEY]).toBe(TEST_UID);
     }
     // An explicit synced cid is written as given.
-    await globalThis.LithiumStore.updateSync((view) => ({ ...view, baseUid: 'other-uid' }));
+    await store.updateSync((view) => ({ ...view, baseUid: 'other-uid' }), { sessionId });
     expect(await globalThis._adoptCloudVersion(ctx, { kind: 'absent' }, { syncedCid: 'given' })).toBe(true);
     expect(transit().syncedCid).toBe('given');
   });

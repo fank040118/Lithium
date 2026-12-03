@@ -303,7 +303,7 @@ describe('consent rawHash is the sha-256 of the stored backup for each backup sh
   it('shape 2: a cloud _cloudRawOf object (lossy landing)', async () => {
     const store = await loaded({ lithium_data: record() });
     const raw = { items: [{ type: 'mystery' }], format_version: 1 };
-    await store.replace({ ...defaults() }, { expectedCid: 'c3', sync: (v) => v, quarantine: { droppedCount: 1, raw } });
+    await store.replace({ ...defaults() }, { sessionId: null, expectedCid: 'c3', sync: (v) => v, quarantine: { droppedCount: 1, raw } });
     expect(h.cs._data[store.quarantine.get().backupKey]).toEqual(raw);
     await expectHashOfBackup(store);
   });

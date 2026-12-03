@@ -262,7 +262,7 @@ describe('R4-I5: one page\'s commit and its sync task (different holderIds) run 
     expect(syncGrant).toBe('sync-task');
 
     const results = await settle(world, [
-      a.run('LithiumStore.updateSync((v) => ({ ...v, syncedCid: null }), { syncGrant: __sync })'),
+      a.run('LithiumStore.updateSync((v) => ({ ...v, syncedCid: null }), { sessionId: LithiumStore.readAuth().sessionId, syncGrant: __sync })'),
       a.run("LithiumStore.commit((d) => { d.items.push({ id: 'a1', type: 'link', name: 'A1', url: 'https://a1.example/', size: '1x1' }); })"),
       b.run("LithiumStore.commit((d) => { d.items.push({ id: 'b1', type: 'link', name: 'B1', url: 'https://b1.example/', size: '1x1' }); })"),
     ]);
@@ -418,7 +418,7 @@ describe('resetToDefaults across pages (addendum B 0.9)', () => {
     world.storage.seed({ lithium_auth: authRecord({ uid: 'new-uid' }) });
     const prev = stored(world);
     const [r] = await settle(world, [a.run(`LithiumStore.readSyncView().then(({ view }) => LithiumStore.resetToDefaults({
-      expectedCid: LithiumStore.snapshot().cid, expectedView: view, sessionId: null, uid: 'new-uid', baseline: { kind: 'absent' },
+      expectedCid: LithiumStore.snapshot().cid, expectedView: view, sessionId: 'seed-session', uid: 'new-uid', baseline: { kind: 'absent' },
     }))`)]);
     await world.clock.advance(100);
 

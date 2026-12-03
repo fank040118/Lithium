@@ -620,7 +620,7 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
       holdStorageRead(a, 2, { after: true });
       $(a, 'sync-conflict-use-cloud').click();
       await world.clock.advance(200);
-      await S.runSettled(world, b, "LithiumStore.updateSync((view) => ({ ...view, syncedCid: 'moved-by-b' }))");
+      await S.runSettled(world, b, "LithiumStore.updateSync((view) => ({ ...view, syncedCid: 'moved-by-b' }), { sessionId: LithiumStore.readAuth().sessionId })");
 
       a.run('__release()');
       for (let waited = 0; a.run('_conflictResolving') && waited < 20000; waited += 50) await world.clock.advance(50);
@@ -642,7 +642,7 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
       $(a, 'sync-conflict-use-cloud').click();
       await world.clock.advance(200);
       // Another page names the new account in the sync view (it resolved the switch).
-      await S.runSettled(world, b, "LithiumStore.updateSync((view) => ({ ...view, baseUid: 'uid-b' }))");
+      await S.runSettled(world, b, "LithiumStore.updateSync((view) => ({ ...view, baseUid: 'uid-b' }), { sessionId: LithiumStore.readAuth().sessionId })");
       await world.clock.advance(200);
       expect(conflictOf(a)).toBeNull(); // the resolved-switch rule
 

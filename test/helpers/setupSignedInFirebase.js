@@ -139,7 +139,8 @@ export async function markSynced(fb) {
 // Sets the persisted cloud baseline to the Known `raw` through the store's sync view (stage 2 ruling
 // F8; replaces the removed _setCloudBaseline) and loads it into fb's memory.
 export async function setBaseline(fb, raw) {
-  const r = await globalThis.LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw } }));
+  const store = globalThis.LithiumStore;
+  const r = await store.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw } }), { sessionId: store.readAuth().sessionId });
   if (r.status !== 'ok') throw new Error(`setBaseline: ${r.status}`);
   await fb._loadCloudBaseline();
 }

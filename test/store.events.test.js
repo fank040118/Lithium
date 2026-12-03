@@ -110,6 +110,7 @@ describe('own writes and D17', () => {
     expect(await store.commit(addItem('l2'))).toMatchObject({ status: 'ok' });
     expect(await store.prefs.set({ blur: 3 })).toBe('ok');
     const landing = await store.replace({ ...defaults(), items: [link({ id: 'k1' })] }, {
+      sessionId: null,
       expectedCid: store.snapshot().cid,
       sync: (view) => ({ ...view, baseline: { kind: 'known', raw: '2024-06-01T00:00:00.123Z' }, baseUid: 'u1' }),
       quarantine: { droppedCount: 1, raw: { items: 'bad' } },
@@ -387,7 +388,7 @@ describe('sync and prefs events', () => {
 
   it('own sync write is self; another page removing a key this page never wrote is other-page', async () => {
     const store = await loaded();
-    await store.updateSync(adoptRaw(T1));
+    await store.updateSync(adoptRaw(T1), { sessionId: null });
     await flush();
     expect(syncEvents()).toEqual([{ type: 'sync', source: 'self' }]);
     h.events.length = 0;
@@ -399,7 +400,7 @@ describe('sync and prefs events', () => {
 
   it('another page writing back this page\'s earlier value after a change is other-page', async () => {
     const store = await loaded();
-    await store.updateSync(adoptRaw(T1));
+    await store.updateSync(adoptRaw(T1), { sessionId: null });
     await flush();
     const mine = h.cs._data._fb_cloud_update_time;
     h.events.length = 0;

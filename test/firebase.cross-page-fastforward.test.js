@@ -266,7 +266,7 @@ describe('R-DC1: cross-page descendant fast-forward', () => {
     const t1 = world.cloud.getDoc(S.UID).updateTime;
     expect(stale).not.toBe(t1);
     // Another page's view now names another account; A gets this sync event.
-    await S.runSettled(world, b, "LithiumStore.updateSync((view) => ({ ...view, baseUid: 'other-uid' }))");
+    await S.runSettled(world, b, "LithiumStore.updateSync((view) => ({ ...view, baseUid: 'other-uid' }), { sessionId: LithiumStore.readAuth().sessionId })");
     await world.clock.advance(200);
     expect(memBaseline(a)).toBe(stale); // direction 2 did not adopt it
     await S.runSettled(world, a, editItem('l1', { name: 'FromA' }));
@@ -363,7 +363,7 @@ describe('R-DC2: a stale pending conflict is dropped', () => {
     // backstop path could leave it, so that rule does not apply and the gate is reached alone.
     a.run(`_baselineUid = ${JSON.stringify(S.UID)}`);
     const newer = '2099-01-01T00:00:00.000001Z';
-    await S.runSettled(world, b, `LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(newer)} }, baseUid: ${JSON.stringify(S.UID)}, syncedCid: LithiumStore.snapshot().cid }))`);
+    await S.runSettled(world, b, `LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(newer)} }, baseUid: ${JSON.stringify(S.UID)}, syncedCid: LithiumStore.snapshot().cid }), { sessionId: LithiumStore.readAuth().sessionId })`);
     await world.clock.advance(S.DEBOUNCE_MS);
 
     expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
@@ -389,7 +389,7 @@ describe('R-DC2: a stale pending conflict is dropped', () => {
     const pending = conflictOf(a);
     const raw = which === 0 ? pending.cloudRaw : S.STALE_UPDATE_TIME;
     // A view naming A's record as synced, but not newer than what the conflict saw.
-    await S.runSettled(world, b, `LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(raw)} }, baseUid: ${JSON.stringify(S.UID)}, syncedCid: LithiumStore.snapshot().cid }))`);
+    await S.runSettled(world, b, `LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(raw)} }, baseUid: ${JSON.stringify(S.UID)}, syncedCid: LithiumStore.snapshot().cid }), { sessionId: LithiumStore.readAuth().sessionId })`);
     await world.clock.advance(200);
     expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
     expect(conflictOf(a)).not.toBeNull();
@@ -454,7 +454,7 @@ describe('R-DC2: the store gate', () => {
     await states[state](world, a, b);
 
     const newer = '2099-01-01T00:00:00.000001Z';
-    await S.runSettled(world, b, `LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(newer)} }, baseUid: ${JSON.stringify(S.UID)}, syncedCid: ${JSON.stringify(storedRecord(world).cid)} }))`);
+    await S.runSettled(world, b, `LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(newer)} }, baseUid: ${JSON.stringify(S.UID)}, syncedCid: ${JSON.stringify(storedRecord(world).cid)} }), { sessionId: LithiumStore.readAuth().sessionId })`);
     await world.clock.advance(200);
 
     expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
@@ -521,7 +521,7 @@ describe('_afterSyncEvent: the overlapped-read retry', () => {
   }
   const newer = '2099-01-01T00:00:00.000001Z';
   // B writes a newer baseline of this account; A's record is its synced one (direction 2 adopts it).
-  const writeNewerView = (world, b, syncedCid) => S.runSettled(world, b, `LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(newer)} }, baseUid: ${JSON.stringify(S.UID)}${syncedCid ? `, syncedCid: ${JSON.stringify(syncedCid)}` : ''} }))`);
+  const writeNewerView = (world, b, syncedCid) => S.runSettled(world, b, `LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(newer)} }, baseUid: ${JSON.stringify(S.UID)}${syncedCid ? `, syncedCid: ${JSON.stringify(syncedCid)}` : ''} }), { sessionId: LithiumStore.readAuth().sessionId })`);
 
   it('an overlapped first read is retried and adopted', async () => {
     const { world, pages: [a, b] } = await signedInPages(2);
@@ -571,7 +571,7 @@ describe('R-DC1 direction 2: store gates', () => {
     const before = memBaseline(a);
     // A newer view for this account whose synced cid is A's record (A would adopt it otherwise).
     const newer = '2026-06-01T00:00:00.000001Z';
-    await S.runSettled(world, b, `LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(newer)} }, baseUid: ${JSON.stringify(S.UID)} }))`);
+    await S.runSettled(world, b, `LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(newer)} }, baseUid: ${JSON.stringify(S.UID)} }), { sessionId: LithiumStore.readAuth().sessionId })`);
     await world.clock.advance(200);
     expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
     expect(memBaseline(a)).toBe(before);

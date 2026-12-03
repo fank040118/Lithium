@@ -333,7 +333,7 @@ describe('the resolved-switch rule and the stored session (R4-7, world)', () => 
       { expectSessionId: ${JSON.stringify(sessionB)}, newSession: true })`);
     expect(stored(world).lithium_auth.sessionId).not.toBe(sessionB);
     // Then a view naming uid-b is written under that session.
-    await S.runSettled(world, a, "LithiumStore.updateSync((view) => ({ ...view, baseUid: 'uid-b' }))");
+    await S.runSettled(world, a, "LithiumStore.updateSync((view) => ({ ...view, baseUid: 'uid-b' }), { sessionId: LithiumStore.readAuth().sessionId })");
     await world.clock.advance(200);
 
     expect(stored(world)._fb_sync_baseline_uid).toBe('uid-b');

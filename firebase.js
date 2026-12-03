@@ -2021,7 +2021,7 @@ async function _adoptCloudVersion(ctx, baseline, { syncedCid } = {}) {
     if (syncedCid !== undefined) synced = { syncedCid };
     else if (view.baseUid !== uid) synced = { syncedCid: null };
     return { ...view, baseline: _baselineToView(baseline), baseUid: uid, ...synced };
-  });
+  }, { sessionId: ctx.sessionId });
   if (!ctx.alive() || r.status === 'session-changed') return false;
   if (r.status !== 'ok') {
     throw new CloudSyncError('storage-unavailable', 0, new Error(`Sync view not written: ${r.status}`));
@@ -2768,6 +2768,7 @@ async function _pullCore(ctx, {
   // store's data event.
   const result = await store.replace(fields, {
     expectedCid: local.cid,
+    sessionId: ctx.sessionId,
     sync: syncedView,
     syntheticCloud: shouldResyncCloud,
     quarantine: cloudNorm.lossy ? { droppedCount: cloudNorm.droppedCount, raw: _cloudRawOf(cloudSnap) } : null,
@@ -2856,8 +2857,8 @@ async function _afterLocalChanged(ctx, {
     // again as a dirty descendant of this cloud version (syntheticCloud, D5a), as after a landing.
     const exact = skippedFields.length === 0 && !cloudChanged;
     const r = exact
-      ? await store.updateSync((view) => ({ ...syncedView(view), syncedCid: now.cid }))
-      : await store.replace(now.fields, { expectedCid: now.cid, sync: syncedView, syntheticCloud: true });
+      ? await store.updateSync((view) => ({ ...syncedView(view), syncedCid: now.cid }), { sessionId: ctx.sessionId })
+      : await store.replace(now.fields, { expectedCid: now.cid, sessionId: ctx.sessionId, sync: syncedView, syntheticCloud: true });
     if (!ctx.alive()) return sessionChanged();
     if (r.status === 'local-changed') {
       // Yet another write: nothing adopted, the next pull re-judges it.
@@ -3111,15 +3112,19 @@ function _subscribeStore() {
 // it reads clean: ruling R-T13c re-lands it as a dirty descendant of that cloud
 // version (syntheticCloud), which uploads the normalized form and so removes
 // the unreadable entries from the cloud, as the consent prompt says. Only the
-// consenting page runs this (R-T13e); the replace's expectedCid still guards it.
+// consenting page runs this (R-T13e); the replace's expectedCid still guards it,
+// and its sessionId (addendum A3-2): not a task, so the page's session when
+// called; another session in between stops it silently.
 async function _afterQuarantineLifted() {
   const store = globalThis.LithiumStore;
+  const sessionId = _sessionId;
   const record = store.quarantine && typeof store.quarantine.get === 'function' ? store.quarantine.get() : null;
   const syncedCid = await _refreshSyncedCid();
   const snap = _storeSnapshot();
   if (record && record.origin === 'cloud' && record.consent && snap && snap.fields !== null
       && typeof snap.cid === 'string' && !_isDirtyAgainst(snap, syncedCid)) {
-    const r = await store.replace(snap.fields, { expectedCid: snap.cid, sync: (view) => view, syntheticCloud: true });
+    const r = await store.replace(snap.fields, { expectedCid: snap.cid, sessionId, sync: (view) => view, syntheticCloud: true });
+    if (r.status === 'session-changed') return;
     if (r.status === 'ok') await _refreshSyncedCid();
     else if (r.status !== 'local-changed') console.warn('[firebase] re-landing after consent not written:', r.status);
   }

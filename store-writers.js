@@ -283,13 +283,28 @@
       };
     }
 
-    async function replaceLocked(grant, area, fields, { expectedCid, sync, syntheticCloud, cloudLossy, syncGrant }) {
+    // D8 (addendum A3-1, D row 13): the caller's sessionId is required, a non-empty string or null
+    // (no usable lithium_auth when the caller's session began).
+    function checkSessionId(name, sessionId) {
+      if (!(sessionId === null || (typeof sessionId === 'string' && sessionId !== ''))) {
+        throw new TypeError(`LithiumStore.${name}: sessionId must be a non-empty string or null`);
+      }
+    }
+
+    // The sessionId of the lithium_auth read in the lock; a missing or unusable value is null.
+    function lockedSessionId(raw) {
+      const auth = LithiumRecords.usableAuthRecord(raw);
+      return auth ? auth.sessionId : null;
+    }
+
+    async function replaceLocked(grant, area, fields, { expectedCid, sync, sessionId, syntheticCloud, cloudLossy, syncGrant }) {
       const R = LithiumRecords;
       const M = LithiumMigrate;
-      const read = (await area.get([KEYS.data, KEYS.quarantine, ...M.SYNC_VIEW_KEYS])) || {};
+      const read = (await area.get([KEYS.data, KEYS.quarantine, ...M.SYNC_VIEW_KEYS, KEYS.auth])) || {};
       const prev = read[KEYS.data];
       const problem = recordProblem(prev);
       if (problem) return abortForRecord(problem);
+      if (lockedSessionId(read[KEYS.auth]) !== sessionId) return { status: 'session-changed' }; // D8
       if (prev.cid !== expectedCid) return { status: 'local-changed', cid: prev.cid }; // D10
       const prevView = M.syncViewFromRead(read);
       const { record, syntheticCid } = R.nextDataRecord(prev, {
@@ -320,32 +335,34 @@
     }
 
     // A landing (D5a, D10): lithium_data (kind 'landing') and the sync view in one `set`, only while
-    // the cid read under the lock is `expectedCid`. `sync(prevView) -> nextView`; the store sets its
-    // syncedCid. `quarantine`: { droppedCount, raw } for a cloud lossy landing. `syncGrant`: the
-    // caller's sync lock grant (review I7), optional until 3b. `sessionId` is not checked until 3a
-    // (spec §9 stage 2: replace has no session CAS yet).
+    // the cid read under the lock is `expectedCid` and the sessionId of the lithium_auth read there
+    // is `sessionId` (D8, A3-1; required: the session the caller's task began in, or null).
+    // `sync(prevView) -> nextView`; the store sets its syncedCid. `quarantine`: { droppedCount, raw }
+    // for a cloud lossy landing. `syncGrant`: the caller's sync lock grant (review I7), optional
+    // until 3b. Checks in the lock, each with zero writes: record, session, cid.
     // Resolves { status: 'ok' | 'local-changed' | 'session-changed' | 'aborted' | 'read-only'
     //   | 'lock-unavailable' | 'lock-timeout' | 'lock-lost' | 'write-failed' | 'write-unknown', reason?, cid? }.
     async function replace(fields, {
       expectedCid, sync, sessionId, syntheticCloud = false, quarantine: cloudLossy = null, syncGrant = null,
     } = {}) {
-      void sessionId;
       if (!isPlainObject(fields)) throw new TypeError('LithiumStore.replace: fields must be an object');
       if (typeof sync !== 'function') throw new TypeError('LithiumStore.replace: sync must be a function');
+      checkSessionId('replace', sessionId);
       if (!status().canWrite) return readOnlyResult();
       const out = await withWriteLock({ syncGrant }, (grant, area) => replaceLocked(grant, area, fields, {
-        expectedCid, sync, syntheticCloud: syntheticCloud === true, cloudLossy, syncGrant,
+        expectedCid, sync, sessionId, syntheticCloud: syntheticCloud === true, cloudLossy, syncGrant,
       }));
       const result = await finishWrite(out);
       delete result.rev;
       return result;
     }
 
-    async function updateSyncLocked(grant, area, mutator, syncGrant) {
+    async function updateSyncLocked(grant, area, mutator, sessionId, syncGrant) {
       const M = LithiumMigrate;
-      const read = (await area.get([KEYS.data, ...M.SYNC_VIEW_KEYS])) || {};
+      const read = (await area.get([KEYS.data, ...M.SYNC_VIEW_KEYS, KEYS.auth])) || {};
       const problem = recordProblem(read[KEYS.data]);
       if (problem) return abortForRecord(problem);
+      if (lockedSessionId(read[KEYS.auth]) !== sessionId) return { status: 'session-changed' }; // D8
       let next;
       try {
         next = mutator(deepFreeze(LithiumNormalize.deepClone(M.syncViewFromRead(read))));
@@ -372,13 +389,15 @@
     // lithium_sync_transit) in ONE `set` under the data lock: `mutator(prevView) -> nextView`
     // (SyncView, see LithiumMigrate.syncViewFromRead). An Unknown baseline is written as
     // transit.baselineInvalid (spec §17 row 10). 3b moves it to lithium_sync under the sync lock.
+    // `sessionId` (required, D8, A3-1): written only while the lithium_auth read in the lock has
+    // that sessionId, else session-changed with zero writes (the mutator is not called).
     // Resolves { status: 'ok' | 'session-changed' | 'aborted' | 'read-only' | 'lock-unavailable'
     //   | 'lock-timeout' | 'lock-lost' | 'write-failed' | 'write-unknown', reason?, view? }.
     async function updateSync(mutator, { sessionId, syncGrant = null } = {}) {
-      void sessionId;
       if (typeof mutator !== 'function') throw new TypeError('LithiumStore.updateSync: mutator must be a function');
+      checkSessionId('updateSync', sessionId);
       if (!status().canWrite) return readOnlyResult();
-      const out = await withWriteLock({ syncGrant }, (grant, area) => updateSyncLocked(grant, area, mutator, syncGrant));
+      const out = await withWriteLock({ syncGrant }, (grant, area) => updateSyncLocked(grant, area, mutator, sessionId, syncGrant));
       if (out.status === 'uncertain-sync') {
         // Grant lost after the issue: the view is ok only if a re-read still shows it.
         let now = null;
@@ -394,21 +413,24 @@
     }
 
     // Addendum B 0.9 ("start blank", R3-1 .. R3-10): checks in the lock, in this order, each
-    // with zero writes: the session (the locked lithium_auth signed in as `uid`, R4-1), the
-    // record, the cid (local-changed), the sync view against `expectedView`, compared as SyncViews
-    // (view-changed: another page wrote it meanwhile, R4-5). Then ONE set: the read record whole
-    // as a backup (no quarantine reference; no upload reads it), a pristine default record that
-    // chains on it (kind 'reset'), the sync view { baseline, baseUid: uid, syncedCid: null } and
-    // lithium_quarantine null (what it asked about is discarded; earlier backups stay, Q13).
-    async function resetLocked(grant, area, { expectedCid, expectedView, uid, baseline, syncGrant }) {
+    // with zero writes: the session (the locked lithium_auth signed in as `uid` in the caller's
+    // `sessionId`, R4-1, A3-1b), the record, the cid (local-changed), the sync view against
+    // `expectedView`, compared as SyncViews (view-changed: another page wrote it meanwhile,
+    // R4-5). Then ONE set: the read record whole as a backup (no quarantine reference; no upload
+    // reads it), a pristine default record that chains on it (kind 'reset'), the sync view
+    // { baseline, baseUid: uid, syncedCid: null } and lithium_quarantine null (what it asked about
+    // is discarded; earlier backups stay, Q13).
+    async function resetLocked(grant, area, { expectedCid, expectedView, sessionId, uid, baseline, syncGrant }) {
       const R = LithiumRecords;
       const M = LithiumMigrate;
       const N = LithiumNormalize;
       const read = (await area.get([KEYS.data, ...M.SYNC_VIEW_KEYS, KEYS.auth])) || {};
-      // R4-1: signed in as `uid` per the locked lithium_auth (the legacy auth keys are never read
-      // past the migration); the sessionId comparison is Task 3's (A3-1b).
+      // R4-1, A3-1b: signed in as `uid` in the caller's session per the locked lithium_auth (the
+      // legacy auth keys are never read past the migration).
       const auth = R.usableAuthRecord(read[KEYS.auth]);
-      if (!auth || auth.signedOut === true || auth.uid !== uid) return { status: 'session-changed' };
+      if (!auth || auth.signedOut === true || auth.uid !== uid || auth.sessionId !== sessionId) {
+        return { status: 'session-changed' };
+      }
       const prev = read[KEYS.data];
       const problem = recordProblem(prev);
       if (problem) return abortForRecord(problem);
@@ -435,9 +457,9 @@
     // | 'read-only' | 'lock-unavailable' | 'lock-timeout' | 'lock-lost' | 'write-failed'
     // | 'write-unknown', reason?, readOnlyReason? }. `baseline`: the empty cloud's Absent or Known
     // baseline. A grant lost after the issue is judged like a commit (verdictAfterLostGrant).
-    // `sessionId` is passed through and checked from Task 3 (addendum A3-1b).
+    // `sessionId`: required, as for replace (addendum A3-1b).
     async function resetToDefaults({ expectedCid, expectedView, sessionId, uid, baseline, syncGrant = null } = {}) {
-      void sessionId;
+      checkSessionId('resetToDefaults', sessionId);
       if (typeof expectedCid !== 'string' || expectedCid === '') throw new TypeError('LithiumStore.resetToDefaults: expectedCid must be a non-empty string');
       if (!isPlainObject(expectedView)) throw new TypeError('LithiumStore.resetToDefaults: expectedView must be a sync view');
       if (typeof uid !== 'string' || uid === '') throw new TypeError('LithiumStore.resetToDefaults: uid must be a non-empty string');
@@ -447,7 +469,7 @@
       if (!status().canWrite) return readOnlyResult();
       let view = null;
       const out = await withWriteLock({ syncGrant }, async (grant, area) => {
-        const r = await resetLocked(grant, area, { expectedCid, expectedView, uid, baseline, syncGrant });
+        const r = await resetLocked(grant, area, { expectedCid, expectedView, sessionId, uid, baseline, syncGrant });
         if (r.view) view = r.view;
         const { view: _ignored, ...rest } = r;
         return rest;
