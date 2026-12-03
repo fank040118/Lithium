@@ -106,6 +106,7 @@ async function boot({ seed, baseline = SEED_UPDATE_TIME, onToken = null, lockOpt
   const lockClient = createInProcessLockClient({ setTimeout: realSetTimeout, clearTimeout: realClearTimeout, ...lockOptions });
   const store = loadStoreModule({ storage: storage.storage, lockClient });
   await store.load();
+  await fb._loadAuth();
   await fb._loadCloudBaseline();
   fb._subscribeStore();
   return { fb, net, storage, store, lockClient, armToken };

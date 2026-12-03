@@ -557,6 +557,32 @@ describe('updateAuth (A1-6; D8, D22, §4.5)', () => {
     expect(h.writes()).toBe(0);
   });
 
+  // Stage 3a Task 2 (Task 1 carry): never alongside a load in flight, whose migration reads the
+  // legacy auth keys for its trust seed (syncedCid / baseUid) and writes the auth record.
+  it('updateAuth waits for a load in flight before taking the lock', async () => {
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    let held = false;
+    h = bootV2({ startpage_items: [link('a')], ...legacyAuth(), ...baselineKeys(), _fb_sync_baseline_uid: 'u1', _fb_edit_rev: 1, _fb_synced_rev: 1 }, {
+      onChanged: 'chrome',
+      failures: { get: async (keys, real) => { if (!held) { held = true; await gate; } return real(keys); } },
+    });
+    const loading = h.store.load();
+    await flush();
+    const update = h.store.updateAuth({ signedOut: true }, { expectSessionId: null, newSession: true });
+    await flush();
+    expect(h.acquires).toEqual([]);
+
+    release();
+    await loading;
+    // The migration wrote the signed-in record (new session) first: the stale CAS changes nothing.
+    expect(await update).toMatchObject({ status: 'session-changed' });
+    expect(h.cs._data.lithium_auth).toMatchObject({ uid: 'u1' });
+    expect(h.cs._data.lithium_auth).not.toHaveProperty('signedOut');
+    expect(h.cs._data._fb_refresh).toBe(ACCOUNT.refresh);
+    expect(h.cs._data.lithium_sync_transit.syncedCid).toBe(h.cs._data.lithium_data.cid); // trusted v1 seed
+  });
+
   it('rejects malformed arguments', async () => {
     const store = await loaded();
     await expect(store.updateAuth({ uid: 'u1' }, { expectSessionId: null, newSession: true })).rejects.toThrow(TypeError);

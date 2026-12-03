@@ -19,6 +19,8 @@ export async function bootRealStore(mockChrome, fields = {}, seedOptions = {}, {
   const lockClient = given || createInProcessLockClient({ setTimeout: realSetTimeout, clearTimeout: realClearTimeout });
   const store = loadStoreModule({ storage: mockChrome.storage, lockClient });
   await store.load();
+  // Stage 3a Task 2: firebase.js's auth memory mirrors the loaded store's readAuth().
+  if (typeof globalThis._loadAuth === 'function') await globalThis._loadAuth();
   const mirror = () => {
     const f = store.snapshot().fields;
     if (!f) return;

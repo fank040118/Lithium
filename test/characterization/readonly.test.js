@@ -89,9 +89,12 @@ describe('read-only firewall (current behavior)', () => {
     expect(S.gridNames(page)).toEqual([]);
 
     // A manual pull is refused too: nothing is requested or landed.
+    // 阶段 3a Task 2 起按规格 §4.5 / D8 改变：认证只来自 lithium_auth，读失败的加载没有读到它，页面显示为
+    // 未登录（直到 store 恢复后重读），拉取因此先以 not-signed-in 被拒（之前读旧认证键，以 storage-read-only 被拒）。
+    expect(page.run('fbIsSignedIn()')).toBe(false);
     page.run("_runPullTask({ mode: 'forced', trigger: 'manual-pull' }).then((r) => { globalThis.__pull = r; })");
     await world.clock.advance(100);
-    expect(page.run('globalThis.__pull')).toEqual({ applied: false, outcome: 'storage-read-only' });
+    expect(page.run('globalThis.__pull')).toEqual({ applied: false, outcome: 'not-signed-in' });
     expect(S.requestOps(world.cloud).filter(Boolean)).toEqual([]);
     expect(world.storage.dump()).toEqual(before);
 

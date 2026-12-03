@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { loadStoreModule, unloadStoreModule } from './helpers/loadStoreModule.js';
 import { bootV2, NOW, link, defaults, record, atLevel } from './helpers/storeV2.js';
+import { authRecord } from './helpers/seedStoreRecords.js';
 
 // Stage 2 Task 8: replace (landing), updateSync and readSyncView (spec §4.3, §4.6 落地行, §17 rows 10,
 // 23, 24, 31; D5a, D10; review I7, m6; addendum A rows 1–2, M-2 row, m6 row; rulings F9, F21).
@@ -251,16 +252,26 @@ describe('updateSync and readSyncView (spec §17 row 10; ruling F9)', () => {
   });
 
   it('readSyncView reads once, with the I1 check and authPresent', async () => {
-    const store = await loaded({ ...baselineKeys(RAW, RAW_MS + 1), _fb_refresh: 'r', _fb_sync_baseline_uid: 'u1' });
+    const store = await loaded({ ...baselineKeys(RAW, RAW_MS + 1), lithium_auth: authRecord({ sessionId: 's1' }), _fb_sync_baseline_uid: 'u1' });
     const getSpy = vi.spyOn(h.cs.storage.local, 'get');
     expect(await store.readSyncView()).toEqual({
       view: { baseline: { kind: 'unknown' }, baseUid: 'u1', syncedCid: null }, // ms key does not match: Unknown
       authPresent: true,
-      authSessionId: null, // no lithium_auth at this level
+      authSessionId: 's1',
     });
     expect(getSpy).toHaveBeenCalledTimes(1);
     h.cs._data._fb_cloud_sync_ts = RAW_MS;
     expect((await store.readSyncView()).view.baseline).toEqual(known(RAW)); // never from a cache
+  });
+
+  // Stage 3a Task 2 (A1-7): authPresent is a signed-in lithium_auth; the legacy keys are not read.
+  it.each([
+    ['legacy auth keys only', { _fb_refresh: 'r', _fb_uid: 'u1' }, false, null],
+    ['a signed-out lithium_auth', { lithium_auth: authRecord({ signedOut: true, sessionId: 's2' }) }, false, 's2'],
+    ['a newer-schema lithium_auth', { lithium_auth: { ...authRecord(), schema: 99 } }, false, null],
+  ])('readSyncView reports no auth for %s', async (_, seed, present, sessionId) => {
+    const store = await loaded(seed);
+    expect(await store.readSyncView()).toMatchObject({ authPresent: present, authSessionId: sessionId });
   });
 });
 
@@ -268,10 +279,10 @@ describe('updateSync and readSyncView (spec §17 row 10; ruling F9)', () => {
 // local record is backed up whole and replaced by a pristine default record that chains on it,
 // the sync view becomes the new account's empty-cloud baseline with no synced cid, and a pending
 // quarantine is cleared — all in ONE set, after the session, record, cid and view checks in the
-// lock. Until Task 2 the session is the legacy auth keys (_fb_uid / _fb_refresh).
+// lock. Since stage 3a Task 2 the session is the locked lithium_auth (R4-1).
 describe('resetToDefaults (addendum B 0.9)', () => {
   const VIEW = { baseline: known(RAW), baseUid: 'old-uid', syncedCid: 'c2' };
-  const signedIn = (uid = 'new-uid') => ({ _fb_uid: uid, _fb_refresh: 'r' });
+  const signedIn = (uid = 'new-uid') => ({ lithium_auth: authRecord({ uid }) });
   const viewKeys = { ...baselineKeys(), _fb_sync_baseline_uid: 'old-uid', lithium_sync_transit: { schema: 1, syncedCid: 'c2', baselineInvalid: false } };
   const reset = (store, over = {}) => store.resetToDefaults({
     expectedCid: 'c3', expectedView: VIEW, sessionId: null, uid: 'new-uid', baseline: { kind: 'absent' }, ...over,
@@ -302,8 +313,17 @@ describe('resetToDefaults (addendum B 0.9)', () => {
     expect(h.events[0]).toMatchObject({ kind: 'reset' });
   });
 
+  // R4-1: the legacy keys no longer count, signed in as new-uid or not.
+  it('start blank works after Task 2 without legacy auth keys', async () => {
+    const store = await loaded({ ...viewKeys, ...signedIn() });
+    expect(h.cs._data).not.toHaveProperty('_fb_uid');
+    expect(await reset(store)).toMatchObject({ status: 'ok' });
+  });
+
   it.each([
     ['signed out', {}],
+    ['signed out in lithium_auth', { lithium_auth: authRecord({ signedOut: true }) }],
+    ['legacy keys only', { _fb_uid: 'new-uid', _fb_refresh: 'r' }],
     ['switched to account C', signedIn('c-uid')],
   ])('start blank whose session changed during the lock wait writes nothing (%s)', async (_, auth) => {
     const store = await loaded({ ...viewKeys, ...auth });

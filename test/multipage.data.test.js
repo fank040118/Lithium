@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { createWorld } from './helpers/world.js';
-import { seedStoreRecords } from './helpers/seedStoreRecords.js';
+import { seedStoreRecords, authRecord } from './helpers/seedStoreRecords.js';
 import { STORE_SCRIPTS } from './helpers/loadStoreModule.js';
 import * as S from './characterization/support.js';
 
@@ -415,7 +415,7 @@ describe('R-LOCK8: a set that never settles (spec §11)', () => {
 describe('resetToDefaults across pages (addendum B 0.9)', () => {
   it('the reset record chains on the previous cid and other pages see no fork', async () => {
     const { world, pages: [a, b] } = await newtabPages();
-    world.storage.seed({ _fb_uid: 'new-uid', _fb_refresh: 'r' });
+    world.storage.seed({ lithium_auth: authRecord({ uid: 'new-uid' }) });
     const prev = stored(world);
     const [r] = await settle(world, [a.run(`LithiumStore.readSyncView().then(({ view }) => LithiumStore.resetToDefaults({
       expectedCid: LithiumStore.snapshot().cid, expectedView: view, sessionId: null, uid: 'new-uid', baseline: { kind: 'absent' },

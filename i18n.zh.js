@@ -54,6 +54,7 @@
         logout: '退出',
         deleteAccount: '删除账户',
         deleteAccountTitle: '永久删除账户与全部云端数据',
+        signingOut: '正在退出…',
         status: {
           notSignedIn: '未登录',
           signedIn: '已同步',
@@ -87,6 +88,8 @@
         lockUnavailable: '扩展的后台暂时不可用，本页为只读，修改不会保存；请稍后刷新页面。',
         reloadRequired: '扩展已更新或重新加载，本页无法再保存；请刷新页面。',
         updateRequired: '本地数据来自更新版本的 Lithium，本页为只读；请更新扩展。',
+        sessionChanged: '其他标签页刚刚登录或退出了账号，本页已跟随其状态。',
+        signOutFailed: '退出失败，仍保持登录；请稍后重试。',
       },
 
       dialog: {

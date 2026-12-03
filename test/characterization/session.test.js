@@ -25,6 +25,9 @@ describe('session chain (current behavior)', () => {
 
     const after = world.storage.dump();
     for (const key of AUTH_KEYS) expect(after).not.toHaveProperty(key);
+    // 阶段 3a Task 2：登出写入 lithium_auth 的已登出形（新 sessionId），旧认证键随后删除。
+    expect(after.lithium_auth).toMatchObject({ signedOut: true });
+    expect(after.lithium_auth.sessionId).not.toBe(before.lithium_auth.sessionId);
     // 阶段 2 Task 14 起按规格 §17 第 10 条改变（复审 #2 m10）：基线经 LithiumStore.updateSync 置为 Unknown，
     // 两个基线键保留不删，由 lithium_sync_transit.baselineInvalid 标记失效。
     for (const key of BASELINE_KEYS) expect(after[key]).toBe(before[key]);
@@ -66,7 +69,7 @@ describe('session chain (current behavior)', () => {
       const stored = world.storage.dump();
       expect(S.storedFields(stored).items).toEqual(S.CLOUD_ITEMS);
       expect(S.gridNames(page)).toEqual(['CloudBeta', 'CloudGamma']);
-      expect(stored._fb_uid).toBe('uid-b');
+      expect(stored.lithium_auth.uid).toBe('uid-b');
       expect(stored._fb_sync_baseline_uid).toBe('uid-b');
       expect(stored._fb_cloud_update_time).toBe(doc.updateTime);
       expect(page.run('fbGetSyncConflict()')).toBeNull();
@@ -127,7 +130,7 @@ describe('session chain (current behavior)', () => {
   });
 
   // 阶段 3a 起按 D8/D9 改变：他页登出经 sessionId / lithium_auth 事件传播，B 页随之变为未登录（修复 K4、S-H1）
-  it('cross-tab sign-out is not followed by the other page', async () => {
+  it('cross-tab sign-out is followed by the other page', async () => {
     const world = S.newWorld();
     const doc = world.cloud.setDoc(S.UID, S.docFields(S.LOCAL_ITEMS));
     world.storage.seed(S.signedInSeed({ baselineTime: doc.updateTime }));
@@ -138,20 +141,20 @@ describe('session chain (current behavior)', () => {
     pageA.document.getElementById('sync-logout-btn').click();
     await world.clock.flush();
 
-    // The storage change reached both pages, but only the page that signed out knows about it.
-    expect(world.storage.dump()).not.toHaveProperty('_fb_refresh');
+    // The auth event reached B: it follows without a reload (D9).
+    expect(world.storage.dump().lithium_auth).toMatchObject({ signedOut: true });
     expect(pageA.run('fbIsSignedIn()')).toBe(false);
-    expect(pageB.run('fbIsSignedIn()')).toBe(true);
-    expect(pageB.run('fbGetEmail()')).toBe('user@example.com');
+    expect(pageB.run('fbIsSignedIn()')).toBe(false);
+    expect(pageB.run('fbGetEmail()')).toBeNull();
+    expect(pageB.document.getElementById('sync-login-section').classList.contains('hidden')).toBe(false);
 
-    // B keeps working as a signed-in page, yet its upload is stopped by the storage re-read (§8):
-    // no PATCH, and the auth keys are not written back.
+    // B's later edit is stored, never uploaded, and no auth is written back.
     pageB.run('setMainGridColumns(10, true)');
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     expect(S.storedFields(world.storage.dump()).grid_columns).toBe(10);
     expect(S.requestsOf(world.cloud, 'PATCH')).toHaveLength(0);
-    expect(world.storage.dump()).not.toHaveProperty('_fb_refresh');
-    expect(pageB.run('fbIsSignedIn()')).toBe(true);
+    expect(world.storage.dump().lithium_auth).toMatchObject({ signedOut: true });
+    expect(pageB.run('fbIsSignedIn()')).toBe(false);
     expect(pageA.errors).toEqual([]);
     expect(pageB.errors).toEqual([]);
     expect(world.storage.listenerErrors).toEqual([]);

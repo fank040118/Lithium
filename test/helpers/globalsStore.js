@@ -43,13 +43,33 @@ const cidOf = (fields) => `g:${N().canonicalJson(fields)}`;
 const M = () => globalThis.LithiumMigrate;
 const local = () => globalThis.chrome.storage.local;
 
+const R = () => globalThis.LithiumRecords;
+
 async function readView() {
-  const read = (await local().get([...M().SYNC_VIEW_KEYS, '_fb_refresh'])) || {};
-  return { view: M().syncViewFromRead(read), authPresent: !!read._fb_refresh, transit: read.lithium_sync_transit };
+  const read = (await local().get([...M().SYNC_VIEW_KEYS, 'lithium_auth'])) || {};
+  const auth = R().usableAuthRecord(read.lithium_auth);
+  return {
+    view: M().syncViewFromRead(read),
+    authPresent: !!auth && auth.signedOut !== true,
+    authSessionId: auth ? auth.sessionId : null,
+    transit: read.lithium_sync_transit,
+  };
 }
 
+// The store's AuthView of a stored lithium_auth value (store-auth.js viewOf).
+function authViewOf(raw) {
+  if (R().isUnsupportedAuthRecord(raw)) return Object.freeze({ state: 'signed-out', sessionId: null, unsupported: true });
+  const record = R().usableAuthRecord(raw);
+  if (!record) return Object.freeze({ state: 'signed-out', sessionId: null, unsupported: false });
+  if (record.signedOut === true) return Object.freeze({ state: 'signed-out', sessionId: record.sessionId, unsupported: false });
+  const { sessionId, uid, refresh, email, emailVerified } = record;
+  return Object.freeze({ state: 'signed-in', sessionId, uid, refresh, email, emailVerified, unsupported: false });
+}
+
+const LEGACY_AUTH_KEYS = ['_fb_refresh', '_fb_uid', '_fb_email_verified', '_fb_email'];
+
 export function installGlobalsStore() {
-  const calls = { replace: [], updateSync: [] };
+  const calls = { replace: [], updateSync: [], updateAuth: [] };
   const listeners = new Set();
   let statusPatch = {};
   // The last syncedCid this double read or wrote, for snapshot().anc (synchronous).
@@ -128,9 +148,40 @@ export function installGlobalsStore() {
       return { status: 'ok', view };
     },
     async readSyncView() {
-      const { view, authPresent } = await readView();
+      const { view, authPresent, authSessionId } = await readView();
       lastSyncedCid = view.syncedCid;
-      return { view, authPresent };
+      return { view, authPresent, authSessionId };
+    },
+    // The auth record (stage 3a Task 2): readAuth() is the stored lithium_auth as the store's view
+    // (the double has no cache: it reads the storage double's data directly). updateAuth follows the
+    // store's rules that firebase.js relies on: CAS on the sessionId (session-changed, nothing
+    // written), a sign-out or a uid change flags the baseline Unknown in the same set, a sign-out
+    // then removes the legacy auth keys. `nextAuthResults`: results the next calls return instead of
+    // writing, in order (a test of firebase.js's mapping of every non-ok status).
+    readAuth() {
+      return authViewOf(globalThis.chrome?._data?.lithium_auth);
+    },
+    nextAuthResults: [],
+    async updateAuth(next, { expectSessionId, newSession } = {}) {
+      calls.updateAuth.push({ next, expectSessionId, newSession });
+      if (store.nextAuthResults.length > 0) return store.nextAuthResults.shift();
+      const read = (await local().get(['lithium_auth', ...M().SYNC_VIEW_KEYS])) || {};
+      const prev = R().usableAuthRecord(read.lithium_auth);
+      const current = prev ? prev.sessionId : null;
+      if (current !== expectSessionId) return { status: 'session-changed', sessionId: current };
+      const record = R().nextAuthRecord(prev, next, { newSession, pageId: 'globals-store' });
+      const set = { lithium_auth: record };
+      const signedOut = next.signedOut === true;
+      if (signedOut || !prev || prev.signedOut === true || prev.uid !== record.uid) {
+        Object.assign(set, M().syncViewWrites({ ...M().syncViewFromRead(read), baseline: { kind: 'unknown' } }, read.lithium_sync_transit));
+      }
+      try {
+        await local().set(set);
+      } catch {
+        return { status: 'write-failed' };
+      }
+      if (signedOut) await local().remove(LEGACY_AUTH_KEYS);
+      return { status: 'ok', sessionId: record.sessionId };
     },
     async refresh() {},
   };

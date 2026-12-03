@@ -11,13 +11,10 @@ import * as S from './characterization/support.js';
 //  - static (auxiliary): any reference to storage.local / _fbStore / extensionStorageArea outside the
 //    allow-list is a bug, which also catches aliased writes such as `const s = _fbStore(); s.set(...)`.
 //
-// Stage-1 allow-list. Later stages shrink it: stage 2 Task 14 leaves only auth-key writes in
-// firebase.js, 3a removes firebase.js, 3b ends with the store module and the two caches.
-const ALLOWED = ['store.js', 'firebase.js', 'iconCache.js', 'weather.js'];
-
-// Stage 2 Task 14: what firebase.js may still write directly (until 3a). The baseline, the baseline
-// account and the synced cid go through LithiumStore.updateSync / replace only.
-const FIREBASE_AUTH_KEYS = ['_fb_refresh', '_fb_uid', '_fb_email_verified', '_fb_email'];
+// The allow-list shrinks by stage: stage 2 Task 14 left only auth-key writes in firebase.js, 3a
+// Task 2 removed firebase.js (its auth goes through LithiumStore.updateAuth; addendum A0-3), 3b
+// ends with the store module and the two caches.
+const ALLOWED = ['store.js', 'iconCache.js', 'weather.js'];
 const SYNC_KEY_LITERAL = /['"`](_fb_cloud_update_time|_fb_cloud_sync_ts|_fb_sync_baseline_uid|lithium_sync_transit|lithium_sync|_fb_edit_rev|_fb_synced_rev|_fb_local_edit_ts)['"`]/;
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -55,11 +52,11 @@ describe('storage.local writers (D1)', () => {
 
   it('runtime: a full lifecycle writes storage.local only from allow-listed files', async () => {
     const writers = new Set();
-    const firebaseKeys = new Set();
+    const storeKeys = new Set();
     const record = (world) => {
       for (const w of localWrites(world)) {
         writers.add(w.file);
-        if (w.file === 'firebase.js') for (const k of w.keys || []) firebaseKeys.add(k);
+        if (w.file === 'store.js') for (const k of w.keys || []) storeKeys.add(k);
       }
     };
 
@@ -92,11 +89,10 @@ describe('storage.local writers (D1)', () => {
       record(world);
     }
 
-    // Guard sanity: the scenario really exercised the writers it is meant to watch.
-    expect(writers).toContain('firebase.js');
-    expect(firebaseKeys.size).toBeGreaterThan(0);
-    // Stage 2 Task 14: firebase.js writes auth keys only; sync / baseline keys go through the store.
-    expect([...firebaseKeys].filter((k) => !FIREBASE_AUTH_KEYS.includes(k))).toEqual([]);
+    // Guard sanity: the scenario really exercised the auth writes (sign-in, sign-out), now the
+    // store's. Stage 3a Task 2 (A0-3): firebase.js writes nothing.
+    expect(storeKeys).toContain('lithium_auth');
+    expect(writers.has('firebase.js')).toBe(false);
     expect(writers.has(null)).toBe(false);
     const unexpected = [...writers].filter((f) => !ALLOWED.includes(f));
     expect(unexpected).toEqual([]);
@@ -113,16 +109,12 @@ describe('storage.local writers (D1)', () => {
     expect(hits).toEqual([]);
   });
 
-  it('static: firebase.js storage calls are limited to the auth-key helpers', () => {
+  // Stage 3a Task 2 (A0-3): no storage.local / _fbStore reference at all; the auth record is read
+  // and written through LithiumStore.readAuth / updateAuth, and no legacy auth key is named.
+  it('static: firebase.js references no storage.local, _fbStore or legacy auth key', () => {
     const source = readFileSync(path.join(ROOT, 'firebase.js'), 'utf8');
-    // _fbStore's definition plus one call each in _loadAuth, _saveAuth and _clearAuth (comments skipped).
-    const code = storageReferences(source).map(({ text }) => text.trim()).filter((t) => !t.startsWith('//'));
-    expect(code).toEqual([
-      'const _fbStore = () =>',
-      'const s = _fbStore();',
-      'const s = _fbStore();',
-      'const s = _fbStore();',
-    ]);
+    expect(storageReferences(source)).toEqual([]);
+    expect(source.split('\n').filter((text) => /_fb_(refresh|uid|email)/.test(text))).toEqual([]);
   });
 
   // Stage 1 Task 4: app.js writes through LithiumStore only.

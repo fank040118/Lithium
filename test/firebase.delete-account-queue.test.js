@@ -8,6 +8,7 @@ import {
   preconditionOf,
   TEST_UID,
 } from './helpers/setupSignedInFirebase.js';
+import { authRecord } from './helpers/seedStoreRecords.js';
 
 // Spec §5.1 (account deletion row, "partial failure"), §7.3 step 2, §10.1-9:
 // fbDeleteAccount runs as an executor task. Queueing it drops every
@@ -278,7 +279,7 @@ describe('fbDeleteAccount as an executor task', () => {
     await expect(fb.fbDeleteAccount()).rejects.toThrow('CREDENTIAL_TOO_OLD_LOGIN_AGAIN');
     expect(deleting(fb)).toBe(false);
     expect(fb.fbIsSignedIn()).toBe(true);
-    expect(storage._data._fb_refresh).toBeTruthy();
+    expect(storage._data.lithium_auth).toMatchObject({ uid: 'test-uid', sessionId: 'seed-session' });
   });
 
   it('success → _clearAuth ran (stored baseline Unknown), flag cleared', async () => {
@@ -290,7 +291,9 @@ describe('fbDeleteAccount as an executor task', () => {
     await expect(fb.fbDeleteAccount()).resolves.toBeUndefined();
     expect(log).toEqual(['DELETE', 'ACCOUNT_DELETE']);
     expect(fb.fbIsSignedIn()).toBe(false);
-    expect('_fb_refresh' in storage._data).toBe(false);
+    // A2-8: the signed-out record, CAS on the task's session.
+    expect(storage._data.lithium_auth).toMatchObject({ signedOut: true });
+    expect(globalThis.LithiumStore.calls.updateAuth.at(-1)).toEqual({ next: { signedOut: true }, expectSessionId: 'seed-session', newSession: true });
     // Stage 2 Task 14 (spec §17 row 10): flagged invalid through the store's sync view, keys kept.
     expect(storage._data.lithium_sync_transit.baselineInvalid).toBe(true);
     expect((await globalThis.LithiumStore.readSyncView()).view.baseline).toEqual({ kind: 'unknown' });
@@ -343,11 +346,11 @@ describe('fbDeleteAccount as an executor task', () => {
     expect(log).toEqual([]);
   });
 
-  it('auth keys cleared by another page → the task ends with baseline-cleared, no DELETE', async () => {
+  it('signed out by another page → the task ends with baseline-cleared, no DELETE', async () => {
     const fb = loadFirebaseModule();
     const { log, routes } = deletionRoutes();
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes });
-    delete storage._data._fb_refresh;
+    storage._data.lithium_auth = authRecord({ signedOut: true, sessionId: 'other-page-session' });
 
     await expect(fb.fbDeleteAccount()).rejects.toThrow('baseline-cleared');
     expect(log).toEqual([]);
@@ -358,7 +361,7 @@ describe('fbDeleteAccount as an executor task', () => {
     const fb = loadFirebaseModule();
     const { log, routes } = deletionRoutes();
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes });
-    storage._data._fb_email_verified = false;
+    storage._data.lithium_auth = authRecord({ emailVerified: false });
     await fb._loadAuth();
     expect(fb.fbIsEmailVerified()).toBe(false);
 
@@ -424,8 +427,7 @@ describe('fbDeleteAccount as an executor task', () => {
     await expect(del).resolves.toBeUndefined();
     expect(fb.fbIsSignedIn()).toBe(true);
     expect(fb.fbGetEmail()).toBe('b@example.com');
-    expect(storage._data._fb_refresh).toBe('b-refresh');
-    expect(storage._data._fb_uid).toBe('uid-b');
+    expect(storage._data.lithium_auth).toMatchObject({ refresh: 'b-refresh', uid: 'uid-b' });
     expect(deleting(fb)).toBe(false);
   });
 });

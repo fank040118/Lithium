@@ -473,11 +473,12 @@ describe('_syncViewSeq: an overlapped sync-view read', () => {
     const { world, pages: [a, b] } = await signedInPages(2);
     const t0 = memBaseline(a);
     // A's next sync-view read is held after it resolved (with the T0 view). LithiumStore is frozen,
-    // so the page's own wrapper (a global function binding) is swapped for this one read.
+    // so the page's own wrapper (a global function binding, _readSyncViewResult since stage 3a Task 2)
+    // is swapped for this one read.
     a.run(`(() => {
-      const orig = _readSyncView;
-      _readSyncView = function (...args) {
-        _readSyncView = orig;
+      const orig = _readSyncViewResult;
+      _readSyncViewResult = function (...args) {
+        _readSyncViewResult = orig;
         const p = orig.apply(this, args);
         return new Promise((resolve) => { globalThis.__releaseRead = () => resolve(p); });
       };
@@ -504,13 +505,13 @@ describe('_syncViewSeq: an overlapped sync-view read', () => {
 describe('_afterSyncEvent: the overlapped-read retry', () => {
   function scriptReads(page, plan) {
     page.run(`(() => {
-      const orig = _readSyncView;
+      const orig = _readSyncViewResult;
       const plan = ${JSON.stringify(plan)};
       globalThis.__reads = 0;
-      _readSyncView = async function (...args) {
+      _readSyncViewResult = async function (...args) {
         const step = plan[globalThis.__reads];
         globalThis.__reads += 1;
-        if (globalThis.__reads >= plan.length) _readSyncView = orig;
+        if (globalThis.__reads >= plan.length) _readSyncViewResult = orig;
         if (step === 'session') _authEpoch += 1;
         const view = await orig.apply(this, args);
         if (step === 'overlap') _syncViewSeq += 1;

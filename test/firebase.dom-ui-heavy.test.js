@@ -7,6 +7,8 @@ import { mountAuthDom } from './helpers/authDomFixture.js';
 import { installUiMocks } from './helpers/uiMocks.js';
 import { cleanupFbInitIntercepts, installFbInitEventTracking } from './helpers/fbInitIntercepts.js';
 import { setupSignedInFirebase, firestorePatchRoute } from './helpers/setupSignedInFirebase.js';
+import { authRecord } from './helpers/seedStoreRecords.js';
+import { installGlobalsStore } from './helpers/globalsStore.js';
 
 afterEach(() => {
   document.body.innerHTML = '';
@@ -623,12 +625,13 @@ describe('_handleLogin', () => {
     document.getElementById('login-password').value = 'password123';
     const storage = createMockChromeStorage({});
     globalThis.chrome = storage;
+    installGlobalsStore();
     await fb._loadAuth();
     // Emulate the real fbSignIn(): the new uid appears before _handleLogin
     // resumes. Switch detection (baseline vs. uid) now lives inside
     // _pullAfterSignIn, so the caller no longer captures a previous uid.
     globalThis.fbSignIn = vi.fn(async () => {
-      storage._data._fb_uid = 'user-uid';
+      storage._data.lithium_auth = authRecord({ uid: 'user-uid' });
       await fb._loadAuth();
     });
     globalThis.fbIsEmailVerified = vi.fn(() => true);
@@ -664,18 +667,16 @@ describe('_handleLogin', () => {
     document.getElementById('login-email').value = 'other@example.com';
     document.getElementById('login-password').value = 'password123';
     const storage = createMockChromeStorage({
-      _fb_refresh: 'seed-refresh',
-      _fb_uid: 'account-a',
+      lithium_auth: authRecord({ refresh: 'seed-refresh', uid: 'account-a', email: 'a@example.com' }),
       _fb_sync_baseline_uid: 'account-a',
-      _fb_email_verified: true,
-      _fb_email: 'a@example.com',
     });
     globalThis.chrome = storage;
+    installGlobalsStore();
     await fb._loadAuth();
     // Emulate the real fbSignIn(): the signed-in uid becomes the new account,
     // while the persisted baseline still points at the old one.
     globalThis.fbSignIn = vi.fn(async () => {
-      storage._data._fb_uid = 'account-b';
+      storage._data.lithium_auth = authRecord({ uid: 'account-b', sessionId: 'session-b' });
       await fb._loadAuth();
     });
     globalThis.fbIsEmailVerified = vi.fn(() => true);
@@ -1211,10 +1212,7 @@ describe('账号切换验证邮箱路径（C1 回归）', () => {
       ]);
 
       const storage = createMockChromeStorage({
-        _fb_refresh: 'a-refresh',
-        _fb_uid: 'account-a',
-        _fb_email_verified: true,
-        _fb_email: 'a@example.com',
+        lithium_auth: authRecord({ refresh: 'a-refresh', uid: 'account-a', emailVerified: true, email: 'a@example.com' }),
         _fb_cloud_sync_ts: new Date('2024-06-01T00:00:00.000Z').getTime(),
         _fb_sync_baseline_uid: 'account-a',
       });
@@ -1721,8 +1719,10 @@ describe('_updateSyncUI conflict state', () => {
     const fb = setup();
     const { promise, resolve } = deferred();
     // The dequeue guard reads storage first (spec §7.3 step 3): it needs a
-    // readable store that still holds the auth key.
-    globalThis.chrome = createMockChromeStorage({ _fb_refresh: 'seed-refresh-token' });
+    // readable store that still holds this page's signed-in auth record.
+    globalThis.chrome = createMockChromeStorage({ lithium_auth: authRecord() });
+    installGlobalsStore();
+    await fb._loadAuth();
     // Real syncFromCloud sets _syncState = 'downloading' before awaiting the GET.
     globalThis._fsGet = vi.fn(() => promise);
 

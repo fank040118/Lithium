@@ -139,7 +139,7 @@ describe('cloud request timeout', () => {
     expect(state.error).toMatchObject({ code: 'network' });
     expect(getCalls).toBe(0);
     expect(fb.fbIsSignedIn()).toBe(true);
-    expect(storage._data._fb_refresh).toBe('seed-refresh-token');
+    expect(storage._data.lithium_auth).toMatchObject({ refresh: 'seed-refresh-token', sessionId: 'seed-session' });
   });
 
   it('completed request leaves no timer behind', async () => {

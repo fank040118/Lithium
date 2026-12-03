@@ -1,6 +1,7 @@
 import { createMockChromeStorage } from './mockChromeStorage.js';
 import { createRoutedFetch, jsonResponse } from './mockFetch.js';
 import { installGlobalsStore } from './globalsStore.js';
+import { authRecord } from './seedStoreRecords.js';
 
 export const TEST_UID = 'test-uid';
 const FIRESTORE_DOC_URL_PART = `/documents/users/${TEST_UID}/data/settings`;
@@ -85,10 +86,8 @@ function baselineSeed(baseline) {
 // gridColumns: the initial mainGridColumns (part of the synced record).
 export async function setupSignedInFirebase(fb, { extraRoutes = [], baseline = SEED_UPDATE_TIME, store = true, synced = true, gridColumns = 4 } = {}) {
   const storage = createMockChromeStorage({
-    _fb_refresh: 'seed-refresh-token',
-    _fb_uid: TEST_UID,
-    _fb_email_verified: true,
-    _fb_email: 'user@example.com',
+    // Stage 3a Task 2: the auth record the store migrated the legacy keys into.
+    lithium_auth: authRecord({ uid: TEST_UID }),
     // The baseline account of a signed-in install: the stage-2 migration seeds it from _fb_uid
     // (review I7); _loadAuth no longer does (stage 2 Task 14).
     _fb_sync_baseline_uid: TEST_UID,

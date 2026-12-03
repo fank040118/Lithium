@@ -203,6 +203,10 @@
     // lock-timeout are the caller's to redo (COMMIT_REDO_MAX).
     async function updateAuth(next, { expectSessionId, newSession } = {}) {
       checkArgs(next, expectSessionId, newSession);
+      // Never alongside a load in flight (Task 1 carry): its migration seeds the trusted
+      // syncedCid / baseUid from the stored auth, and the refusal below reads the load's state.
+      const loading = ctx.load && ctx.load.inFlight();
+      if (loading) await Promise.resolve(loading).catch(() => {});
       const signedOut = next.signedOut === true;
       const refused = refusal(signedOut);
       if (refused) return refused;

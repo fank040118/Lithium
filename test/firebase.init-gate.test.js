@@ -367,6 +367,7 @@ describe('D12: a lossy pendingInit never uploads (real store)', () => {
     await lockClient.acquire('data', { holderId: 'other-page' });
     const store = loadStoreModule({ storage: storage.storage, lockClient });
     await store.load();
+    await fb._loadAuth();
     expect(store.status().pendingInit).toBe('lossy');
     await fb._loadCloudBaseline();
     fb._subscribeStore();
@@ -381,7 +382,9 @@ describe('ruling F7, the sync part', () => {
   it('commit and sync tasks before load resolves are refused', async () => {
     const fb = loadFirebaseModule();
     const net = cloud();
-    const { storage } = await setupSignedInFirebase(fb, { store: false, extraRoutes: net.routes });
+    // Signed in from a store that read lithium_auth (the globals double); the real store module
+    // replaces it below, not loaded yet.
+    const { storage } = await setupSignedInFirebase(fb, { extraRoutes: net.routes });
     Object.assign(storage._data, seedStoreRecords(fields([canonLink('a')]), { dirty: true }));
     const store = loadStoreModule({ storage: storage.storage, lockClient: createInProcessLockClient({ setTimeout: realSetTimeout, clearTimeout: realClearTimeout }) });
     expect(store.status().canWrite).toBe(false);
@@ -546,6 +549,7 @@ describe('the pending pull after a real lock-timeout initialization', () => {
     const held = await lockClient.acquire('data', { holderId: 'other-page' });
     const store = loadStoreModule({ storage: storage.storage, lockClient });
     await store.load();
+    await fb._loadAuth();
     expect(store.status().pendingInit).toBe('migration');
     await fb._loadCloudBaseline();
     fb._subscribeStore();

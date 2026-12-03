@@ -54,6 +54,7 @@
         logout: 'Sign out',
         deleteAccount: 'Delete account',
         deleteAccountTitle: 'Permanently delete your account and all cloud data',
+        signingOut: 'Signing out…',
         status: {
           notSignedIn: 'Not signed in',
           signedIn: 'Synced',
@@ -87,6 +88,8 @@
         lockUnavailable: 'The extension background is unavailable right now. This page is read-only and changes are not saved; reload the page later.',
         reloadRequired: 'The extension was updated or reloaded, so this page can no longer save. Reload the page.',
         updateRequired: 'Your local data comes from a newer version of Lithium. This page is read-only; update the extension.',
+        sessionChanged: 'Another tab just signed in or out; this page now follows it.',
+        signOutFailed: 'Could not sign out; you are still signed in. Please try again.',
       },
 
       dialog: {

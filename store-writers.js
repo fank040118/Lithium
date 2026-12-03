@@ -394,7 +394,7 @@
     }
 
     // Addendum B 0.9 ("start blank", R3-1 .. R3-10): checks in the lock, in this order, each
-    // with zero writes: the session (until Task 2 the legacy auth keys: signed in as `uid`), the
+    // with zero writes: the session (the locked lithium_auth signed in as `uid`, R4-1), the
     // record, the cid (local-changed), the sync view against `expectedView`, compared as SyncViews
     // (view-changed: another page wrote it meanwhile, R4-5). Then ONE set: the read record whole
     // as a backup (no quarantine reference; no upload reads it), a pristine default record that
@@ -404,10 +404,11 @@
       const R = LithiumRecords;
       const M = LithiumMigrate;
       const N = LithiumNormalize;
-      const read = (await area.get([KEYS.data, ...M.SYNC_VIEW_KEYS, '_fb_uid', '_fb_refresh'])) || {};
-      if (read._fb_uid !== uid || typeof read._fb_refresh !== 'string' || read._fb_refresh === '') {
-        return { status: 'session-changed' };
-      }
+      const read = (await area.get([KEYS.data, ...M.SYNC_VIEW_KEYS, KEYS.auth])) || {};
+      // R4-1: signed in as `uid` per the locked lithium_auth (the legacy auth keys are never read
+      // past the migration); the sessionId comparison is Task 3's (A3-1b).
+      const auth = R.usableAuthRecord(read[KEYS.auth]);
+      if (!auth || auth.signedOut === true || auth.uid !== uid) return { status: 'session-changed' };
       const prev = read[KEYS.data];
       const problem = recordProblem(prev);
       if (problem) return abortForRecord(problem);
@@ -460,15 +461,14 @@
 
     // The sync representation, whether auth is present and the sessionId of a usable lithium_auth
     // (null when none), in ONE `get`, no lock, never from a cache (review I6, A1-7). Rejects when
-    // the read does. Transitional (stage 3a Task 1 -> Task 2): authPresent still reads
-    // `_fb_refresh`, since firebase.js signs in through the legacy keys until Task 2 moves it onto
-    // updateAuth; Task 2 switches it to "a signed-in lithium_auth" (`auth.signedOut !== true`).
+    // the read does. authPresent: a usable lithium_auth of the signed-in shape (a higher schema or
+    // an invalid value reads as signed out, A1-5); the legacy auth keys are never read here.
     async function readSyncView() {
-      const read = (await getArea().get([...LithiumMigrate.SYNC_VIEW_KEYS, KEYS.auth, '_fb_refresh'])) || {};
+      const read = (await getArea().get([...LithiumMigrate.SYNC_VIEW_KEYS, KEYS.auth])) || {};
       const auth = LithiumRecords.usableAuthRecord(read[KEYS.auth]);
       return {
         view: LithiumMigrate.syncViewFromRead(read),
-        authPresent: !!read._fb_refresh,
+        authPresent: !!auth && auth.signedOut !== true,
         authSessionId: auth ? auth.sessionId : null,
       };
     }

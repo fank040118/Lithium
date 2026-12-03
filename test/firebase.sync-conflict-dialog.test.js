@@ -10,6 +10,7 @@ import {
 import { loadAppModule } from './helpers/loadAppModule.js';
 import { installAppDomFixture } from './helpers/appDomFixture.js';
 import { cleanupFbInitIntercepts, installFbInitEventTracking } from './helpers/fbInitIntercepts.js';
+import { authRecord } from './helpers/seedStoreRecords.js';
 
 const INFO = {
   isAccountSwitch: false,
@@ -788,8 +789,8 @@ describe('real sign-out from the conflict dialog', () => {
     $('sync-conflict-signout-row').classList.remove('hidden');
     $('sync-conflict-signout').click();
     await vi.waitFor(() => expect($('sync-conflict-overlay').classList.contains('hidden')).toBe(true));
-    // The dialog closes before the sign-out's baseline write (ruling R-FIN5); the auth keys go last.
-    await vi.waitFor(() => expect(storage._data).not.toHaveProperty('_fb_refresh'));
+    // The dialog closes before the sign-out's auth write (ruling R-FIN5, A2-8), which lands last.
+    await vi.waitFor(() => expect(storage._data.lithium_auth).toMatchObject({ signedOut: true }));
 
     expect(fb.fbGetSyncConflict()).toBeNull();
     expect(globalThis.items).toBe(localItems);
@@ -1210,10 +1211,7 @@ describe('ways out after a defer', () => {
     expect(isHidden('sync-conflict-overlay')).toBe(true);
 
     Object.assign(storage._data, {
-      _fb_refresh: 'seed-refresh-token',
-      _fb_uid: TEST_UID,
-      _fb_email_verified: true,
-      _fb_email: 'user@example.com',
+      lithium_auth: authRecord({ refresh: 'seed-refresh-token', uid: TEST_UID, emailVerified: true, email: 'user@example.com' }),
     });
     await fb._loadAuth();
     await fb._pullAfterSignIn({ trigger: 'sign-in' });
