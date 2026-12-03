@@ -43,7 +43,7 @@ describe('planFromLegacy: record shape (spec 8.2, F1)', () => {
     expect(rec).toMatchObject({ schema: 1, rev: 5, editTs: 1234, base: null, writer: 'page', grant: GRANT });
     expect(typeof rec.inc).toBe('string');
     expect(globalThis.LithiumRecords.isValidDataRecord(rec)).toBe(true);
-    expect(p.set.lithium_migration).toEqual({ from: 'v1', to: 1, at: NOW });
+    expect(p.set.lithium_migration).toEqual({ from: 'v1', to: globalThis.LithiumRecords.MIGRATION_LEVEL, at: NOW });
     expect(p.fields.items).toEqual([link()]);
     expect(rec.fields).toEqual(p.fields);
   });

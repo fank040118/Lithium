@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { loadStoreModule, unloadStoreModule } from './helpers/loadStoreModule.js';
-import { bootV2, NOW, link, defaults, record } from './helpers/storeV2.js';
+import { bootV2, NOW, link, defaults, record, atLevel } from './helpers/storeV2.js';
 
 // Stage 2 Task 8: replace (landing), updateSync and readSyncView (spec §4.3, §4.6 落地行, §17 rows 10,
 // 23, 24, 31; D5a, D10; review I7, m6; addendum A rows 1–2, M-2 row, m6 row; rulings F9, F21).
@@ -27,7 +27,7 @@ afterEach(() => {
 });
 
 async function loaded(initial, options) {
-  h = bootV2({ lithium_data: record(), ...initial }, options);
+  h = bootV2(atLevel({ lithium_data: record(), ...initial }), options);
   await h.store.load();
   h.setSpy.mockClear();
   h.removeSpy.mockClear();
@@ -216,7 +216,7 @@ describe('updateSync and readSyncView (spec §17 row 10; ruling F9)', () => {
     expect(h.setKeys()).toEqual(['_fb_cloud_sync_ts', '_fb_cloud_update_time', '_fb_sync_baseline_uid', 'lithium_sync_transit']);
     expect(h.cs._data).toMatchObject({ ...baselineKeys(), _fb_sync_baseline_uid: 'u1' });
     expect(h.cs._data.lithium_sync_transit).toEqual({ schema: 1, syncedCid: 'c3', baselineInvalid: false });
-    expect(await store.readSyncView()).toEqual({ view, authPresent: false });
+    expect(await store.readSyncView()).toEqual({ view, authPresent: false, authSessionId: null });
     expect(stored().cid).toBe('c3'); // the data record is untouched
   });
 
@@ -256,6 +256,7 @@ describe('updateSync and readSyncView (spec §17 row 10; ruling F9)', () => {
     expect(await store.readSyncView()).toEqual({
       view: { baseline: { kind: 'unknown' }, baseUid: 'u1', syncedCid: null }, // ms key does not match: Unknown
       authPresent: true,
+      authSessionId: null, // no lithium_auth at this level
     });
     expect(getSpy).toHaveBeenCalledTimes(1);
     h.cs._data._fb_cloud_sync_ts = RAW_MS;

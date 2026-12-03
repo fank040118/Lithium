@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { loadStoreModule, unloadStoreModule } from './helpers/loadStoreModule.js';
-import { bootV2, NOW, link, defaults, record, sha256Hex } from './helpers/storeV2.js';
+import { bootV2, NOW, link, defaults, record, sha256Hex, atLevel } from './helpers/storeV2.js';
 
 // Stage 2 Task 8: the quarantine API under the data lock (addendum A "隔离 API 进入数据锁", B §2–3;
 // spec §17 rows 29–31; user ruling 2026-12-03 on one "continue"; review I3, I4, I5; third round I2, m8;
@@ -24,7 +24,7 @@ afterEach(() => {
 });
 
 async function loaded(initial, options) {
-  h = bootV2(initial, options);
+  h = bootV2(atLevel(initial), options);
   await h.store.load();
   h.setSpy.mockClear();
   h.removeSpy.mockClear();

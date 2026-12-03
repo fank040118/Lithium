@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { loadStoreModule, unloadStoreModule, STORE_SCRIPTS } from './helpers/loadStoreModule.js';
 import { createWorld } from './helpers/world.js';
-import { bootV2, NOW, link, defaults, record } from './helpers/storeV2.js';
+import { bootV2, NOW, link, defaults, record, atLevel } from './helpers/storeV2.js';
 
 // Stage 2 Task 8: commit / rebuild and the commit verdict (spec §4.3, §4.4 "授权失效后的 commit 判定";
 // D2–D4, D11, D14, D17, D26; review I3, I5, I10; review #2 I1, #3 I1, m1; check #4; addendum A
@@ -28,7 +28,7 @@ afterEach(() => {
 
 // A loaded store over a valid record; writes and events of the load are cleared.
 async function loaded(initial = { lithium_data: record() }, options) {
-  h = bootV2(initial, options);
+  h = bootV2(atLevel(initial), options);
   await h.store.load();
   h.setSpy.mockClear();
   h.removeSpy.mockClear();
@@ -124,7 +124,7 @@ describe('commit results (§10.3 "commit 返回值")', () => {
   });
 
   it('commit before load resolves is refused (ruling F7: the commit part)', async () => {
-    h = bootV2({ lithium_data: record() });
+    h = bootV2(atLevel({ lithium_data: record() }));
     expect(await h.store.commit(addItem('l2'))).toEqual({ status: 'read-only', readOnlyReason: null });
     const loading = h.store.load();
     expect(await h.store.commit(addItem('l2'))).toEqual({ status: 'read-only', readOnlyReason: null });

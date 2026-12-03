@@ -458,11 +458,19 @@
       return result;
     }
 
-    // The sync representation and whether auth is present (stage 2: `_fb_refresh`; 3a: a signed-in
-    // lithium_auth, review I6), in ONE `get`, no lock, never from a cache. Rejects when the read does.
+    // The sync representation, whether auth is present and the sessionId of a usable lithium_auth
+    // (null when none), in ONE `get`, no lock, never from a cache (review I6, A1-7). Rejects when
+    // the read does. Transitional (stage 3a Task 1 -> Task 2): authPresent still reads
+    // `_fb_refresh`, since firebase.js signs in through the legacy keys until Task 2 moves it onto
+    // updateAuth; Task 2 switches it to "a signed-in lithium_auth" (`auth.signedOut !== true`).
     async function readSyncView() {
-      const read = (await getArea().get([...LithiumMigrate.SYNC_VIEW_KEYS, '_fb_refresh'])) || {};
-      return { view: LithiumMigrate.syncViewFromRead(read), authPresent: !!read._fb_refresh };
+      const read = (await getArea().get([...LithiumMigrate.SYNC_VIEW_KEYS, KEYS.auth, '_fb_refresh'])) || {};
+      const auth = LithiumRecords.usableAuthRecord(read[KEYS.auth]);
+      return {
+        view: LithiumMigrate.syncViewFromRead(read),
+        authPresent: !!read._fb_refresh,
+        authSessionId: auth ? auth.sessionId : null,
+      };
     }
 
     return Object.freeze({

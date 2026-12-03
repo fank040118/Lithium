@@ -8,6 +8,13 @@
 // or completed by the next write entry under its own grant (ensureInitializedLocked). Owns the
 // load-in-flight promise and the read-only transition (enterReadOnly).
 //
+// Stage 3a Task 1 (addendum A1-2, A1-4): a store below LithiumRecords.MIGRATION_LEVEL completes
+// lithium_auth from the legacy auth keys (LithiumMigrate.planAuthFromLegacy): a valid data record
+// gets the 'auth' row (writes lithium_auth and lithium_migration only), the other write rows take
+// the auth completion into their own `set` (D20). Every load outcome hands the auth value it read
+// or planned to ctx.auth (store-auth.js), which reports a changed view as { type: 'auth', source:
+// 'load' }.
+//
 // Classic script, mounted as globalThis.LithiumStoreLoad. Creates nothing by itself: store.js
 // calls create(ctx) once with its shared context (see store.js "context"). Loads before store.js.
 (function (root) {
@@ -17,7 +24,7 @@
   // time, so the event part may be attached after this one is created.
   function create(ctx) {
     const {
-      KEYS, state, LEGACY_LOCAL_STORAGE_KEYS, MAX_CLOUD_BACKUP_KEYS,
+      KEYS, state, PAGE_ID, LEGACY_LOCAL_STORAGE_KEYS, MAX_CLOUD_BACKUP_KEYS,
       getArea, hasExtensionArea, readLegacyLocalStorage, removeLegacyLocalStorage,
       getLockClient, acquireDataLock, isLockError, recordOptions,
       status, emitAll, ownCids, freezeSnapshot, setRecord,
@@ -32,6 +39,25 @@
 
     function defaultFields() {
       return LithiumNormalize.normalize({}, 'local').fields;
+    }
+
+    // The migration level a read is at: lithium_migration.to, 0 when missing or malformed.
+    function migrationLevel(read) {
+      const m = read[KEYS.migration];
+      return m && typeof m === 'object' && Number.isSafeInteger(m.to) ? m.to : 0;
+    }
+
+    // The lithium_migration value of a write that completes the level (the 'auth' row, and the
+    // lossy / shell rows below the level): the original `from` is kept.
+    function levelMarker(read) {
+      const m = read[KEYS.migration];
+      const from = m && typeof m === 'object' && typeof m.from === 'string' ? m.from : 'v1';
+      return { from, to: LithiumRecords.MIGRATION_LEVEL, at: Date.now() };
+    }
+
+    // The auth value a plan shows (A1-4: a pending plan shows the record it will write).
+    function shownAuth(read, auth) {
+      return auth && auth.record ? auth.record : read[KEYS.auth];
     }
 
     // Everything a load decides on, in one read; plus the sp_ localStorage
@@ -63,7 +89,23 @@
     //    -> 'migration'; nothing -> 'fresh'.
     // `fields` is what the page shows until (or instead of) the write; `rawKey` identifies the
     // source the fields were computed from, so a pending view's generated ids can be reused.
-    function planLoad(read) {
+    // Below MIGRATION_LEVEL (A1-2): 'ok' becomes 'auth' (its rawKey is the auth plan's), and
+    // lossy / shell / migration carry `auth`, the planAuthFromLegacy result their write includes;
+    // fresh never writes an auth shell (A1-5) and unsupported-schema writes nothing. `authRaw` is
+    // the auth value the page shows. `previous`: the pending plan, whose auth session is kept while
+    // the legacy auth keys still describe the same account (A1-4).
+    const AUTH_WRITING_ROWS = Object.freeze(['auth', 'lossy', 'shell', 'migration']);
+
+    function planLoad(read, previous = null) {
+      const auth = migrationLevel(read) < LithiumRecords.MIGRATION_LEVEL
+        ? LithiumMigrate.planAuthFromLegacy(read, { pageId: PAGE_ID, planned: previous && previous.auth })
+        : null;
+      const plan = classifyLoad(read, auth);
+      const planned = AUTH_WRITING_ROWS.includes(plan.row) ? auth : null;
+      return { ...plan, auth: planned, authRaw: shownAuth(read, planned) };
+    }
+
+    function classifyLoad(read, auth) {
       const N = LithiumNormalize;
       const R = LithiumRecords;
       const data = read[KEYS.data];
@@ -74,6 +116,7 @@
         if (n.lossy) {
           return { row: 'lossy', fields: n.fields, rawKey: N.canonicalJson(data), droppedCount: n.droppedCount, backup: data, quarantineRecord };
         }
+        if (auth) return { row: 'auth', fields: n.fields, record: data, rawKey: auth.rawKey, auth, quarantineRecord };
         return { row: 'ok', fields: n.fields, record: data, quarantineRecord };
       }
       if (present(read[KEYS.migration])) {
@@ -121,6 +164,13 @@
       let set;
       let quarantine = null; // { droppedCount, backup }
       let spRemove = [];
+      if (plan.row === 'auth') {
+        // A1-2: the data record stays as read; only the auth record and the level are written.
+        return {
+          set: { ...plan.auth.set, [KEYS.migration]: levelMarker(read) },
+          record: prev, dataWritten: false, quarantineRecord: plan.quarantineRecord, newQuarantine: false, spRemove,
+        };
+      }
       if (plan.row === 'migration') {
         const p = LithiumMigrate.planFromLegacy(read, { ...opts, view: plan.view });
         set = p.set;
@@ -129,7 +179,7 @@
       } else if (plan.row === 'fresh') {
         const view = LithiumMigrate.legacyView(read); // only its sp_ copies (e.g. a wallpaper)
         const { record } = R.nextDataRecord(prev, { ...opts, kind: 'fresh', fields: plan.fields });
-        set = { ...view.spWrites, [KEYS.data]: record, [KEYS.migration]: { from: 'fresh', to: R.SCHEMA, at: Date.now() } };
+        set = { ...view.spWrites, [KEYS.data]: record, [KEYS.migration]: { from: 'fresh', to: R.MIGRATION_LEVEL, at: Date.now() } };
         spRemove = view.spRemove;
       } else {
         // 'lossy' / 'shell': a new chain from the normalized (or default) fields.
@@ -137,6 +187,8 @@
         set = { [KEYS.data]: record };
         quarantine = { droppedCount: plan.droppedCount, backup: plan.backup, hasBackup: plan.row === 'lossy' || plan.hasBackup };
       }
+      // A1-2 / D20: below the level, the auth completion and the new level join the same `set`.
+      if (plan.auth) Object.assign(set, plan.auth.set, { [KEYS.migration]: set[KEYS.migration] || levelMarker(read) });
       let quarantineRecord = plan.quarantineRecord;
       if (quarantine) {
         let backupKey = null;
@@ -156,7 +208,7 @@
         set[KEYS.quarantine] = stored;
         quarantineRecord = parseQuarantine(stored);
       }
-      return { set, record: set[KEYS.data], quarantineRecord, newQuarantine: quarantine !== null, spRemove };
+      return { set, record: set[KEYS.data], dataWritten: true, quarantineRecord, newQuarantine: quarantine !== null, spRemove };
     }
 
     // The private, lock-holding initialization: re-read under the lock, re-decide, write.
@@ -172,34 +224,53 @@
         console.warn('[Lithium] Failed to read storage under the data lock, store is read-only:', err);
         return { kind: 'read-failed' };
       }
-      let plan = planLoad(read);
+      let plan = planLoad(read, reuse);
       if (plan.row === 'read-failed') return { kind: 'read-failed' };
-      if (reuse && reuse.row === plan.row && reuse.rawKey === plan.rawKey) {
+      // The 'auth' row's rawKey is the auth plan's, kept by planLoad; its fields are always re-read.
+      if (reuse && plan.row !== 'auth' && reuse.row === plan.row && reuse.rawKey === plan.rawKey) {
         plan = { ...plan, fields: reuse.fields, view: reuse.view };
       }
-      if (plan.row === 'unsupported-schema') return { kind: plan.row, fields: plan.fields };
+      if (plan.row === 'unsupported-schema') return { kind: plan.row, fields: plan.fields, authRaw: plan.authRaw };
       if (plan.row === 'ok') {
-        return { kind: 'ok', fields: plan.fields, record: plan.record, quarantineRecord: plan.quarantineRecord, newQuarantine: false };
+        return {
+          kind: 'ok', fields: plan.fields, record: plan.record, quarantineRecord: plan.quarantineRecord, newQuarantine: false,
+          authRaw: plan.authRaw,
+        };
       }
       const write = await buildInitWrite(area, read, plan, grant);
-      // The page failed closed while this ran (review Minor 1): a page-failed store writes nothing.
-      if (state.readOnlyReason === 'page-failed') return { kind: 'page-failed' };
-      ownCids.add(write.record.cid); // its event is this page's own (Task 9), registered before the set
+      // Its events are this page's own (Task 9; A1-8), registered before the set.
+      if (write.dataWritten) ownCids.add(write.record.cid);
+      const ownAuth = write.set[KEYS.auth] !== undefined ? ctx.auth.noteOwnWrite(write.set[KEYS.auth]) : null;
+      // The page failed closed while this ran (review Minor 1; A1-9: checked where the write is
+      // issued, inside guardedWrite): a page-failed store writes nothing.
+      let failed = false;
       try {
-        await getLockClient().guardedWrite([grant], () => area.set(write.set));
+        await getLockClient().guardedWrite([grant], () => {
+          if (state.readOnlyReason === 'page-failed') {
+            failed = true;
+            return undefined;
+          }
+          return area.set(write.set);
+        });
       } catch (err) {
+        if (ownAuth) ownAuth.revoke();
         if (isLockError(err, 'lock-lost')) return { kind: 'lock-lost' };
         console.warn('[Lithium] Failed to write the initial data record, store is read-only:', err);
         return { kind: 'read-failed' };
+      }
+      if (failed) {
+        if (ownAuth) ownAuth.revoke();
+        return { kind: 'page-failed' };
       }
       // §8.1: the sp_ copies go only after the write that holds them succeeded.
       removeLegacyLocalStorage(write.spRemove);
       return {
         kind: plan.row === 'fresh' ? 'fresh' : 'ok',
-        fields: write.record.fields,
+        fields: write.dataWritten ? write.record.fields : plan.fields,
         record: write.record,
         quarantineRecord: write.quarantineRecord,
         newQuarantine: write.newQuarantine,
+        authRaw: write.set[KEYS.auth] !== undefined ? write.set[KEYS.auth] : read[KEYS.auth],
       };
     }
 
@@ -243,6 +314,7 @@
       scheduleInitRetry();
       const events = [{ type: 'status' }];
       if (state.quarantined !== wasQuarantined) events.push({ type: 'quarantine' });
+      events.push(...ctx.auth.adopt(plan.authRaw, 'load'));
       return events;
     }
 
@@ -266,6 +338,7 @@
         events.push({ type: 'data', source: 'refresh' });
       }
       if (outcome.newQuarantine || state.quarantined !== wasQuarantined) events.push({ type: 'quarantine' });
+      events.push(...ctx.auth.adopt(outcome.authRaw, 'load'));
       return events;
     }
 
@@ -275,7 +348,7 @@
         case 'read-failed':
           return enterReadOnly('read-failed', 'read-failed', null);
         case 'unsupported-schema':
-          return enterReadOnly('unsupported-schema', 'unsupported-schema', outcome.fields);
+          return enterReadOnly('unsupported-schema', 'unsupported-schema', outcome.fields, outcome.authRaw);
         case 'page-failed':
           return [];
         case 'lock-lost':
@@ -353,7 +426,7 @@
         grant = await acquireDataLock();
       } catch (err) {
         if (isLockError(err, 'lock-timeout')) return enterPending(plan);
-        if (isLockError(err)) return enterReadOnly('lock-unavailable', 'lock-unavailable', plan.fields);
+        if (isLockError(err)) return enterReadOnly('lock-unavailable', 'lock-unavailable', plan.fields, plan.authRaw);
         throw err;
       }
       try {
@@ -374,9 +447,11 @@
       // The read outside the lock only decides whether the lock is needed.
       const plan = planLoad(read);
       if (plan.row === 'read-failed') return enterReadOnly('read-failed', 'read-failed', null);
-      if (plan.row === 'unsupported-schema') return enterReadOnly('unsupported-schema', 'unsupported-schema', plan.fields);
+      if (plan.row === 'unsupported-schema') return enterReadOnly('unsupported-schema', 'unsupported-schema', plan.fields, plan.authRaw);
       if (plan.row === 'ok') {
-        return applyLoaded({ kind: 'ok', fields: plan.fields, record: plan.record, quarantineRecord: plan.quarantineRecord });
+        return applyLoaded({
+          kind: 'ok', fields: plan.fields, record: plan.record, quarantineRecord: plan.quarantineRecord, authRaw: plan.authRaw,
+        });
       }
       return initUnderLock(plan);
     }
@@ -419,8 +494,12 @@
     // quarantine view (review m3: a quarantine prompt on a read-only page only
     // has dead buttons). Stops a pending initialization. Returns the events to
     // dispatch; a page-failed store is never changed by anything but a reload.
-    function enterReadOnly(load, reason, fields) {
+    // `authRaw`: the auth value the read showed; undefined (no read, e.g. read-failed, or a
+    // page failing closed) keeps the cached one. A page failing closed while an initialization
+    // was still owed remembers it (state.initAbandoned): its sign-out is refused (A1-6, m7).
+    function enterReadOnly(load, reason, fields, authRaw) {
       if (state.readOnlyReason === 'page-failed') return [];
+      if (reason === 'page-failed' && state.pendingInit !== null) state.initAbandoned = true;
       const wasQuarantined = state.quarantined;
       const N = LithiumNormalize;
       // The same read-only state again (e.g. a recovery load that failed again): no status event.
@@ -433,8 +512,9 @@
       state.snapshot = freezeSnapshot(fields);
       state.record = null;
       adoptQuarantine(null);
-      if (wasQuarantined) return [{ type: 'status' }, { type: 'quarantine' }];
-      return same ? [] : [{ type: 'status' }];
+      const authEvents = authRaw === undefined ? [] : ctx.auth.adopt(authRaw, 'load');
+      if (wasQuarantined) return [{ type: 'status' }, { type: 'quarantine' }, ...authEvents];
+      return [...(same ? [] : [{ type: 'status' }]), ...authEvents];
     }
 
     return Object.freeze({

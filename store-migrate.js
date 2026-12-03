@@ -9,7 +9,10 @@
 //    and what the caller must back up when the legacy data is lossy;
 //  - the stage-2 sync view (baseline, baseline uid, syncedCid) read from and written to the v1
 //    baseline keys and lithium_sync_transit (store.js updateSync / replace / readSyncView), until
-//    lithium_sync replaces them in 3b.
+//    lithium_sync replaces them in 3b;
+//  - the auth record planned from the four legacy auth keys (planAuthFromLegacy, stage 3a Task 1),
+//    which the load writes once with its initialization (D20: the legacy keys are read only there,
+//    and removed only by a sign-out, LEGACY_AUTH_KEYS).
 // The store (store.js) reads storage, allocates the backup key under the data lock and writes the
 // plan in ONE `set` together with the backup and the quarantine record. Nothing here deletes a
 // legacy key (D20); the `sp_*` copies are removed by the caller only after that `set` succeeded.
@@ -42,7 +45,11 @@
     baselineUid: '_fb_sync_baseline_uid',
     uid: '_fb_uid',
     refresh: '_fb_refresh',
+    email: '_fb_email',
+    emailVerified: '_fb_email_verified',
   });
+  // The v1 auth keys (firebase.js): read once, by the auth migration (D20); removed on sign-out.
+  const LEGACY_AUTH_KEYS = Object.freeze([META.refresh, META.uid, META.email, META.emailVerified]);
   const CLOUD_ABSENT = 'absent';
   const UPDATE_TIME_RE = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$/;
 
@@ -337,7 +344,7 @@
     const set = {
       ...v.spWrites,
       [K.data]: record,
-      [K.migration]: { from: 'v1', to: R().SCHEMA, at: wallNow() },
+      [K.migration]: { from: 'v1', to: R().MIGRATION_LEVEL, at: wallNow() },
     };
     // Records already present are newer than the legacy keys: kept, never overwritten.
     if (read[K.transit] === undefined) {
@@ -358,6 +365,50 @@
     };
   }
 
+  // ---- the auth record from the legacy keys (stage 3a Task 1; addendum A1-3, A1-4) --------------
+
+  // The account the legacy keys describe, as a reuse key for a pending plan: the uid and whether a
+  // refresh token is present. The token itself is never compared (presence only).
+  function legacyAuthKey(read) {
+    const uid = read[META.uid];
+    return N().canonicalJson({
+      uid: typeof uid === 'string' ? uid : null,
+      signedIn: typeof read[META.refresh] === 'string' && read[META.refresh] !== '',
+    });
+  }
+
+  // The lithium_auth to write with an initialization (D20: in the same `set`), from the values read
+  // under the data lock. Returns { set, record, rawKey }:
+  //  - lithium_auth present, valid or not -> set {} and record null: it is kept (spec 17 row 7: an
+  //    existing auth is never overwritten by the legacy keys; an invalid one reads as signed out
+  //    and is not written back);
+  //  - else _fb_refresh and _fb_uid non-empty strings -> the signed-in shell (email a string or
+  //    null, emailVerified = _fb_email_verified === true); otherwise the signed-out shell. Both
+  //    with a new sessionId, a new inc and seq 1.
+  // `planned`: an earlier result of a pending initialization (A1-4). While its rawKey still
+  // matches, its sessionId and inc are kept, so the session the page showed meanwhile is the one
+  // written; the other values come from this read. No legacy key is deleted here (D20).
+  function planAuthFromLegacy(read, { pageId, planned = null } = {}) {
+    const K = R().KEYS;
+    const rawKey = legacyAuthKey(read);
+    if (read[K.auth] !== undefined) return { set: {}, record: null, rawKey };
+    const refresh = read[META.refresh];
+    const uid = read[META.uid];
+    const next = typeof refresh === 'string' && refresh !== '' && typeof uid === 'string' && uid !== ''
+      ? {
+        uid,
+        refresh,
+        email: typeof read[META.email] === 'string' ? read[META.email] : null,
+        emailVerified: read[META.emailVerified] === true,
+      }
+      : { signedOut: true };
+    let record = R().nextAuthRecord(null, next, { newSession: true, pageId });
+    if (planned && planned.record && planned.rawKey === rawKey) {
+      record = { ...record, inc: planned.record.inc, sessionId: planned.record.sessionId };
+    }
+    return { set: { [K.auth]: record }, record, rawKey };
+  }
+
   root.LithiumMigrate = Object.freeze({
     FIELD_KEYS,
     WEATHER_CITIES_KEY,
@@ -372,5 +423,7 @@
     SYNC_VIEW_KEYS,
     syncViewFromRead,
     syncViewWrites,
+    LEGACY_AUTH_KEYS,
+    planAuthFromLegacy,
   });
 })(globalThis);

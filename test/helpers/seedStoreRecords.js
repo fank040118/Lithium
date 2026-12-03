@@ -70,7 +70,7 @@ export function seedStoreRecords(fields = {}, { record = {}, syncedCid = null, d
       ...(pristine !== undefined ? { pristine } : {}),
       ...record,
     },
-    lithium_migration: { from: 'seed', to: 1, at: 0 },
+    lithium_migration: { from: 'seed', to: 2, at: 0 },
   };
   if (dirty) syncedCid = `${cid}-parent`;
   if (syncedCid !== null) seed.lithium_sync_transit = { schema: 1, syncedCid: syncedCid === true ? seed.lithium_data.cid : syncedCid, baselineInvalid: false };

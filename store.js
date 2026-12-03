@@ -14,15 +14,16 @@
 // 'lock-unavailable'): data is shown but never written (stage 2 Task 7/11).
 //
 // Parts (Task 11c, ruling R-T8a): store-load.js (the v2 load and pending
-// initialization), store-events.js (the storage listener, D17 hold, refresh)
-// and store-writers.js (the write frame, commit / rebuild / replace /
-// updateSync). This file keeps the storage area, the state, the quarantine
+// initialization), store-events.js (the storage listener, D17 hold, refresh),
+// store-writers.js (the write frame, commit / rebuild / replace /
+// updateSync) and store-auth.js (the auth record: readAuth, updateAuth; stage
+// 3a Task 1). This file keeps the storage area, the state, the quarantine
 // API, prefs and the public API, and assembles the parts over one shared
 // context (see "context" below).
 //
 // Classic script, mounted as globalThis.LithiumStore (frozen) so loaders that
 // use indirect eval see it. Loads after store-normalize.js, store-records.js,
-// store-lock-client.js, store-migrate.js and the three parts, before firebase.js.
+// store-lock-client.js, store-migrate.js and the four parts, before firebase.js.
 (function () {
   'use strict';
 
@@ -136,6 +137,9 @@
     // plan whose view is on display (its generated ids are reused, review #2 m11).
     pendingInit: null,
     pendingPlan: null,
+    // The page failed closed while an initialization was still owed (A1-6, m7): its sign-out is
+    // refused, since that initialization will never be written.
+    initAbandoned: false,
   };
   const listeners = new Set();
   // Bumped on every adoption of a lithium_data record / a quarantine view, so an unlocked read
@@ -197,7 +201,7 @@
   //   flip to 'ok' after the first commit, only a new load() changes it.
   // readOnlyReason: null | 'read-failed' | 'page-failed' | 'lock-unavailable' | 'unsupported-schema'
   //   ('page-failed' with load 'read-failed', see failClosed; spec §17 row 28).
-  // pendingInit: null | 'fresh' | 'migration' | 'lossy' | 'shell' — set while the load's
+  // pendingInit: null | 'fresh' | 'migration' | 'lossy' | 'shell' | 'auth' — set while the load's
   //   initialization waits for the data lock (lock-timeout); not read-only (review B1, D26).
   // canWrite: derived, !readOnly && load is fresh / ok / initializing.
   function status() {
@@ -551,17 +555,22 @@
     KEYS, state, PAGE_ID, PREF_KEYS, LEGACY_LOCAL_STORAGE_KEYS, MAX_CLOUD_BACKUP_KEYS,
     getArea, hasExtensionArea: () => !!extensionArea(), listenLocalChanges,
     readLegacyLocalStorage, removeLegacyLocalStorage,
-    getLockClient, acquireDataLock, isLockError, recordOptions,
+    getLockClient, acquireDataLock, isLockError, recordOptions, lockState,
     status, emitAll, ownCids, forkedCids, deepFreeze, isPlainObject, freezeSnapshot, setRecord, adoptRecord, recordProblem, generations,
     parseQuarantine, adoptQuarantine, adoptQuarantineRead, allocBackupKeyLocked, nextBackupStamp,
     load: null, // store-load.js
     events: null, // store-events.js
+    writers: null, // store-writers.js
+    auth: null, // store-auth.js
   };
   const storeLoad = LithiumStoreLoad.create(ctx);
   const storeEvents = LithiumStoreEvents.create(ctx);
   const storeWriters = LithiumStoreWriters.create(ctx);
+  const storeAuth = LithiumStoreAuth.create(ctx);
   ctx.load = storeLoad;
   ctx.events = storeEvents;
+  ctx.writers = storeWriters;
+  ctx.auth = storeAuth;
 
   globalThis.LithiumStore = Object.freeze({
     load: storeLoad.reload,
@@ -575,6 +584,8 @@
     updateSync: storeWriters.updateSync,
     resetToDefaults: storeWriters.resetToDefaults,
     readSyncView: storeWriters.readSyncView,
+    readAuth: storeAuth.readAuth,
+    updateAuth: storeAuth.updateAuth,
     isOwnCid,
     refresh: storeEvents.refresh,
     prefs,
