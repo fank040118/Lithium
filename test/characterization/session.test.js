@@ -338,6 +338,66 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
     expect(world.cloud.getDoc('uid-b').fields.grid_columns).toBe(10);
   });
 
+  // Final fix 3: an Absent baseline of this account (its cloud has no document) says so instead of
+  // "Syncing..." forever, without a made-up time; the first upload shows the synced time.
+  describe('the status of an account whose cloud is empty (final fix 3)', () => {
+    const status = (page) => $(page, 'sync-status-text').textContent;
+    const cloudEmptyShown = (page) => {
+      expect(json(page, '_getCloudBaseline().baseline')).toEqual({ kind: 'absent' });
+      expect(page.run('_syncState')).toBe('idle');
+      expect(status(page)).toBe(tr(page, 'sidebar.sync.status.cloudEmpty'));
+      expect(status(page)).not.toBe(tr(page, 'sidebar.sync.status.syncing'));
+    };
+    const syncedTimeShown = (page) => {
+      expect(page.run('_getCloudBaseline().baseline.kind')).toBe('known');
+      expect(page.run('_lastSyncDisplayTs')).toBeGreaterThan(0);
+      expect(status(page)).toMatch(/^Synced at \d\d:\d\d$/);
+    };
+    const reload = async (world, page) => {
+      page.close();
+      const again = await world.openPage();
+      await world.clock.advance(S.DEBOUNCE_MS * 3);
+      return again;
+    };
+
+    it('start blank, then a reload: "nothing in the cloud yet", not "syncing"', async () => {
+      const { world, page } = await switchedPages('dirty');
+      await clickSettled(world, page, 'sync-conflict-use-cloud');
+      cloudEmptyShown(page);
+      const again = await reload(world, page);
+      cloudEmptyShown(again);
+      expect(patches(world)).toHaveLength(0);
+    });
+
+    it('a pristine sign-in to an empty account, and after a reload: the same', async () => {
+      const { world, page } = await switchedPages('pristine');
+      expect(conflictOf(page)).toBeNull();
+      cloudEmptyShown(page);
+      cloudEmptyShown(await reload(world, page));
+      expect(patches(world)).toHaveLength(0);
+    });
+
+    it('the first edit uploads and then the synced time shows', async () => {
+      const { world, page } = await switchedPages('pristine');
+      cloudEmptyShown(page);
+      await edit(world, page);
+      await world.clock.advance(S.DEBOUNCE_MS * 3);
+      expect(patches(world)).toHaveLength(1);
+      syncedTimeShown(page);
+    });
+
+    it('never while a sync runs, nor over an Unknown baseline', async () => {
+      const { page } = await switchedPages('pristine');
+      cloudEmptyShown(page);
+      for (const [state, key] of [['uploading', 'uploading'], ['downloading', 'downloading'], ['error', 'error']]) {
+        page.run(`_syncState = '${state}'; _updateSyncUI();`);
+        expect(status(page)).toBe(tr(page, `sidebar.sync.status.${key}`));
+      }
+      page.run("_syncState = 'idle'; _cloudBaseline = { kind: 'unknown' }; _updateSyncUI();");
+      expect(status(page)).toBe(tr(page, 'sidebar.sync.status.syncing'));
+    });
+  });
+
   it('start blank adopts the view and the first edit uploads once', async () => {
     const { world, page } = await switchedPages('clean');
     await clickSettled(world, page, 'sync-conflict-use-cloud');

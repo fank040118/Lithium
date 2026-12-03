@@ -527,6 +527,34 @@ describe('a followed sign-in settles the follower (final fix 2, world)', () => {
   });
 });
 
+// Final fix 3 (re-review N2): readiness dropped after a sync view read resolved but before its
+// continuation ran (a follow or a sign-in's re-read joining a finished read) re-arms the retry
+// timer, so the page never waits not-ready without one.
+describe('a sync view read that ends with readiness dropped (final fix 3 N2, world)', () => {
+  afterEach(() => S.assertWorldsClean());
+
+  it('re-arms the retry timer and becomes ready on the retry', async () => {
+    const { world, pages: [page] } = await signedInPages(1);
+    page.run(`_loadCloudBaseline = ((real) => async () => {
+      _loadCloudBaseline = real;
+      const r = await real();
+      _syncViewReady = false;
+      return r;
+    })(_loadCloudBaseline);
+    _syncViewReady = false;
+    globalThis.__ready = 'pending';
+    _ensureSyncViewReady().then((v) => { globalThis.__ready = v; });`);
+    await world.clock.advance(50);
+
+    expect(page.run('globalThis.__ready')).toBe(false);
+    expect(page.run('_syncViewReady')).toBe(false);
+    expect(page.run('_syncViewRetryTimer !== null')).toBe(true);
+    await world.clock.advance(2500); // the first backoff step (2 s)
+    expect(page.run('_syncViewReady')).toBe(true);
+    expect(page.run('_syncViewRetryTimer')).toBeNull();
+  });
+});
+
 // R4-7 (addendum B 0.9, A2-6): the resolved-switch rule needs the view read under this page's
 // stored session; a view written under another session (this page has not followed it yet) is
 // not adopted and does not clear the switch conflict.

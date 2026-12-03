@@ -65,6 +65,7 @@
           error: 'Sync failed — retry',
           syncedAt: 'Synced at {time}',
           conflict: 'Unresolved conflict',
+          cloudEmpty: 'Nothing in the cloud yet',
         },
         conflictHint: 'Local and cloud data differ, so auto-sync is paused. Click Upload to choose again.',
       },

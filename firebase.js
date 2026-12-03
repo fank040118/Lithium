@@ -868,6 +868,10 @@ function _ensureSyncViewReady() {
     _syncViewReading = _loadCloudBaseline()
       .then(() => {
         if (_syncViewReady) _afterSyncReady();
+        // Not ready although this read succeeded: readiness was dropped (a followed sign-in, a
+        // sign-in's re-read) after the read resolved but before this hop ran, and the success
+        // cleared the retry timer. Re-arm it so the page never waits without one (final fix 3, N2).
+        else _armSyncViewRetry();
         return _syncViewReady;
       })
       .catch((err) => {
@@ -3461,6 +3465,11 @@ function _updateSyncUI(ts) {
       statusEl.textContent = t('sidebar.sync.status.downloading');
     } else if (_syncState === 'error') {
       statusEl.textContent = t('sidebar.sync.status.error');
+    } else if (_cloudBaseline.kind === 'absent' && _baselineUid === _uid) {
+      // This account's cloud holds no document (start blank, a pristine switch, an import not yet
+      // made): no cloud version, so no time to show; not "syncing" either (final fix 3). Ahead of
+      // the time, which could only be stale here; the first upload makes the baseline Known.
+      statusEl.textContent = t('sidebar.sync.status.cloudEmpty');
     } else if (ts) {
       const d = new Date(ts);
       const hh = String(d.getHours()).padStart(2, '0');
