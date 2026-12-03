@@ -1,0 +1,233 @@
+import { describe, it, expect } from 'vitest';
+import { createWorld, readNewtabScripts } from './world.js';
+
+const BG_STUB = `
+const api = globalThis.browser ?? globalThis.chrome;
+globalThis.bootCount = (globalThis.bootCount || 0) + 1;
+api.runtime.onConnect.addListener((port) => {
+  port.onMessage.addListener(async () => {
+    const cur = (await api.storage.session.get('n')).n || 0;
+    await api.storage.session.set({ n: cur + 1 });
+    port.postMessage({ n: cur + 1 });
+  });
+});
+`;
+
+const CONNECT_AND_COUNT = `
+globalThis.got = [];
+globalThis.port = chrome.runtime.connect({ name: 'stub' });
+port.onMessage.addListener((m) => got.push(m));
+port.postMessage({});
+`;
+
+describe('world', () => {
+  it('two pages share local storage and both receive change events', async () => {
+    const world = createWorld();
+    const a = await world.openPage();
+    const b = await world.openPage();
+    const listener = 'globalThis.events = []; chrome.storage.onChanged.addListener((c, area) => events.push([c, area]));';
+    a.run(listener);
+    b.run(listener);
+    a.run("chrome.storage.local.set({ shared_key: 'v1' })");
+    await world.clock.flush();
+    const expected = JSON.stringify([[{ shared_key: { newValue: 'v1' } }, 'local']]);
+    expect(a.run('JSON.stringify(events)')).toBe(expected);
+    expect(b.run('JSON.stringify(events)')).toBe(expected);
+    expect(world.storage.dump().shared_key).toBe('v1');
+    expect(world.storage.listenerErrors).toEqual([]);
+    expect(a.id).not.toBe(b.id);
+    expect(world.pages).toEqual([a, b]);
+  });
+
+  it('real newtab scripts run without top-level errors and are attributed in the write log', async () => {
+    const world = createWorld();
+    const page = await world.openPage();
+    expect(page.errors).toEqual([]);
+    expect(page.run("typeof items !== 'undefined' && typeof fbInit === 'function'")).toBe(true);
+    expect(world.storage.writes.every((w) => w.file === null || /\.js$/.test(w.file))).toBe(true);
+  });
+
+  it('classic scripts share top-level let across files', async () => {
+    const world = createWorld();
+    const page = await world.openPage({ scripts: [] });
+    page.run('let x = 1');
+    page.run('globalThis.y = x + 1');
+    expect(page.run('globalThis.y')).toBe(2);
+  });
+
+  it('newtab scripts list is read from newtab.html', async () => {
+    expect(readNewtabScripts()).toEqual([
+      'i18n.js', 'i18n.zh.js', 'i18n.en.js', 'firebase.js', 'iconCache.js', 'weather.js', 'app.js',
+    ]);
+    const world = createWorld();
+    const page = await world.openPage();
+    expect(page.scripts).toEqual(readNewtabScripts());
+  });
+
+  it('page hide/show toggles visibilityState and fires visibilitychange', async () => {
+    const world = createWorld();
+    const page = await world.openPage({ scripts: [] });
+    page.run('globalThis.seen = []; document.addEventListener("visibilitychange", () => seen.push(document.visibilityState));');
+    expect(page.window.document.visibilityState).toBe('visible');
+    page.hide();
+    expect(page.window.document.visibilityState).toBe('hidden');
+    expect(page.window.document.hidden).toBe(true);
+    page.show();
+    expect(page.window.document.visibilityState).toBe('visible');
+    expect(page.run('JSON.stringify(seen)')).toBe('["hidden","visible"]');
+  });
+
+  it('bfcache leave/restore fires pagehide/pageshow with persisted', async () => {
+    const world = createWorld();
+    world.startBackground({ source: BG_STUB });
+    const page = await world.openPage({ scripts: [] });
+    page.run('globalThis.log = [];'
+      + 'window.addEventListener("pagehide", (e) => log.push("pagehide:" + e.persisted));'
+      + 'window.addEventListener("pageshow", (e) => log.push("pageshow:" + e.persisted));');
+    page.run(CONNECT_AND_COUNT);
+    await world.clock.flush();
+    expect(page.run('JSON.stringify(got)')).toBe('[{"n":1}]');
+
+    page.bfcacheLeave();
+    expect(world.clock.isFrozen(page.id)).toBe(true);
+    // Chrome drops the page's ports when it enters bfcache.
+    expect(() => page.run('port.postMessage({})')).toThrow(/disconnected/i);
+
+    await page.bfcacheRestore();
+    expect(world.clock.isFrozen(page.id)).toBe(false);
+    expect(page.run('JSON.stringify(log)')).toBe('["pagehide:true","pageshow:true"]');
+  });
+
+  it('bfcacheLeave can keep ports (Firefox)', async () => {
+    const world = createWorld();
+    world.startBackground({ source: BG_STUB });
+    const page = await world.openPage({ scripts: [] });
+    page.run(CONNECT_AND_COUNT);
+    await world.clock.flush();
+    page.bfcacheLeave({ disconnectPorts: false });
+    expect(() => page.run('port.postMessage({})')).not.toThrow();
+  });
+
+  it('background stub context receives page connect and survives restart with session data', async () => {
+    const world = createWorld({ coldStartMs: 50 });
+    world.startBackground({ source: BG_STUB });
+    expect(world.backgroundContext).not.toBeNull();
+    const page = await world.openPage({ scripts: [] });
+    page.run(CONNECT_AND_COUNT);
+    await world.clock.flush();
+    expect(page.run('JSON.stringify(got)')).toBe('[{"n":1}]');
+    expect(world.session.dump()).toEqual({ n: 1 });
+
+    world.killBackground();
+    expect(world.backgroundContext).toBeNull();
+    await world.clock.flush();
+    // New connect wakes the background after coldStartMs; session data survived.
+    page.run(CONNECT_AND_COUNT);
+    await world.clock.flush();
+    expect(world.backgroundContext).toBeNull();
+    await world.clock.advance(50);
+    expect(world.backgroundContext).not.toBeNull();
+    expect(page.run('JSON.stringify(got)')).toBe('[{"n":2}]');
+    expect(world.session.dump()).toEqual({ n: 2 });
+    // The old incarnation's listeners were dropped: exactly one boot in the live context.
+    expect(world.backgroundContext.bootCount).toBe(1);
+  });
+
+  it('startBackground without a source throws until background.js exists (stage 2)', () => {
+    const world = createWorld();
+    expect(() => world.startBackground()).toThrow('background.js not present (stage 2)');
+  });
+
+  it('connect with no background source leaves the port pending without throwing', async () => {
+    const world = createWorld();
+    const page = await world.openPage({ scripts: [] });
+    page.run(CONNECT_AND_COUNT);
+    await world.clock.flush();
+    expect(page.run('JSON.stringify(got)')).toBe('[]');
+    // Starting a background later establishes the pending port.
+    world.startBackground({ source: BG_STUB });
+    await world.clock.flush();
+    expect(page.run('JSON.stringify(got)')).toBe('[{"n":1}]');
+  });
+
+  it('background importScripts runs repo files in the same context', async () => {
+    const world = createWorld();
+    world.startBackground({ source: "importScripts('weather.js'); globalThis.imported = typeof LithiumWeather;" });
+    expect(world.backgroundContext.imported).toBe('object');
+    const world2 = createWorld();
+    expect(() => world2.startBackground({ source: "importScripts('nope.js')" })).toThrow(/nope\.js/);
+  });
+
+  it('restartBrowser closes pages and background, clears session, keeps local', async () => {
+    const world = createWorld();
+    world.startBackground({ source: BG_STUB });
+    const page = await world.openPage({ scripts: [] });
+    page.run("chrome.storage.local.set({ keep: 1 })");
+    page.run(CONNECT_AND_COUNT);
+    await world.clock.flush();
+    expect(world.session.dump()).toEqual({ n: 1 });
+    world.restartBrowser();
+    expect(world.pages).toEqual([]);
+    expect(world.backgroundContext).toBeNull();
+    expect(world.session.dump()).toEqual({});
+    expect(world.storage.dump()).toEqual({ keep: 1 });
+  });
+
+  it('page.close removes the page and ignores its later timers', async () => {
+    const world = createWorld();
+    const page = await world.openPage({ scripts: [] });
+    page.run('globalThis.fired = 0; setTimeout(() => { fired += 1; }, 100);');
+    const win = page.window;
+    page.close();
+    expect(world.pages).toEqual([]);
+    await world.clock.advance(200);
+    expect(win.fired).toBe(0);
+  });
+
+  it('fetch is offline-rejecting without a cloud and cloud.fetch when given', async () => {
+    const world = createWorld();
+    const page = await world.openPage({ scripts: [] });
+    page.run('globalThis.res = null; fetch("https://example.invalid/x").catch((e) => { res = e.name + ":" + e.message; });');
+    await world.clock.flush();
+    expect(page.run('res')).toBe('TypeError:Failed to fetch');
+
+    const calls = [];
+    const cloud = { fetch: async (url) => { calls.push(url); return { ok: true, status: 200, json: async () => ({}) }; } };
+    const world2 = createWorld({ cloud });
+    expect(world2.cloud).toBe(cloud);
+    const p2 = await world2.openPage({ scripts: [] });
+    p2.run('fetch("https://example.invalid/y")');
+    await world2.clock.flush();
+    expect(calls).toEqual(['https://example.invalid/y']);
+  });
+
+  it('firefox mode exposes both browser and chrome; chrome mode only chrome', async () => {
+    const ff = await createWorld({ storageMode: 'firefox' }).openPage({ scripts: [] });
+    expect(ff.run("typeof browser + ',' + typeof chrome")).toBe('object,object');
+    const ch = await createWorld().openPage({ scripts: [] });
+    expect(ch.run("typeof browser + ',' + typeof chrome")).toBe('undefined,object');
+    expect(ch.run('chrome.runtime.id')).toBe('lithium-test');
+    expect(ch.run('chrome.extension.inIncognitoContext')).toBe(false);
+    const inc = await createWorld().openPage({ scripts: [], incognito: true });
+    expect(inc.run('chrome.extension.inIncognitoContext')).toBe(true);
+  });
+
+  it('seedLocalStorage populates the page localStorage', async () => {
+    const page = await createWorld().openPage({ scripts: [], seedLocalStorage: { legacy: 'x' } });
+    expect(page.run("localStorage.getItem('legacy')")).toBe('x');
+    expect(page.run("localStorage.getItem('nothing')")).toBe(null);
+  });
+
+  it('freeze holds storage events until thaw', async () => {
+    const world = createWorld();
+    const a = await world.openPage({ scripts: [] });
+    const b = await world.openPage({ scripts: [] });
+    b.run('globalThis.n = 0; chrome.storage.onChanged.addListener(() => { n += 1; });');
+    b.freeze();
+    a.run("chrome.storage.local.set({ k: 1 })");
+    await world.clock.flush();
+    expect(b.run('n')).toBe(0);
+    await b.thaw();
+    expect(b.run('n')).toBe(1);
+  });
+});
