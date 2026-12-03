@@ -2,7 +2,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
 import { jsonResponse } from './helpers/mockFetch.js';
 import {
-  setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute, preconditionOf, tokenRoute, SEED_UPDATE_TIME,
+  setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute, preconditionOf, tokenRoute, SEED_UPDATE_TIME, TEST_UID,
 } from './helpers/setupSignedInFirebase.js';
 import { canonLink } from './helpers/canonicalItems.js';
 import { realSetTimeout, realClearTimeout } from './helpers/firebaseRealStore.js';
@@ -60,11 +60,28 @@ function cloud(fb) {
 // read into fb and fb following the store's events (fbInit's _subscribeStore).
 // `onToken`: runs (awaited) inside the next token refresh, i.e. inside an upload's token await
 // right before its payload is taken (I4). `lockOptions`: extra options for the lock double (e.g. a
-// short waitTimeout).
-async function boot({ seed, baseline = SEED_UPDATE_TIME, onToken = null, lockOptions = {} } = {}) {
+// short waitTimeout). `armableToken`: every token request refreshes (the token expires at once),
+// and `armToken(fn, { skip })` runs `fn` (awaited) inside the refresh after the next `skip` ones.
+async function boot({ seed, baseline = SEED_UPDATE_TIME, onToken = null, lockOptions = {}, armableToken = false } = {}) {
   const fb = loadFirebaseModule();
   const net = cloud(fb);
   const routes = [...net.routes];
+  let armed = null;
+  const armToken = (fn, { skip = 0 } = {}) => { armed = { fn, skip }; };
+  if (armableToken) {
+    routes.unshift({
+      match: tokenRoute().match,
+      respond: async () => {
+        if (armed && armed.skip > 0) armed.skip -= 1;
+        else if (armed) {
+          const run = armed.fn;
+          armed = null;
+          await run();
+        }
+        return jsonResponse(200, { id_token: 'short-id-token', expires_in: '1', refresh_token: 'r', user_id: TEST_UID });
+      },
+    });
+  }
   if (onToken) {
     const token = tokenRoute();
     let hook = onToken;
@@ -85,7 +102,7 @@ async function boot({ seed, baseline = SEED_UPDATE_TIME, onToken = null, lockOpt
   await store.load();
   await fb._loadCloudBaseline();
   fb._subscribeStore();
-  return { fb, net, storage, store, lockClient };
+  return { fb, net, storage, store, lockClient, armToken };
 }
 
 // Waits (real time: the store's lock hand-offs run on real macrotasks) until `cond()` holds.
@@ -584,6 +601,101 @@ describe('store state re-checked at the payload (R-FIN4)', () => {
     await expect(fb.syncToCloud({ force: true })).resolves.toEqual({ ok: true, skipped: true, reason: 'storage-read-only' });
 
     expect(net.patches).toEqual([]);
+  });
+});
+
+// Task (f) of the stage-2 final fixes: choose-local and choose-cloud's import check the store state
+// only at their start, then await (storage re-read, token, choose-local's recovery pull). A reload
+// finishing inside those awaits into a pending initialization (cid null, lossy or default fields)
+// or an unsupported-schema read-only view (non-null fields) must not be PATCHed over the cloud
+// (D11 / D12): _pushCore re-checks the store state on its payload snapshot for every caller. Once
+// the store recovers, a retry uploads.
+describe('store state re-checked at the payload for choose-local and the import (task f)', () => {
+  // A dirty local record and a different cloud version: the pull ends in a pending conflict.
+  async function bootConflict(extra = {}) {
+    const booted = await boot({ seed: seedStoreRecords(fields(LOCAL_ITEMS), { dirty: true }), armableToken: true, ...extra });
+    booted.net.doc = firestoreDoc(booted.fb, fields(CLOUD_ITEMS), NEWER_TIME);
+    await booted.fb.syncFromCloud();
+    expect(booted.fb.fbGetSyncConflict()).not.toBeNull();
+    booted.net.log.length = 0;
+    return booted;
+  }
+
+  // The reloads, each returning a `recover()` that puts the original record back and reloads.
+  const reloads = {
+    // The record is gone and the reload's data lock times out behind a hung holder.
+    'pending initialization': async (booted) => {
+      const original = booted.storage._data.lithium_data;
+      const held = await booted.lockClient.acquire('data', { holderId: 'hung-holder' });
+      delete booted.storage._data.lithium_data;
+      await booted.store.load();
+      expect(booted.store.status().pendingInit).not.toBeNull();
+      expect(booted.store.snapshot().fields).not.toBeNull();
+      return async () => {
+        booted.storage._data.lithium_data = original;
+        held.release();
+        await booted.store.load();
+      };
+    },
+    'unsupported-schema read-only': async (booted) => {
+      const original = booted.storage._data.lithium_data;
+      booted.storage._data.lithium_data = { ...original, schema: 2 };
+      await booted.store.load();
+      expect(booted.store.status()).toMatchObject({ readOnly: true, readOnlyReason: 'unsupported-schema' });
+      expect(booted.store.snapshot().fields).not.toBeNull();
+      return async () => {
+        booted.storage._data.lithium_data = original;
+        await booted.store.load();
+      };
+    },
+  };
+  const reasons = { 'pending initialization': 'store-initializing', 'unsupported-schema read-only': 'storage-read-only' };
+  const settled = (store) => store.status().pendingInit == null && !store.status().readOnly && !store.status().quarantined;
+
+  it.each(Object.keys(reloads))('choose-local: a reload into a %s during the token await is not PATCHed; a retry uploads', async (kind) => {
+    const booted = await bootConflict({ lockOptions: { waitTimeout: 20 } });
+    const { fb, net, store } = booted;
+    let recover;
+    booted.armToken(async () => { recover = await reloads[kind](booted); });
+
+    await expect(fb.fbResolveSyncConflict('local')).resolves.toEqual({ ok: false, code: reasons[kind] });
+
+    expect(net.patches).toEqual([]);
+    // The conflict stays pending, so the user can choose again.
+    expect(fb.fbGetSyncConflict()).not.toBeNull();
+    expect(fb._getSyncDebugState().syncBusy).toBe(false);
+
+    await recover();
+    await until(() => settled(store), 'the store to recover');
+    await expect(fb.fbResolveSyncConflict('local')).resolves.toEqual({ ok: true });
+    expect(net.patches).toHaveLength(1);
+    expect(fb.fbGetSyncConflict()).toBeNull();
+    expect(fb._isDirty()).toBe(false);
+  });
+
+  it.each(Object.keys(reloads))('choose-cloud import: a reload into a %s during the token await is not PATCHed; a retry uploads', async (kind) => {
+    const booted = await bootConflict({ lockOptions: { waitTimeout: 20 } });
+    const { fb, net, store } = booted;
+    // The cloud document is gone: choose-cloud's pull finds it empty and imports the local state.
+    net.doc = null;
+    let recover;
+    // The first refresh is the pull's GET; the second is the import's PATCH.
+    booted.armToken(async () => { recover = await reloads[kind](booted); }, { skip: 1 });
+
+    await expect(fb.fbResolveSyncConflict('cloud')).resolves.toEqual({ ok: false, code: reasons[kind] });
+
+    expect(net.log).toEqual(['GET']);
+    expect(net.patches).toEqual([]);
+    // The pull resolved the conflict (cloud empty); the local state stays dirty for a later upload.
+    expect(fb.fbGetSyncConflict()).toBeNull();
+    expect(fb._getSyncDebugState().syncBusy).toBe(false);
+
+    await recover();
+    await until(() => settled(store), 'the store to recover');
+    expect(fb._isDirty()).toBe(true);
+    await expect(fb.syncToCloud({ force: true })).resolves.toMatchObject({ ok: true, skipped: false });
+    expect(net.patches).toHaveLength(1);
+    expect(fb._isDirty()).toBe(false);
   });
 });
 

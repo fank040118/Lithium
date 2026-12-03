@@ -1789,8 +1789,8 @@ function _uploadAfterPull(pull) {
 // conflict instead, since a pull never moves the baseline while one is
 // pending (spec §7.3).
 // requireDescent: an automatic or manual upload (not choose-local / choose-cloud's
-// import): _pushCore re-checks the B2 condition and the store state on the
-// payload it takes. manual: the upload is the manual button's (passed through
+// import): _pushCore re-checks the B2 condition on the payload it takes (the
+// store state it re-checks for every caller). manual: the upload is the manual button's (passed through
 // to that re-check: only it may send a clean or pristine record).
 async function _pushWithRecovery(ctx, {
   precondition, compareWhenClean = false, afterRecoveryPull = _uploadAfterPull, requireDescent = false,
@@ -1832,16 +1832,29 @@ async function _pushWithRecovery(ctx, {
   }
 }
 
-// Ruling R-FIN4 / R-T13d / R-T13e: why an upload task's payload snapshot
-// `record` must not be PATCHed (a skip reason), or null to send it. Store state
-// first, in the order of the task's start guards, then the record itself.
-// An internal pull's empty-cloud import (record.cid === ctx.importCid) is exempt
-// from the clean and descent checks, as at the task's start.
-function _payloadRefusal(ctx, record, manual) {
+// Rulings R-FIN4 and stage-2 final fix (f): why the payload snapshot `record`
+// must not be PATCHed by ANY caller, judged on the store state, in the order of
+// the task's start guards; null to go on. A reload finishing during a task's
+// awaits can leave the store initializing (a pending-init view with lossy or
+// default fields and no cid), read-only (an unsupported-schema view keeps its
+// fields) or quarantined; none of them is real stored data to upload (D11, D12).
+// Choose-local and choose-cloud's import are stopped by a pending quarantine at
+// their start too (dequeue guard / start guard, Addendum A row 14), so no caller
+// is exempt.
+function _storeStateRefusal(record) {
   if (_storeInitializing()) return 'store-initializing';
   if (_storeReadOnly()) return 'storage-read-only';
   if (_storeQuarantined()) return 'quarantined';
   if (typeof record.cid !== 'string') return 'storage-read-only';
+  return null;
+}
+
+// Ruling R-T13d / R-T13e: why an upload task's (requireDescent) payload snapshot
+// `record` must not be PATCHed (a skip reason), or null to send it: the record
+// itself, after _storeStateRefusal. An internal pull's empty-cloud import
+// (record.cid === ctx.importCid) is exempt from the clean and descent checks, as
+// at the task's start.
+function _descentRefusal(ctx, record, manual) {
   const imported = record.cid === ctx.importCid;
   if (!manual && !imported && !_isDirtyAgainst(record, _syncedCid)) return 'clean';
   if (_forkUncompared() || (_nonDescendant(record, _syncedCid) && !imported)) return 'compare-needed';
@@ -1861,12 +1874,14 @@ function _payloadRefusal(ctx, record, manual) {
 // block. A dirty non-descendant (unless an internal pull of this task found the
 // cloud empty for exactly that record: the import) or a fork event no compare
 // has covered is never PATCHed: { uploaded: false, reason: 'compare-needed' }.
-// With requireDescent the store state the task's start guards relied on is
-// judged again on the same snapshot too (ruling R-FIN4): a reload during the
-// task's awaits may have left the store initializing, read-only (unsupported
-// schema included) or quarantined, or the record without a cid, or clean /
-// pristine; none of them is PATCHed (_payloadRefusal). manual: the manual
-// button's upload, which may send a clean or pristine record.
+// For every caller (choose-local and choose-cloud's import included) the store
+// state the task's start guards relied on is judged again on the same snapshot
+// (rulings R-FIN4, final fix f): a reload during the task's awaits may have
+// left the store initializing, read-only (unsupported schema included) or
+// quarantined, or the record without a cid; none of them is PATCHed
+// (_storeStateRefusal). With requireDescent a clean / pristine record is not
+// PATCHed either (_descentRefusal). manual: the manual button's upload, which
+// may send a clean or pristine record.
 async function _pushCore(ctx, { precondition, requireDescent = false, manual = false } = {}) {
   const token = await _getToken();
 
@@ -1896,7 +1911,8 @@ async function _pushCore(ctx, { precondition, requireDescent = false, manual = f
     _updateSyncUI();
     return { uploaded: false, reason: 'storage-read-only' };
   }
-  const refusal = requireDescent ? _payloadRefusal(ctx, record, manual) : null;
+  const refusal = _storeStateRefusal(record)
+    ?? (requireDescent ? _descentRefusal(ctx, record, manual) : null);
   if (refusal) {
     _syncState = 'idle';
     _updateSyncUI();
