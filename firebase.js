@@ -237,7 +237,7 @@ function _guardUnloadDuringSignOut(event) {
 // removes the legacy auth keys. Results:
 //  - ok: signed out;
 //  - session-changed: another page signed in or out first; its state is
-//    followed (store.toast.sessionChanged);
+//    followed;
 //  - read-only / lock-unavailable (nothing was written): restored;
 //  - write-failed, write-unknown, the lock redo exhausted: the store re-reads
 //    the auth record (review I3): signed out there counts as done, otherwise
@@ -246,11 +246,13 @@ function _guardUnloadDuringSignOut(event) {
 //    expectSessionId (another page signed in meanwhile) is followed like
 //    session-changed, never restored.
 // A restore re-adopts the stored session (storage still says signed in, so a
-// reload revives nothing that memory had not), tells the user
-// (store.toast.signOutFailed) and re-schedules dirty edits (review m10).
+// reload revives nothing that memory had not) and re-schedules dirty edits
+// (review m10). What the user is told: _signOutToast.
+// reason 'expired': the automatic sign-out of a fatal token refresh (A2-5),
+// which the user never asked for (final review m3).
 // Resolves whether the page ended signed out. A second call while one is
 // pending joins it.
-function _clearAuth({ expectSessionId = _sessionId } = {}) {
+function _clearAuth({ expectSessionId = _sessionId, reason = 'user' } = {}) {
   if (_signOutPending) return _signOutPending;
   _resetSession();
   _idToken = null;
@@ -267,6 +269,7 @@ function _clearAuth({ expectSessionId = _sessionId } = {}) {
   let restored = false;
   const pending = (async () => {
     const out = await _signOutWrite(expectSessionId);
+    _signOutToast(out, { expired: reason === 'expired' });
     restored = out.restored;
     return out.signedOut;
   })();
@@ -295,11 +298,13 @@ function _clearVerifyPane() {
   if (verifyTargetEl) verifyTargetEl.textContent = '';
 }
 
+// Resolves { signedOut, restored, followed } (followed: another page's state
+// was followed, see _clearAuth's rows). Tells the user nothing (_signOutToast).
 async function _signOutWrite(expectSessionId) {
   const r = await _writeAuth({ signedOut: true }, { expectSessionId, newSession: true });
   if (r.status === 'ok') {
     _sessionId = r.sessionId;
-    return { signedOut: true, restored: false };
+    return { signedOut: true, restored: false, followed: false };
   }
   const store = _authStore();
   if (r.status === 'session-changed') return _signOutFollowOther(store);
@@ -308,7 +313,7 @@ async function _signOutWrite(expectSessionId) {
     const view = store?.readAuth();
     if (view && view.state === 'signed-out') {
       _adoptAuthView(view);
-      return { signedOut: true, restored: false };
+      return { signedOut: true, restored: false, followed: false };
     }
   }
   // Another page signed in meanwhile (its event was skipped while pending):
@@ -319,16 +324,34 @@ async function _signOutWrite(expectSessionId) {
   }
   console.warn('[firebase] sign-out was not written:', r.status);
   await _restoreAuthFromStore();
-  _toast('store.toast.signOutFailed', 'error');
-  return { signedOut: !fbIsSignedIn(), restored: fbIsSignedIn() };
+  // The restore re-adopts what storage holds, which may already be signed out
+  // (another page's sign-out, its event skipped while pending): not restored.
+  return { signedOut: !fbIsSignedIn(), restored: fbIsSignedIn(), followed: false };
 }
 
 // The sign-out met another page's session: follow it (not a restore).
 async function _signOutFollowOther(store, { refreshed = false } = {}) {
   if (!refreshed) await _refreshStoreAuth();
   _followAuth(store?.readAuth(), { force: true });
-  _toast('store.toast.sessionChanged', 'error');
-  return { signedOut: !fbIsSignedIn(), restored: false };
+  return { signedOut: !fbIsSignedIn(), restored: false, followed: true };
+}
+
+// What a settled sign-out tells the user (final review m2, m3), by how it
+// ended:
+//  - the user's sign-out: another page's state followed -> sessionChanged;
+//    restored (still signed in) -> signOutFailed; signed out -> nothing;
+//  - an expired session (fatal refresh, never asked for): signed out, however
+//    -> sessionExpired; restored -> syncAuthFailed (the session is dead, sign
+//    in again); another page's signed-in session followed -> nothing (an
+//    ordinary D9 follow).
+function _signOutToast({ signedOut, restored, followed }, { expired }) {
+  if (expired) {
+    if (signedOut) _toast('store.toast.sessionExpired', 'error');
+    else if (restored) _toast('toast.syncAuthFailed', 'error');
+    return;
+  }
+  if (followed) _toast('store.toast.sessionChanged', 'error');
+  else if (restored) _toast('store.toast.signOutFailed', 'error');
 }
 
 function _toast(key, kind) {
@@ -431,7 +454,7 @@ async function _doRefreshToken() {
       // The identity already changed: this failure belongs to the previous
       // session, so leave the new session's auth state untouched.
       if (!current()) return null;
-      await _clearAuth({ expectSessionId: sessionId });
+      await _clearAuth({ expectSessionId: sessionId, reason: 'expired' });
       throw new CloudSyncError('auth', res.status, new Error(msg));
     }
     if (res.status === 429) {

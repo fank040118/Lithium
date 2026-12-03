@@ -90,6 +90,7 @@
         updateRequired: 'Your local data comes from a newer version of Lithium. This page is read-only; update the extension.',
         sessionChanged: 'Another tab just signed in or out; this page now follows it.',
         signOutFailed: 'Could not sign out; you are still signed in. Please try again.',
+        sessionExpired: 'Your session expired and you were signed out. Please sign in again.',
       },
 
       dialog: {

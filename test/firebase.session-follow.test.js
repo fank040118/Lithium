@@ -695,6 +695,69 @@ describe('this page\'s sign-out (A2-8)', () => {
     expect(ui.toastKeys()).toEqual(['store.toast.signOutFailed']);
   });
 
+  // Final review m2: the refused row reads the cached auth, which another page's sign-out (its
+  // event skipped while pending) already made signed out: the page ends signed out, so "you are
+  // still signed in" would be wrong.
+  it('a refused sign-out that ends signed out (another page signed out) does not say still signed in', async () => {
+    const fb = loadFirebaseModule();
+    const { storage } = await setupSignedInFirebase(fb);
+    const ui = sidebar();
+    globalThis.LithiumStore.nextAuthResults = [{ status: 'read-only', readOnlyReason: 'lock-unavailable' }];
+    storage._data.lithium_auth = authRecord({ signedOut: true, sessionId: 'other-page', seq: 2 });
+
+    await fb.fbSignOut();
+
+    expect(fb.fbIsSignedIn()).toBe(false);
+    expect(ui.toastKeys()).toEqual([]);
+  });
+
+  // Final review m3: a sign-out the user never asked for (a fatal refresh) says the session expired,
+  // once, instead of the sign-out toasts.
+  describe('the automatic sign-out of a fatal token refresh', () => {
+    const fatalRefresh = {
+      match: (url) => url.includes('securetoken.googleapis.com'),
+      respond: async () => jsonResponse(400, { error: { message: 'INVALID_REFRESH_TOKEN' } }),
+    };
+    const refreshFails = async (fb) => {
+      fb._idToken = null;
+      await expect(fb._getToken()).rejects.toMatchObject({ code: 'auth' });
+    };
+
+    it('written: says the session expired', async () => {
+      const fb = loadFirebaseModule();
+      const { storage } = await setupSignedInFirebase(fb, { extraRoutes: [fatalRefresh] });
+      const ui = sidebar();
+      await fb._loadAuth();
+      await refreshFails(fb);
+      expect(storage._data.lithium_auth).toMatchObject({ signedOut: true });
+      expect(fb.fbIsSignedIn()).toBe(false);
+      expect(ui.toastKeys()).toEqual(['store.toast.sessionExpired']);
+    });
+
+    it('another page wrote the sign-out first (session-changed): says the session expired, not "another tab"', async () => {
+      const fb = loadFirebaseModule();
+      const { storage } = await setupSignedInFirebase(fb, { extraRoutes: [fatalRefresh] });
+      const ui = sidebar();
+      await fb._loadAuth();
+      globalThis.LithiumStore.nextAuthResults = [{ status: 'session-changed', sessionId: 'other-page' }];
+      storage._data.lithium_auth = authRecord({ signedOut: true, sessionId: 'other-page', seq: 2 });
+      await refreshFails(fb);
+      expect(fb.fbIsSignedIn()).toBe(false);
+      expect(ui.toastKeys()).toEqual(['store.toast.sessionExpired']);
+    });
+
+    it('not written (restored): says the session expired, not "could not sign out"', async () => {
+      const fb = loadFirebaseModule();
+      await setupSignedInFirebase(fb, { extraRoutes: [fatalRefresh] });
+      const ui = sidebar();
+      await fb._loadAuth();
+      globalThis.LithiumStore.nextAuthResults = [{ status: 'read-only', readOnlyReason: 'lock-unavailable' }];
+      await refreshFails(fb);
+      expect(fb.fbIsSignedIn()).toBe(true);
+      expect(ui.toastKeys()).toEqual(['toast.syncAuthFailed']);
+    });
+  });
+
   // Review 2 N8: the auth events a pending sign-out sees (its own refresh's included) are skipped;
   // the sign-out settles once.
   it('a refresh during a failed sign-out is handled once', async () => {
