@@ -309,6 +309,42 @@ describe('following another page (D9)', () => {
   });
 });
 
+// R4-7 (addendum B 0.9, A2-6): the resolved-switch rule needs the view read under this page's
+// stored session; a view written under another session (this page has not followed it yet) is
+// not adopted and does not clear the switch conflict.
+describe('the resolved-switch rule and the stored session (R4-7, world)', () => {
+  afterEach(() => S.assertWorldsClean());
+
+  it('the resolved-switch rule ignores a view written under another session', async () => {
+    const accounts = { 'b@example.com': { password: 'pw', uid: 'uid-b' } };
+    const world = S.newWorld({ accounts });
+    world.storage.seed(seedStoreRecords(S.docFields(S.LOCAL_ITEMS), { dirty: true, baseUid: 'uid-a' }));
+    const a = await world.openPage();
+    const b = await world.openPage();
+    await S.signInThroughForm(world, a, 'b@example.com');
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    expect(json(b, 'fbGetSyncConflict()')).toMatchObject({ isAccountSwitch: true });
+    const sessionB = b.run('_sessionId');
+
+    // A new session for uid-b is stored (another sign-in); B has not followed its auth event yet.
+    b.run('_followAuth = () => {}');
+    await S.runSettled(world, a, `LithiumStore.updateAuth(
+      { uid: 'uid-b', refresh: 'other-fake-refresh', email: 'b@example.com', emailVerified: true },
+      { expectSessionId: ${JSON.stringify(sessionB)}, newSession: true })`);
+    expect(stored(world).lithium_auth.sessionId).not.toBe(sessionB);
+    // Then a view naming uid-b is written under that session.
+    await S.runSettled(world, a, "LithiumStore.updateSync((view) => ({ ...view, baseUid: 'uid-b' }))");
+    await world.clock.advance(200);
+
+    expect(stored(world)._fb_sync_baseline_uid).toBe('uid-b');
+    expect(json(b, 'fbGetSyncConflict()')).toMatchObject({ isAccountSwitch: true });
+    expect(dialogOpen(b)).toBe(true);
+    expect(b.run('_baselineUid')).toBe('uid-a');
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    expect(patches(world)).toHaveLength(0);
+  });
+});
+
 describe('a sign-in on another page during this page\'s sign-out (A2-8, world)', () => {
   afterEach(() => S.assertWorldsClean());
 
@@ -506,6 +542,70 @@ describe('this page\'s sign-out (A2-8)', () => {
     await vi.advanceTimersByTimeAsync(S.DEBOUNCE_MS + 100);
     expect(sent).toHaveLength(2);
     expect(sent[1].pre).toEqual({ updateTime: '2024-02-01T00:00:00.000000Z' });
+  });
+
+  // Review fix round 1 (Important 1): another page signed in while this page's sign-out failed.
+  it.each([
+    ['write-failed', [{ status: 'write-failed' }]],
+    ['write-unknown', [{ status: 'write-unknown' }]],
+    ['lock-timeout exhausted', [{ status: 'lock-timeout' }, { status: 'lock-timeout' }, { status: 'lock-timeout' }]],
+    ['read-only', [{ status: 'read-only', readOnlyReason: 'lock-unavailable' }]],
+  ])('a failed sign-out (%s) that finds another page\'s new session follows it, never restores into it', async (_, results) => {
+    vi.useFakeTimers();
+    const fb = loadFirebaseModule();
+    const sent = [];
+    const { storage } = await setupSignedInFirebase(fb, {
+      extraRoutes: [firestorePatchRoute(async (url) => { sent.push(url); return jsonResponse(200, { updateTime: '2024-02-01T00:00:00.000000Z' }); })],
+    });
+    const ui = sidebar();
+    const store = globalThis.LithiumStore;
+    globalThis.items = [{ id: 'old-account-edit' }];
+    fb.scheduleSyncToCloud();
+    const park = parkUpdateAuth(store, { result: results[0] });
+    store.nextAuthResults = results.slice(1);
+
+    const signingOut = fb.fbSignOut();
+    await park.entered;
+    storage._data.lithium_auth = authRecord({ uid: 'uid-c', email: 'c@example.com', sessionId: 'page-c' });
+    store.emit({ type: 'auth', source: 'other' }); // skipped while pending
+    park.open();
+    await signingOut;
+
+    expect(fb.fbGetEmail()).toBe('c@example.com');
+    expect(ui.toastKeys()).toEqual(['store.toast.sessionChanged']);
+    expect(storage._data.lithium_auth).toMatchObject({ uid: 'uid-c', sessionId: 'page-c' });
+    // The old account's dirty edit is not scheduled under the new session.
+    await vi.advanceTimersByTimeAsync(S.DEBOUNCE_MS * 3);
+    expect(sent).toEqual([]);
+    // The page holds the followed session: its next auth write CASes on it.
+    store.nextAuthResults = [{ status: 'write-failed' }];
+    await fb.fbSignOut();
+    expect(store.calls.updateAuth.at(-1)).toMatchObject({ expectSessionId: 'page-c' });
+  });
+
+  // Review fix round 1 (Minor): an event landing between an ok write and the settle is followed.
+  it('another page\'s sign-in landing between an ok sign-out write and its settle is followed', async () => {
+    const fb = loadFirebaseModule();
+    const { storage } = await setupSignedInFirebase(fb);
+    sidebar();
+    const store = globalThis.LithiumStore;
+    const real = store.updateAuth.bind(store);
+    store.updateAuth = async (...args) => {
+      store.updateAuth = real;
+      const r = await real(...args);
+      // Another page signs in right after this page's write; its event arrives while pending.
+      storage._data.lithium_auth = authRecord({ uid: 'uid-c', email: 'c@example.com', sessionId: 'page-c', inc: 'other', seq: 1 });
+      store.emit({ type: 'auth', source: 'other' });
+      return r;
+    };
+
+    await fb.fbSignOut();
+
+    expect(fb.fbIsSignedIn()).toBe(true);
+    expect(fb.fbGetEmail()).toBe('c@example.com');
+    store.nextAuthResults = [{ status: 'write-failed' }];
+    await fb.fbSignOut();
+    expect(store.calls.updateAuth.at(-1)).toMatchObject({ expectSessionId: 'page-c' });
   });
 
   it('sign-out that cannot be written restores the signed-in memory state and tells the user', async () => {

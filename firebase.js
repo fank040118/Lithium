@@ -235,7 +235,10 @@ function _guardUnloadDuringSignOut(event) {
 //  - read-only / lock-unavailable (nothing was written): restored;
 //  - write-failed, write-unknown, the lock redo exhausted: the store re-reads
 //    the auth record (review I3): signed out there counts as done, otherwise
-//    restored.
+//    restored;
+//  - in either failure row, a stored signed-in session other than
+//    expectSessionId (another page signed in meanwhile) is followed like
+//    session-changed, never restored.
 // A restore re-adopts the stored session (storage still says signed in, so a
 // reload revives nothing that memory had not), tells the user
 // (store.toast.signOutFailed) and re-schedules dirty edits (review m10).
@@ -264,8 +267,13 @@ function _clearAuth({ expectSessionId = _sessionId } = {}) {
   _signOutPending = pending.finally(() => {
     _signOutPending = null;
     globalThis.removeEventListener?.('beforeunload', _guardUnloadDuringSignOut);
+    // Auth events were skipped while pending: one that landed between this
+    // page's write and now (another page's sign-in after an ok sign-out) is
+    // followed here; the same session is a no-op.
+    _followAuth(_authStore()?.readAuth());
     _updateSyncUI();
-    if (restored && _isDirty()) scheduleSyncToCloud();
+    // Only edits of the restored session (never another page's new one).
+    if (restored && fbIsSignedIn() && _sessionId === expectSessionId && _isDirty()) scheduleSyncToCloud();
   });
   globalThis.addEventListener?.('beforeunload', _guardUnloadDuringSignOut);
   // R-FIN5 (i), revised by A2-8: refreshed before the lock wait, as "signing out".
@@ -288,12 +296,7 @@ async function _signOutWrite(expectSessionId) {
     return { signedOut: true, restored: false };
   }
   const store = _authStore();
-  if (r.status === 'session-changed') {
-    await _refreshStoreAuth();
-    _followAuth(store?.readAuth(), { force: true });
-    _toast('store.toast.sessionChanged', 'error');
-    return { signedOut: !fbIsSignedIn(), restored: false };
-  }
+  if (r.status === 'session-changed') return _signOutFollowOther(store);
   if (r.status !== 'read-only' && r.status !== 'lock-unavailable') {
     await _refreshStoreAuth();
     const view = store?.readAuth();
@@ -302,10 +305,24 @@ async function _signOutWrite(expectSessionId) {
       return { signedOut: true, restored: false };
     }
   }
+  // Another page signed in meanwhile (its event was skipped while pending):
+  // never "restore" into its session; follow it as session-changed.
+  const stored = store?.readAuth();
+  if (stored && stored.state === 'signed-in' && stored.sessionId !== expectSessionId) {
+    return _signOutFollowOther(store, { refreshed: true });
+  }
   console.warn('[firebase] sign-out was not written:', r.status);
   await _restoreAuthFromStore();
   _toast('store.toast.signOutFailed', 'error');
   return { signedOut: !fbIsSignedIn(), restored: fbIsSignedIn() };
+}
+
+// The sign-out met another page's session: follow it (not a restore).
+async function _signOutFollowOther(store, { refreshed = false } = {}) {
+  if (!refreshed) await _refreshStoreAuth();
+  _followAuth(store?.readAuth(), { force: true });
+  _toast('store.toast.sessionChanged', 'error');
+  return { signedOut: !fbIsSignedIn(), restored: false };
 }
 
 function _toast(key, kind) {
