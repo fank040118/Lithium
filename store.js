@@ -15,15 +15,16 @@
 //
 // Parts (Task 11c, ruling R-T8a): store-load.js (the v2 load and pending
 // initialization), store-events.js (the storage listener, D17 hold, refresh),
-// store-writers.js (the write frame, commit / rebuild / replace /
-// updateSync) and store-auth.js (the auth record: readAuth, updateAuth; stage
-// 3a Task 1). This file keeps the storage area, the state, the quarantine
+// store-writers.js (the write frame, commit / rebuild), store-sync.js (the
+// sync view: updateSync, readSyncView), store-cloud-writes.js (replace,
+// resetToDefaults) and store-auth.js (the auth record: readAuth, updateAuth;
+// stage 3a Task 1). This file keeps the storage area, the state, the quarantine
 // API, prefs and the public API, and assembles the parts over one shared
 // context (see "context" below).
 //
 // Classic script, mounted as globalThis.LithiumStore (frozen) so loaders that
 // use indirect eval see it. Loads after store-normalize.js, store-records.js,
-// store-lock-client.js, store-migrate.js and the four parts, before firebase.js.
+// store-lock-client.js, store-migrate.js and the six parts, before firebase.js.
 (function () {
   'use strict';
 
@@ -561,15 +562,21 @@
     load: null, // store-load.js
     events: null, // store-events.js
     writers: null, // store-writers.js
+    sync: null, // store-sync.js
+    cloudWrites: null, // store-cloud-writes.js
     auth: null, // store-auth.js
   };
   const storeLoad = LithiumStoreLoad.create(ctx);
   const storeEvents = LithiumStoreEvents.create(ctx);
   const storeWriters = LithiumStoreWriters.create(ctx);
+  const storeSync = LithiumStoreSync.create(ctx);
+  const storeCloudWrites = LithiumStoreCloudWrites.create(ctx);
   const storeAuth = LithiumStoreAuth.create(ctx);
   ctx.load = storeLoad;
   ctx.events = storeEvents;
   ctx.writers = storeWriters;
+  ctx.sync = storeSync;
+  ctx.cloudWrites = storeCloudWrites;
   ctx.auth = storeAuth;
 
   globalThis.LithiumStore = Object.freeze({
@@ -580,10 +587,10 @@
     snapshot,
     commit: storeWriters.commit,
     rebuild: storeWriters.rebuild,
-    replace: storeWriters.replace,
-    updateSync: storeWriters.updateSync,
-    resetToDefaults: storeWriters.resetToDefaults,
-    readSyncView: storeWriters.readSyncView,
+    replace: storeCloudWrites.replace,
+    updateSync: storeSync.updateSync,
+    resetToDefaults: storeCloudWrites.resetToDefaults,
+    readSyncView: storeSync.readSyncView,
     readAuth: storeAuth.readAuth,
     updateAuth: storeAuth.updateAuth,
     isOwnCid,
