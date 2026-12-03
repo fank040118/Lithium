@@ -29,6 +29,18 @@ describe('manifests', () => {
     expect(m.incognito).toBe('spanning');
   });
 
+  // Ruling R-FIN2: storage.session (the lock broker's lease) exists from Chrome 102 and Firefox 115;
+  // below that every page would stay read-only (lock-unavailable), so those versions do not install.
+  it('both manifests declare the minimum browser versions with storage.session', () => {
+    const chrome = load('manifest.json');
+    const firefox = load('manifest.firefox.json');
+    expect(chrome.minimum_chrome_version).toBe('102');
+    expect(firefox.browser_specific_settings.gecko).toMatchObject({
+      id: 'lithium-newtab@fank040118',
+      strict_min_version: '115.0',
+    });
+  });
+
   it('permissions and host_permissions are unchanged', () => {
     const chrome = load('manifest.json');
     const firefox = load('manifest.firefox.json');
