@@ -1521,6 +1521,79 @@ function getCurrentType() {
   return active ? active.dataset.type : 'link';
 }
 
+// ---- Store quarantine prompt (stage-1 temporary UI, overview P9, spec §6.7) ----
+// Driven by LithiumStore's `quarantine` events. Reuses the existing overlay /
+// dialog / button classes only; stage 4 replaces it with the designed dialog.
+let quarantinePromptDismissedAt = null; // `at` of the record the user chose "not now" for
+let quarantineUiBound = false;
+
+function getQuarantineStore() {
+  const store = globalThis.LithiumStore;
+  return store && store.quarantine ? store : null;
+}
+
+function renderQuarantinePromptText(q) {
+  const body = $('#store-quarantine-body');
+  if (body) body.textContent = t('store.quarantine.body', { count: q ? q.droppedCount : 0 });
+}
+
+function showQuarantinePrompt(q) {
+  const overlay = $('#store-quarantine-overlay');
+  if (!overlay) return;
+  renderQuarantinePromptText(q);
+  overlay.classList.remove('hidden');
+}
+
+function hideQuarantinePrompt() {
+  $('#store-quarantine-overlay')?.classList.add('hidden');
+}
+
+// Re-derives the prompt and the sidebar hint from the store's quarantine state.
+function syncQuarantineUi() {
+  const store = getQuarantineStore();
+  if (!store) return;
+  const q = store.quarantine.get();
+  const active = !!q && q.consent === null;
+  $('#store-quarantine-hint')?.classList.toggle('hidden', !active);
+  if (!active) {
+    hideQuarantinePrompt();
+    return;
+  }
+  if (quarantinePromptDismissedAt === q.at) hideQuarantinePrompt();
+  else showQuarantinePrompt(q);
+}
+
+async function handleQuarantineChoice(choice) {
+  const store = getQuarantineStore();
+  if (!store) return;
+  if (choice === 'not-now') {
+    const q = store.quarantine.get();
+    if (q) quarantinePromptDismissedAt = q.at;
+    hideQuarantinePrompt();
+  }
+  const result = await store.quarantine.resolve(choice);
+  if (result !== 'ok') {
+    showToast(t('store.quarantine.writeFailed'), 'error');
+    return;
+  }
+  syncQuarantineUi();
+}
+
+// Safe to call before the store has loaded (nothing is shown until a
+// quarantine record exists) and again after it has: the subscription catches
+// later changes, the immediate sync catches a load that already finished.
+function setupQuarantineUi() {
+  const store = getQuarantineStore();
+  if (!store || quarantineUiBound) return;
+  quarantineUiBound = true;
+  $('#store-quarantine-continue')?.addEventListener('click', () => { handleQuarantineChoice('continue'); });
+  $('#store-quarantine-not-now')?.addEventListener('click', () => { handleQuarantineChoice('not-now'); });
+  store.subscribe((event) => {
+    if (event.type === 'quarantine') syncQuarantineUi();
+  });
+  syncQuarantineUi();
+}
+
 function openDeleteConfirm(id) {
   itemToDelete = id;
   $('#delete-overlay').classList.remove('hidden');
@@ -2390,6 +2463,7 @@ function setupEventListeners() {
     };
 
     if (isOpen('delete-account-overlay')) return;            // firebase.js handles this one
+    if (isOpen('store-quarantine-overlay')) { handleQuarantineChoice('not-now'); return; }
     if (isOpen('delete-overlay')) { hideDeleteConfirm(); return; }
     if (isOpen('login-consent-overlay')) { _hideLoginConsentOverlayIfPresent(); return; }
     if (isOpen('icon-crop-overlay')) { _iconCropCancel?.(); return; }
@@ -2452,6 +2526,7 @@ async function init() {
   updateClock();
   $('#engine-name').textContent = getSelectedEngine().name;
   setupEventListeners();
+  setupQuarantineUi();
   render();
   fbInit();
   scheduleIconCacheRefresh();
@@ -2543,6 +2618,12 @@ window.addEventListener('lithium:langchange', () => {
     }
     // Refresh icon-preview placeholder if showing the "none" state.
     if (!pendingIcon) updateIconPreview('');
+  }
+
+  // Quarantine prompt (if open): the body text carries the localized count.
+  const quarantineOverlay = $('#store-quarantine-overlay');
+  if (quarantineOverlay && !quarantineOverlay.classList.contains('hidden')) {
+    renderQuarantinePromptText(getQuarantineStore()?.quarantine.get() ?? null);
   }
 
   // Toast: in-flight messages already committed are intentionally left as-is.

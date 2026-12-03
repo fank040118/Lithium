@@ -3,7 +3,7 @@ import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { loadStoreModule, unloadStoreModule } from './helpers/loadStoreModule.js';
 
 // Stage 1 Task 2: LithiumStore skeleton, load status matrix (spec §4.3, fresh/ok/read-failed rows;
-// the lossy row is Task 3), sp_ localStorage migration (§8.1), prefs (P-L3) and saveFields.
+// the lossy row is covered here only in outline; details in store.quarantine.test.js), sp_ localStorage migration (§8.1), prefs (P-L3) and saveFields.
 
 const link = (over = {}) => ({ id: 'l1', type: 'link', name: 'L', url: 'https://a.test', icon: '', size: '1x1', ...over });
 const weatherCity = (over = {}) => ({ name: 'Paris', lat: 48.85, lon: 2.35, tz: 'Europe/Paris', country: 'FR', admin1: 'IDF', ...over });
@@ -150,17 +150,20 @@ describe('load status', () => {
     expect(setSpy.mock.calls[0][0]).toEqual({ startpage_grid_columns: 10 });
   });
 
-  it('lossy load writes nothing (until Task 3 quarantines)', async () => {
-    // Task 3 adds backup + quarantine; until then persisting a lossy normalization would drop user data.
+  it('lossy load backs up the raw data, then quarantines and normalizes in one write (§4.3 lossy row, Task 3)', async () => {
     const original = [link(), { id: 'x', type: 'mystery', name: 'Future' }];
     boot({ startpage_items: original, startpage_grid_columns: '10', startpage_weather_cities: [weatherCity({ lat: 'bad' })] });
     const status = await store.load();
-    expect(status.load).toBe('ok');
-    expect(writes()).toBe(0);
-    expect(cs._data.startpage_items).toEqual(original);
-    expect(cs._data.startpage_grid_columns).toBe('10');
-    expect(cs._data.startpage_weather_cities).toHaveLength(1);
-    // The in-memory view is the normalized one.
+    expect(status).toEqual({ load: 'ok', readOnly: false, readOnlyReason: null, quarantined: true });
+    expect(setSpy).toHaveBeenCalledTimes(2);
+    const backupKey = Object.keys(setSpy.mock.calls[0][0])[0];
+    expect(backupKey).toMatch(/^lithium_backup_\d+$/);
+    expect(cs._data[backupKey].startpage_items).toEqual(original);
+    expect(cs._data[backupKey].startpage_weather_cities).toHaveLength(1);
+    // The stored keys are now the normalized ones, the dropped data lives in the backup.
+    expect(cs._data.startpage_items.map((i) => i.id)).toEqual(['l1']);
+    expect(cs._data.startpage_grid_columns).toBe(10);
+    expect(cs._data).not.toHaveProperty('startpage_weather_cities');
     expect(store.snapshot().fields.items.map((i) => i.id)).toEqual(['l1']);
     expect(store.snapshot().fields.grid_columns).toBe(10);
   });
@@ -171,13 +174,15 @@ describe('load status', () => {
       startpage_weather_cities: [weatherCity(), weatherCity({ name: 'Nowhere', lat: 'x', lon: 1 })],
     });
     await store.load();
-    // The invalid city makes the load lossy: nothing is written and the legacy key stays.
-    expect(writes()).toBe(0);
+    // The invalid city makes the load lossy: it is backed up and quarantined (Task 3).
+    expect(store.status().quarantined).toBe(true);
+    expect(store.quarantine.get().droppedCount).toBe(1);
     const items = store.snapshot().fields.items;
     expect(items.map((i) => i.type)).toEqual(['link', 'weather']);
     expect(items[1].city).toEqual(weatherCity());
     expect(items[1].size).toBe('1x2');
-    expect(cs._data.startpage_weather_cities).toHaveLength(2);
+    expect(cs._data.startpage_items).toEqual(items);
+    expect(cs._data).not.toHaveProperty('startpage_weather_cities');
   });
 
   it('valid legacy weather cities are persisted into items and the legacy key is removed', async () => {

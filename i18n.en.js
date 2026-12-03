@@ -69,6 +69,17 @@
       },
     },
 
+    store: {
+      quarantine: {
+        title: 'Some data was not recognized',
+        body: '{count} item(s) could not be recognized and were backed up. Continuing to sync will remove them from the cloud.',
+        continue: 'Continue syncing',
+        notNow: 'Not now',
+        sidebarHint: 'Some data was not recognized, so cloud sync is paused.',
+        writeFailed: 'Could not save your choice. Please try again.',
+      },
+    },
+
     search: {
       placeholder: 'Search the web...',
       ariaLabel: 'Search query',

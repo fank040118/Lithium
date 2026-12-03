@@ -3,7 +3,8 @@
 // Owns reading the legacy `startpage_*` keys, the load status, the wallpaper
 // preferences and the field-scoped write entry point. There are no locks and
 // no new data keys yet (`lithium_data` / `lithium_sync` / `lithium_auth` come
-// in later stages); the only extra key read is `lithium_quarantine`.
+// in later stages); the only extra keys are `lithium_quarantine` and the
+// `lithium_backup_<ms>` copies written before any lossy data is rewritten (§6.7).
 //
 // Classic script, mounted as globalThis.LithiumStore (frozen) so loaders that
 // use indirect eval see it. Loads after store-normalize.js, before firebase.js.
@@ -23,6 +24,7 @@
   const BLUR_KEY = 'startpage_wallpaper_blur';
   const DIM_KEY = 'startpage_wallpaper_dim';
   const QUARANTINE_KEY = 'lithium_quarantine';
+  const BACKUP_PREFIX = 'lithium_backup_';
   // Read only to tell "fresh install" from "existing user"; never written here.
   const FRESH_PROBE_KEYS = Object.freeze(['_fb_refresh', '_fb_edit_rev']);
   // What the old app.js migrateLegacyLocalStorage() moved out of localStorage.
@@ -98,10 +100,12 @@
     readOnly: false,
     readOnlyReason: null,
     quarantined: false,
+    quarantineRecord: null,
     snapshot: Object.freeze({ fields: null }),
   };
   const listeners = new Set();
   let loading = null;
+  let lastBackupMs = 0;
 
   function deepFreeze(value) {
     if (value && typeof value === 'object' && !Object.isFrozen(value)) {
@@ -218,6 +222,127 @@
     return out;
   }
 
+  // ---- quarantine (§6.7, D12; overview P11) -----------------------------------
+
+  // Reads a stored `lithium_quarantine` value into the public record shape.
+  // Fail closed: a malformed record still quarantines (consent stays null)
+  // instead of silently lifting the pause.
+  function parseQuarantine(value) {
+    if (value === undefined || value === null) return null;
+    const src = isPlainObject(value) ? value : {};
+    const consent = isPlainObject(src.consent) && typeof src.consent.rawHash === 'string'
+      ? { at: src.consent.at, rawHash: src.consent.rawHash }
+      : null;
+    return deepFreeze({
+      origin: src.origin === 'cloud' ? 'cloud' : 'local',
+      droppedCount: Number.isFinite(src.droppedCount) ? src.droppedCount : 0,
+      backupKey: typeof src.backupKey === 'string' ? src.backupKey : null,
+      consent,
+      at: Number.isFinite(src.at) ? src.at : 0,
+    });
+  }
+
+  // Backup keys are timestamped; never reuse one within this page.
+  function nextBackupStamp() {
+    lastBackupMs = Math.max(Date.now(), lastBackupMs + 1);
+    return lastBackupMs;
+  }
+
+  // The part of a raw read that backups keep: the legacy data keys.
+  function pickRawData(raw) {
+    const out = {};
+    for (const key of [...Object.values(FIELD_KEYS), WEATHER_CITIES_KEY]) {
+      if (raw[key] !== undefined) out[key] = raw[key];
+    }
+    return out;
+  }
+
+  // SHA-256 hex of the canonical JSON of a backup's raw content (P11).
+  async function rawHashOf(raw) {
+    const bytes = new TextEncoder().encode(LithiumNormalize.canonicalJson(raw));
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  function isWritable() {
+    return !state.readOnly && (state.load === 'ok' || state.load === 'fresh');
+  }
+
+  function adoptQuarantine(record) {
+    state.quarantineRecord = record;
+    state.quarantined = record !== null && record.consent === null;
+  }
+
+  const quarantine = Object.freeze({
+    get() {
+      return state.quarantineRecord;
+    },
+
+    // 'continue' writes the consent credential and lifts the quarantine;
+    // 'not-now' writes nothing and only notifies (the UI hides its prompt, the
+    // quarantine and the sync pause stay in force).
+    async resolve(choice) {
+      if (choice !== 'continue' && choice !== 'not-now') {
+        throw new TypeError("LithiumStore.quarantine.resolve: choice must be 'continue' or 'not-now'");
+      }
+      if (!isWritable()) return 'read-only';
+      const record = state.quarantineRecord;
+      if (!record || record.consent !== null) return 'ok';
+      if (choice === 'not-now') {
+        emit({ type: 'quarantine' });
+        return 'ok';
+      }
+
+      let rawHash;
+      try {
+        if (record.backupKey === null) throw new Error('quarantine record has no backup');
+        const stored = await getArea().get([record.backupKey]);
+        if (!stored || stored[record.backupKey] === undefined) throw new Error('backup missing');
+        rawHash = await rawHashOf(stored[record.backupKey]);
+      } catch (err) {
+        console.warn('[Lithium] Failed to hash the quarantine backup:', err);
+        return 'write-failed';
+      }
+      if (state.quarantineRecord !== record) return 'write-failed'; // replaced while hashing; retry
+      const next = { ...record, consent: { at: Date.now(), rawHash } };
+      try {
+        await getArea().set({ [QUARANTINE_KEY]: next });
+      } catch (err) {
+        console.warn('[Lithium] Failed to write quarantine consent:', err);
+        return 'write-failed';
+      }
+      adoptQuarantine(parseQuarantine(next));
+      emit({ type: 'quarantine' });
+      return 'ok';
+    },
+
+    // Task 5 (cloud landing): back up the cloud's raw document, then record a
+    // cloud-origin quarantine. Two writes here; stage 2 folds this into the
+    // landing's single `set`.
+    async recordCloudLossy({ droppedCount, raw } = {}) {
+      if (!isWritable()) return 'read-only';
+      const now = nextBackupStamp();
+      const backupKey = BACKUP_PREFIX + now;
+      const record = {
+        origin: 'cloud',
+        droppedCount: Number.isFinite(droppedCount) ? droppedCount : 0,
+        backupKey,
+        consent: null,
+        at: now,
+      };
+      try {
+        await getArea().set({ [backupKey]: raw === undefined ? null : raw });
+        await getArea().set({ [QUARANTINE_KEY]: record });
+      } catch (err) {
+        console.warn('[Lithium] Failed to record cloud-lossy quarantine:', err);
+        return 'write-failed';
+      }
+      adoptQuarantine(parseQuarantine(record));
+      emit({ type: 'quarantine' });
+      return 'ok';
+    },
+  });
+
   function setReadFailed() {
     state.load = 'read-failed';
     state.readOnly = true;
@@ -248,9 +373,10 @@
       && !FRESH_PROBE_KEYS.some(present);
 
     const wasQuarantined = state.quarantined;
+    let newQuarantine = false;
     state.readOnly = false;
     state.readOnlyReason = null;
-    state.quarantined = present(QUARANTINE_KEY) && raw[QUARANTINE_KEY] !== null;
+    adoptQuarantine(parseQuarantine(raw[QUARANTINE_KEY]));
 
     if (isFresh) {
       state.load = 'fresh';
@@ -264,22 +390,52 @@
       let lossy = result.lossy;
 
       const legacyCities = Array.isArray(raw[WEATHER_CITIES_KEY]) ? raw[WEATHER_CITIES_KEY] : [];
+      let droppedCount = result.droppedCount;
       if (present(WEATHER_CITIES_KEY) && raw[WEATHER_CITIES_KEY] !== null && !Array.isArray(raw[WEATHER_CITIES_KEY])) {
         lossy = true;
+        droppedCount += 1;
       }
       const merge = mergeLegacyWeatherCities(fields.items, legacyCities);
-      if (merge.dropped > 0) lossy = true;
+      if (merge.dropped > 0) {
+        lossy = true;
+        droppedCount += merge.dropped;
+      }
       fields = { ...fields, items: merge.items };
 
-      // Task 3 adds backup + quarantine. Until then a lossy normalization is
-      // kept in memory only: persisting it would silently drop user data.
-      if (!lossy) {
-        const writes = {};
-        for (const [name, key] of Object.entries(FIELD_KEYS)) {
-          if (raw[key] === undefined) continue; // never materialize a missing key
-          if (N.canonicalJson(raw[key]) !== N.canonicalJson(fields[name])) writes[key] = fields[name];
+      const writes = {};
+      for (const [name, key] of Object.entries(FIELD_KEYS)) {
+        if (raw[key] === undefined) continue; // never materialize a missing key
+        if (N.canonicalJson(raw[key]) !== N.canonicalJson(fields[name])) writes[key] = fields[name];
+      }
+      if (merge.added) writes[FIELD_KEYS.items] = fields.items;
+
+      if (lossy) {
+        // D5a / §6.7, stage-1 form: back up the raw read first (its own `set`,
+        // so a failed backup writes nothing else), then record the quarantine
+        // together with the normalized legacy keys in ONE `set`. No later write
+        // can persist dropped data without a backup already on disk. A failure
+        // of either write leaves the store read-only: the raw keys are intact.
+        const now = nextBackupStamp();
+        const backupKey = BACKUP_PREFIX + now;
+        const record = { origin: 'local', droppedCount, backupKey, consent: null, at: now };
+        const lossyWrites = { ...writes, [QUARANTINE_KEY]: record };
+        // The legacy cities now live in items (or were dropped into the backup).
+        if (raw[WEATHER_CITIES_KEY] !== undefined && raw[WEATHER_CITIES_KEY] !== null) lossyWrites[WEATHER_CITIES_KEY] = [];
+        try {
+          await area.set({ [backupKey]: pickRawData(raw) });
+          await area.set(lossyWrites);
+        } catch (err) {
+          console.warn('[Lithium] Failed to back up or quarantine lossy data, store is read-only:', err);
+          setReadFailed();
+          emit({ type: 'status' });
+          return status();
         }
-        if (merge.added) writes[FIELD_KEYS.items] = fields.items;
+        adoptQuarantine(parseQuarantine(record));
+        newQuarantine = true;
+        if (legacyCities.length > 0) {
+          try { await area.remove([WEATHER_CITIES_KEY]); } catch { /* best effort: emptied above */ }
+        }
+      } else {
         try {
           if (Object.keys(writes).length > 0) await area.set(writes);
           if (legacyCities.length > 0) await area.remove([WEATHER_CITIES_KEY]);
@@ -293,7 +449,7 @@
     }
 
     emit({ type: 'status' });
-    if (state.quarantined !== wasQuarantined) emit({ type: 'quarantine' });
+    if (newQuarantine || state.quarantined !== wasQuarantined) emit({ type: 'quarantine' });
     return status();
   }
 
@@ -389,6 +545,7 @@
     snapshot,
     saveFields,
     prefs,
+    quarantine,
     subscribe,
   });
 })();
