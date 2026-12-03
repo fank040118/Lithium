@@ -1,25 +1,27 @@
-// Lithium data store, stage-1 skeleton (spec §4.3, §8.1; D19, P-L3).
+// Lithium data store (spec §4.3, §8.1; D19, P-L3).
 //
-// Owns reading the legacy `startpage_*` keys, the load status, the wallpaper
-// preferences and the field-scoped write entry point. There are no locks and
-// no new data keys yet (`lithium_data` / `lithium_sync` / `lithium_auth` come
-// in later stages); the only extra keys are `lithium_quarantine` and the
-// `lithium_backup_<ms>` copies written before any lossy data is rewritten (§6.7).
+// Owns the load status, the wallpaper preferences, the quarantine and the
+// data write entry points. Two loaders live here until stage 2 Task 11:
+//  - v1 (stage 1, still the default): reads the legacy `startpage_*` keys
+//    without locks; the only extra keys are `lithium_quarantine` and the
+//    `lithium_backup_<ms>` copies written before lossy data is rewritten (§6.7);
+//  - v2 (stage 2 Task 7, `loadV2`): the `lithium_data` state matrix (§4.3),
+//    every write under the data lock through the lock client's guardedWrite,
+//    v1 data migrated by the plan of store-migrate.js (§8).
 //
 // Classic script, mounted as globalThis.LithiumStore (frozen) so loaders that
-// use indirect eval see it. Loads after store-normalize.js, before firebase.js.
+// use indirect eval see it. Loads after store-normalize.js, store-records.js,
+// store-lock-client.js and store-migrate.js, before firebase.js.
 (function () {
   'use strict';
 
+  // Test loaders only (test/helpers/loadStoreModule.js, ruling F2): the lock
+  // client double and which loader load() runs. Undefined in production.
+  const BOOT = globalThis.LithiumStoreBootConfig || {};
+
   // Legacy key of each synced field.
-  const FIELD_KEYS = Object.freeze({
-    items: 'startpage_items',
-    engines: 'startpage_engines',
-    selected_engine: 'startpage_selected_engine',
-    clocks: 'startpage_clocks',
-    grid_columns: 'startpage_grid_columns',
-  });
-  const WEATHER_CITIES_KEY = 'startpage_weather_cities';
+  const { FIELD_KEYS, WEATHER_CITIES_KEY } = LithiumMigrate;
+  const KEYS = LithiumRecords.KEYS;
   const WALLPAPER_KEY = 'startpage_wallpaper';
   const BLUR_KEY = 'startpage_wallpaper_blur';
   const DIM_KEY = 'startpage_wallpaper_dim';
@@ -28,9 +30,7 @@
   // Read only to tell "fresh install" from "existing user"; never written here.
   const FRESH_PROBE_KEYS = Object.freeze(['_fb_refresh', '_fb_edit_rev']);
   // What the old app.js migrateLegacyLocalStorage() moved out of localStorage.
-  const LEGACY_LOCAL_STORAGE_KEYS = Object.freeze([
-    ...Object.values(FIELD_KEYS), WALLPAPER_KEY, WEATHER_CITIES_KEY,
-  ]);
+  const LEGACY_LOCAL_STORAGE_KEYS = LithiumMigrate.LOCAL_STORAGE_KEYS;
 
   const MAX_BLUR = 20;
   const MAX_DIM = 80;
@@ -110,6 +110,12 @@
     quarantined: false,
     quarantineRecord: null,
     snapshot: Object.freeze({ fields: null }),
+    // v2: the lithium_data record the snapshot was read from or written as (null when none).
+    record: null,
+    // v2, lock-timeout during the load (review B1): which initialization is still owed, and the
+    // plan whose view is on display (its generated ids are reused, review #2 m11).
+    pendingInit: null,
+    pendingPlan: null,
   };
   const listeners = new Set();
   let loading = null;
@@ -133,12 +139,26 @@
     }
   }
 
+  // Loads during which the write entry points may run (addendum A "unified predicate"):
+  // 'initializing' too, because they complete the pending initialization under their lock.
+  const WRITABLE_LOADS = Object.freeze(['fresh', 'ok', 'initializing']);
+
+  // load: 'loading' | 'initializing' | 'fresh' | 'ok' | 'read-failed' | 'lock-unavailable'
+  //   | 'unsupported-schema'. 'fresh' is the load-time classification (ruling F4): it does NOT
+  //   flip to 'ok' after the first commit, only a new load() changes it.
+  // readOnlyReason: null | 'read-failed' | 'page-failed' | 'lock-unavailable' | 'unsupported-schema'
+  //   ('page-failed' with load 'read-failed', see failClosed; spec §17 row 28).
+  // pendingInit: null | 'fresh' | 'migration' | 'lossy' | 'shell' — set while the load's
+  //   initialization waits for the data lock (lock-timeout); not read-only (review B1, D26).
+  // canWrite: derived, !readOnly && load is fresh / ok / initializing.
   function status() {
     return {
       load: state.load,
       readOnly: state.readOnly,
       readOnlyReason: state.readOnlyReason,
       quarantined: state.quarantined,
+      pendingInit: state.pendingInit,
+      canWrite: !state.readOnly && WRITABLE_LOADS.includes(state.load),
     };
   }
 
@@ -191,62 +211,34 @@
     removeLegacyLocalStorage(legacyKeys);
   }
 
-  function hasNearbyWeatherCity(list, lat, lon) {
-    for (const item of list) {
-      if (item.type === 'weather' && item.city
-        && Math.abs(item.city.lat - lat) < 0.0001 && Math.abs(item.city.lon - lon) < 0.0001) return true;
-      if (Array.isArray(item.children) && hasNearbyWeatherCity(item.children, lat, lon)) return true;
-    }
-    return false;
-  }
-
-  // Port of the loadAll() weather-cities merge. Cities go through the same
-  // numeric validation as weather items (§8.2): an unusable one is dropped and
-  // reported (lossy) instead of being turned into a broken item.
-  function mergeLegacyWeatherCities(items, cities) {
-    const out = { items, added: false, dropped: 0 };
-    for (const c of cities) {
-      if (!isPlainObject(c) || !Number.isFinite(c.lat) || !Number.isFinite(c.lon)) {
-        out.dropped += 1;
-        continue;
-      }
-      if (hasNearbyWeatherCity(out.items, c.lat, c.lon)) continue;
-      out.items = [...out.items, {
-        id: LithiumNormalize.generateId(),
-        type: 'weather',
-        name: String(c.name ?? ''),
-        size: '1x2',
-        city: {
-          name: c.name,
-          lat: c.lat,
-          lon: c.lon,
-          tz: c.tz || 'auto',
-          country: c.country || '',
-          admin1: c.admin1 || '',
-        },
-      }];
-      out.added = true;
-    }
-    return out;
-  }
-
   // ---- quarantine (§6.7, D12; overview P11) -----------------------------------
+
+  const MAX_CLOUD_BACKUP_KEYS = 3;
 
   // Reads a stored `lithium_quarantine` value into the public record shape.
   // Fail closed: a malformed record still quarantines (consent stays null)
-  // instead of silently lifting the pause.
+  // instead of silently lifting the pause. A consent with rawHash null is
+  // only accepted for a record without a backup key (spec §17 row 29), so a
+  // broken record can still be resolved. cloudBackupKeys (spec §17 row 31):
+  // non-array -> [], non-strings dropped, the last 3 kept.
   function parseQuarantine(value) {
     if (value === undefined || value === null) return null;
     const src = isPlainObject(value) ? value : {};
-    const consent = isPlainObject(src.consent) && typeof src.consent.rawHash === 'string'
-      ? { at: src.consent.at, rawHash: src.consent.rawHash }
+    const backupKey = typeof src.backupKey === 'string' ? src.backupKey : null;
+    const c = src.consent;
+    const consent = isPlainObject(c) && (typeof c.rawHash === 'string' || (c.rawHash === null && backupKey === null))
+      ? { at: c.at, rawHash: c.rawHash }
       : null;
+    const cloudBackupKeys = Array.isArray(src.cloudBackupKeys)
+      ? src.cloudBackupKeys.filter((k) => typeof k === 'string').slice(-MAX_CLOUD_BACKUP_KEYS)
+      : [];
     return deepFreeze({
       origin: src.origin === 'cloud' ? 'cloud' : 'local',
       droppedCount: Number.isFinite(src.droppedCount) ? src.droppedCount : 0,
-      backupKey: typeof src.backupKey === 'string' ? src.backupKey : null,
+      backupKey,
       consent,
       at: Number.isFinite(src.at) ? src.at : 0,
+      cloudBackupKeys,
     });
   }
 
@@ -385,17 +377,29 @@
     },
   });
 
-  // D11: read-only until reload, with no data and no pending quarantine view
-  // (review m3: a quarantine prompt on a read-only page only has dead buttons).
-  function setReadFailed() {
+  function emitAll(events) {
+    for (const event of events) emit(event);
+  }
+
+  // D11: a read-only state, showing `fields` (null: no data) and no pending
+  // quarantine view (review m3: a quarantine prompt on a read-only page only
+  // has dead buttons). Stops a pending initialization. Returns the events to
+  // dispatch; a page-failed store is never changed by anything but a reload.
+  function enterReadOnly(load, reason, fields) {
+    if (state.readOnlyReason === 'page-failed') return [];
     const wasQuarantined = state.quarantined;
-    state.load = 'read-failed';
+    clearPendingInit();
+    state.load = load;
     state.readOnly = true;
-    state.readOnlyReason = 'read-failed';
-    state.snapshot = freezeSnapshot(null);
+    state.readOnlyReason = reason;
+    state.snapshot = freezeSnapshot(fields);
+    state.record = null;
     adoptQuarantine(null);
-    emit({ type: 'status' });
-    if (wasQuarantined) emit({ type: 'quarantine' });
+    return wasQuarantined ? [{ type: 'status' }, { type: 'quarantine' }] : [{ type: 'status' }];
+  }
+
+  function setReadFailed() {
+    emitAll(enterReadOnly('read-failed', 'read-failed', null));
     return status();
   }
 
@@ -468,7 +472,7 @@
       lossy = true;
       droppedCount += 1;
     }
-    const merge = mergeLegacyWeatherCities(fields.items, legacyCities);
+    const merge = LithiumMigrate.mergeLegacyWeatherCities(fields.items, legacyCities);
     if (merge.dropped > 0) {
       lossy = true;
       droppedCount += merge.dropped;
@@ -522,7 +526,7 @@
     return { load: 'ok', snapshot: freezeSnapshot(fields), quarantineRecord, newQuarantine };
   }
 
-  function load() {
+  function loadV1() {
     if (!loading) {
       // Never rejects (review I1): doLoad fails closed, this is the backstop.
       loading = doLoad()
@@ -533,6 +537,393 @@
         .finally(() => { loading = null; });
     }
     return loading;
+  }
+
+
+  // ---- v2: lithium_data load (spec §4.3 state matrix, §8; stage 2 Task 7) ------
+
+  const PAGE_ID = LithiumRecords.newId();
+  let lockClient = BOOT.lockClient || null;
+
+  // Production builds the real client on first use from the page's runtime
+  // (ruling F3); tests inject a double through the loader. Without a runtime
+  // (page opened outside the extension) the client reports lock-unavailable.
+  function getLockClient() {
+    if (!lockClient) {
+      const api = globalThis.browser ?? globalThis.chrome;
+      lockClient = LithiumLockClient.create({
+        runtime: api?.runtime,
+        params: LITHIUM_LOCK_PARAMS,
+        pageId: PAGE_ID,
+        now: () => performance.now(),
+        wallNow: () => Date.now(),
+        setTimeout: (fn, ms) => setTimeout(fn, ms),
+        clearTimeout: (id) => clearTimeout(id),
+        log: (...args) => console.debug('[Lithium] lock:', ...args),
+      });
+    }
+    return lockClient;
+  }
+
+  function acquireDataLock() {
+    return getLockClient().acquire('data', { holderId: LithiumRecords.newId() });
+  }
+
+  function isLockError(err, code) {
+    return !!err && err.name === 'LockError' && (code === undefined || err.code === code);
+  }
+
+  function present(value) {
+    return value !== undefined && value !== null;
+  }
+
+  function defaultFields() {
+    return LithiumNormalize.normalize({}, 'local').fields;
+  }
+
+  // Everything a load decides on, in one read; plus the sp_ localStorage
+  // copies (best effort, only inside the extension, §17 row 21).
+  async function readForLoad(area) {
+    const read = await area.get([
+      ...LithiumMigrate.READ_KEYS, KEYS.data, KEYS.migration, KEYS.transit, KEYS.auth, KEYS.quarantine,
+    ]);
+    let sp = {};
+    if (extensionArea()) {
+      try { sp = readLegacyLocalStorage(LEGACY_LOCAL_STORAGE_KEYS); } catch { sp = {}; }
+    }
+    return { ...(read || {}), sp };
+  }
+
+  // Pure classification of one read (§4.3; review #2 I1; addendum A Task 7 row), in this order:
+  //  - lithium_data a valid record: schema > 1 -> 'unsupported-schema'; lossy fields -> 'lossy';
+  //    else 'ok' (nothing is written, not even a changed-but-lossless normalization);
+  //  - lithium_migration present -> 'shell' (the only row that rebuilds with defaults);
+  //  - otherwise anything at all (v1 keys, sp_ data, a broken lithium_data, transit or auth)
+  //    -> 'migration'; nothing -> 'fresh'.
+  // `fields` is what the page shows until (or instead of) the write; `rawKey` identifies the
+  // source the fields were computed from, so a pending view's generated ids can be reused.
+  function planLoad(read) {
+    const N = LithiumNormalize;
+    const R = LithiumRecords;
+    const data = read[KEYS.data];
+    const quarantineRecord = parseQuarantine(read[KEYS.quarantine]);
+    if (R.isValidDataRecord(data)) {
+      const n = N.normalize(data.fields, 'local');
+      if (data.schema > R.SCHEMA) return { row: 'unsupported-schema', fields: n.fields, quarantineRecord };
+      if (n.lossy) {
+        return { row: 'lossy', fields: n.fields, rawKey: N.canonicalJson(data), droppedCount: n.droppedCount, backup: data, quarantineRecord };
+      }
+      return { row: 'ok', fields: n.fields, record: data, quarantineRecord };
+    }
+    if (present(read[KEYS.migration])) {
+      return {
+        row: 'shell',
+        fields: defaultFields(),
+        rawKey: N.canonicalJson(data === undefined ? null : data),
+        droppedCount: present(data) ? 1 : 0,
+        backup: data === undefined ? null : data,
+        quarantineRecord,
+      };
+    }
+    if (present(data) || present(read[KEYS.transit]) || present(read[KEYS.auth]) || LithiumMigrate.hasLegacyData(read)) {
+      const view = LithiumMigrate.legacyView(read);
+      return { row: 'migration', fields: view.fields, rawKey: view.rawKey, view, quarantineRecord };
+    }
+    return { row: 'fresh', fields: defaultFields(), rawKey: '', quarantineRecord };
+  }
+
+  // F16: the one allocator of backup keys. Call only while holding the data lock: the key
+  // `lithium_backup_<ms>` is checked against storage in the same lock and moved one ms on
+  // while taken (another page may have used the same ms, review m10 / m14).
+  async function allocBackupKeyLocked(area) {
+    let ms = nextBackupStamp();
+    for (;;) {
+      const key = BACKUP_PREFIX + ms;
+      const found = await area.get([key]);
+      if (!found || found[key] === undefined) {
+        lastBackupMs = Math.max(lastBackupMs, ms);
+        return { key, ms };
+      }
+      ms += 1;
+    }
+  }
+
+  // The write of an initialization row, built from the locked read: the record, and for a lossy
+  // result the backup and the quarantine record, all in ONE `set` (addendum C: no orphan backup).
+  async function buildInitWrite(area, read, plan, grant) {
+    const R = LithiumRecords;
+    const opts = { pageId: PAGE_ID, grant, params: LITHIUM_LOCK_PARAMS, wallNow: () => Date.now() };
+    const prev = read[KEYS.data];
+    let set;
+    let quarantine = null; // { droppedCount, backup }
+    let spRemove = [];
+    if (plan.row === 'migration') {
+      const p = LithiumMigrate.planFromLegacy(read, { ...opts, view: plan.view });
+      set = p.set;
+      spRemove = p.spRemove;
+      if (p.status === 'quarantined') quarantine = { droppedCount: p.droppedCount, backup: p.backup };
+    } else if (plan.row === 'fresh') {
+      const view = LithiumMigrate.legacyView(read); // only its sp_ copies (e.g. a wallpaper)
+      const { record } = R.nextDataRecord(prev, { ...opts, kind: 'fresh', fields: plan.fields });
+      set = { ...view.spWrites, [KEYS.data]: record, [KEYS.migration]: { from: 'fresh', to: R.SCHEMA, at: Date.now() } };
+      spRemove = view.spRemove;
+    } else {
+      // 'lossy' / 'shell': a new chain from the normalized (or default) fields.
+      const { record } = R.nextDataRecord(prev, { ...opts, kind: 'rebuild', fields: plan.fields });
+      set = { [KEYS.data]: record };
+      quarantine = { droppedCount: plan.droppedCount, backup: plan.backup };
+    }
+    let quarantineRecord = plan.quarantineRecord;
+    if (quarantine) {
+      const { key, ms } = await allocBackupKeyLocked(area);
+      const stored = { origin: 'local', droppedCount: quarantine.droppedCount, backupKey: key, consent: null, at: ms };
+      set[key] = quarantine.backup === undefined ? null : quarantine.backup;
+      set[KEYS.quarantine] = stored;
+      quarantineRecord = parseQuarantine(stored);
+    }
+    return { set, record: set[KEYS.data], quarantineRecord, newQuarantine: quarantine !== null, spRemove };
+  }
+
+  // The private, lock-holding initialization: re-read under the lock, re-decide, write.
+  // `reuse`: a pending plan whose fields stay valid while row and rawKey are unchanged.
+  // Resolves an outcome { kind: 'ok' | 'fresh' | 'read-failed' | 'unsupported-schema' |
+  // 'lock-lost', ... }; nothing is written for read-failed / unsupported-schema / lock-lost.
+  async function initLocked(grant, reuse) {
+    const area = getArea();
+    let read;
+    try {
+      read = await readForLoad(area);
+    } catch (err) {
+      console.warn('[Lithium] Failed to read storage under the data lock, store is read-only:', err);
+      return { kind: 'read-failed' };
+    }
+    let plan = planLoad(read);
+    if (reuse && reuse.row === plan.row && reuse.rawKey === plan.rawKey) {
+      plan = { ...plan, fields: reuse.fields, view: reuse.view };
+    }
+    if (plan.row === 'unsupported-schema') return { kind: plan.row, fields: plan.fields };
+    if (plan.row === 'ok') {
+      return { kind: 'ok', fields: plan.fields, record: plan.record, quarantineRecord: plan.quarantineRecord, newQuarantine: false };
+    }
+    const write = await buildInitWrite(area, read, plan, grant);
+    try {
+      await getLockClient().guardedWrite([grant], () => area.set(write.set));
+    } catch (err) {
+      if (isLockError(err, 'lock-lost')) return { kind: 'lock-lost' };
+      console.warn('[Lithium] Failed to write the initial data record, store is read-only:', err);
+      return { kind: 'read-failed' };
+    }
+    // §8.1: the sp_ copies go only after the write that holds them succeeded.
+    removeLegacyLocalStorage(write.spRemove);
+    return {
+      kind: plan.row === 'fresh' ? 'fresh' : 'ok',
+      fields: write.record.fields,
+      record: write.record,
+      quarantineRecord: write.quarantineRecord,
+      newQuarantine: write.newQuarantine,
+    };
+  }
+
+  let retryTimer = null;
+  let retryIndex = 0;
+  let retryInFlight = null;
+
+  function clearPendingInit() {
+    if (retryTimer !== null) clearTimeout(retryTimer);
+    retryTimer = null;
+    retryIndex = 0;
+    state.pendingInit = null;
+    state.pendingPlan = null;
+  }
+
+  // Backoff retry of a pending initialization (review B1). The other trigger, another page's
+  // lithium_data event, is wired with the event listener in Task 9 (ruling F5).
+  function scheduleInitRetry() {
+    if (retryTimer !== null || state.pendingInit === null) return;
+    const delays = LITHIUM_LOCK_PARAMS.RECONNECT_BACKOFF_MS;
+    const ms = delays[Math.min(retryIndex, delays.length - 1)];
+    retryIndex += 1;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      retryPendingInit().catch((err) => console.error('[Lithium] Pending initialization retry failed:', err));
+    }, ms);
+  }
+
+  // Lock-timeout: not read-only (D26). Shows the plan's view, writes nothing, retries later.
+  function enterPending(plan) {
+    if (state.readOnlyReason === 'page-failed') return [];
+    const wasQuarantined = state.quarantined;
+    state.load = 'initializing';
+    state.readOnly = false;
+    state.readOnlyReason = null;
+    state.pendingInit = plan.row;
+    state.pendingPlan = plan;
+    state.snapshot = freezeSnapshot(plan.fields);
+    state.record = null;
+    adoptQuarantine(plan.quarantineRecord);
+    scheduleInitRetry();
+    const events = [{ type: 'status' }];
+    if (state.quarantined !== wasQuarantined) events.push({ type: 'quarantine' });
+    return events;
+  }
+
+  // A writable loaded state. After a pending initialization the view on display may differ
+  // from what was written (another page initialized first, or the legacy raw changed): then a
+  // `data` refresh event tells the page to apply the snapshot again (review #3 m2).
+  function applyLoaded(outcome) {
+    if (state.readOnlyReason === 'page-failed') return [];
+    const wasPending = state.pendingInit !== null;
+    const wasQuarantined = state.quarantined;
+    const shown = state.snapshot.fields;
+    clearPendingInit();
+    state.load = outcome.kind;
+    state.readOnly = false;
+    state.readOnlyReason = null;
+    state.snapshot = freezeSnapshot(outcome.fields);
+    state.record = outcome.record || null;
+    adoptQuarantine(outcome.quarantineRecord);
+    const events = [{ type: 'status' }];
+    const N = LithiumNormalize;
+    if (wasPending && N.canonicalJson(shown) !== N.canonicalJson(state.snapshot.fields)) {
+      events.push({ type: 'data', source: 'refresh' });
+    }
+    if (outcome.newQuarantine || state.quarantined !== wasQuarantined) events.push({ type: 'quarantine' });
+    return events;
+  }
+
+  // Applies an initialization outcome; `plan` is what to show if it has to wait again.
+  function settleOutcome(outcome, plan) {
+    switch (outcome.kind) {
+      case 'read-failed':
+        return enterReadOnly('read-failed', 'read-failed', null);
+      case 'unsupported-schema':
+        return enterReadOnly('unsupported-schema', 'unsupported-schema', outcome.fields);
+      case 'lock-lost':
+        // Nothing was written; wait and retry like a lock-timeout.
+        if (state.pendingInit !== null) {
+          scheduleInitRetry();
+          return [];
+        }
+        return enterPending(plan);
+      default:
+        return applyLoaded(outcome);
+    }
+  }
+
+  // Shared first step of every write entry that holds the data lock (review #2 I1; Task 8 wires
+  // the entries): completes a pending initialization under the caller's grant, without waiting
+  // for (or joining) a separate retry. Resolves the events to dispatch AFTER the caller released
+  // the lock, before its own `data` event (check #4). If the store ends read-only, the caller
+  // returns { status: 'read-only', readOnlyReason } from status() (review #3 m1).
+  async function ensureInitializedLocked(grant) {
+    if (state.pendingInit === null) return [];
+    const plan = state.pendingPlan;
+    let outcome;
+    try {
+      outcome = await initLocked(grant, plan);
+    } catch (err) {
+      // Fail closed (addendum A "store fail-closed"): anything unexpected is read-failed.
+      console.error('[Lithium] Pending initialization failed, store is read-only:', err);
+      outcome = { kind: 'read-failed' };
+    }
+    if (state.pendingInit === null) return []; // completed elsewhere or failed closed meanwhile
+    return settleOutcome(outcome, plan);
+  }
+
+  // Single-flight (review #2 I1, #3 I1): at most one separately acquired retry in flight; other
+  // retry triggers share it. A write entry already holding the lock never waits for it.
+  function retryPendingInit() {
+    if (!retryInFlight) {
+      retryInFlight = runInitRetry().finally(() => { retryInFlight = null; });
+    }
+    return retryInFlight;
+  }
+
+  async function runInitRetry() {
+    if (state.pendingInit === null) return;
+    let grant;
+    try {
+      grant = await acquireDataLock();
+    } catch (err) {
+      if (state.pendingInit === null) return;
+      if (isLockError(err, 'lock-timeout')) {
+        scheduleInitRetry();
+        return;
+      }
+      emitAll(isLockError(err)
+        ? enterReadOnly('lock-unavailable', 'lock-unavailable', state.snapshot.fields)
+        : enterReadOnly('read-failed', 'read-failed', null));
+      return;
+    }
+    let events = [];
+    try {
+      // Initialized meanwhile (e.g. by a write entry): release at once, zero writes.
+      if (state.pendingInit !== null) events = await ensureInitializedLocked(grant);
+    } finally {
+      grant.release();
+    }
+    emitAll(events);
+  }
+
+  // Initial load whose row needs a write: take the data lock, then decide again on the locked
+  // re-read (review I3). Events go out after the release (D17).
+  async function initUnderLock(plan) {
+    let grant;
+    try {
+      grant = await acquireDataLock();
+    } catch (err) {
+      if (isLockError(err, 'lock-timeout')) return enterPending(plan);
+      if (isLockError(err)) return enterReadOnly('lock-unavailable', 'lock-unavailable', plan.fields);
+      throw err;
+    }
+    try {
+      return settleOutcome(await initLocked(grant, null), plan);
+    } finally {
+      grant.release();
+    }
+  }
+
+  async function doLoadV2() {
+    let read;
+    try {
+      read = await readForLoad(getArea());
+    } catch (err) {
+      console.warn('[Lithium] Failed to read storage, store is read-only:', err);
+      return enterReadOnly('read-failed', 'read-failed', null);
+    }
+    // The read outside the lock only decides whether the lock is needed.
+    const plan = planLoad(read);
+    if (plan.row === 'unsupported-schema') return enterReadOnly('unsupported-schema', 'unsupported-schema', plan.fields);
+    if (plan.row === 'ok') {
+      return applyLoaded({ kind: 'ok', fields: plan.fields, record: plan.record, quarantineRecord: plan.quarantineRecord });
+    }
+    return initUnderLock(plan);
+  }
+
+  function loadV2() {
+    if (state.readOnlyReason === 'page-failed') return Promise.resolve(status());
+    if (!loading) {
+      // Never rejects; anything unexpected after the read is read-failed (addendum A,
+      // "store fail-closed"; spec §17 row 26).
+      loading = doLoadV2()
+        .catch((err) => {
+          console.error('[Lithium] Store load failed, store is read-only:', err);
+          return enterReadOnly('read-failed', 'read-failed', null);
+        })
+        .then((events) => {
+          emitAll(events);
+          return status();
+        })
+        .finally(() => { loading = null; });
+    }
+    return loading;
+  }
+
+  // Ruling F2: the loader behind load(). Internal reloads (Tasks 8, 9) call reload() too, so they
+  // follow the switch Task 11 makes (v2 becomes the default there).
+  const activeLoader = BOOT.loader === 'v2' ? loadV2 : loadV1;
+  function reload() {
+    return activeLoader();
   }
 
   // ---- writes -----------------------------------------------------------------
@@ -614,16 +1005,20 @@
     },
   });
 
-  // Review I1, page-side backstop: the page could not adopt the loaded data
-  // (its mapping threw), so the store must not accept writes or let sync run
-  // against globals that do not hold the real data. Read-only until reload.
+  // Review I1, page-side backstop (spec §17 row 28): the page could not adopt
+  // the loaded data (its mapping threw), so the store must not accept writes
+  // or let sync run against globals that do not hold the real data.
+  // load 'read-failed' with reason 'page-failed', read-only until reload (no
+  // automatic recovery). An earlier read-failed / lock-unavailable is upgraded;
+  // unsupported-schema is kept (it is frozen and never recovers either).
   function failClosed() {
-    if (state.load === 'read-failed') return status();
-    return setReadFailed();
+    if (state.readOnlyReason === 'page-failed' || state.load === 'unsupported-schema') return status();
+    emitAll(enterReadOnly('read-failed', 'page-failed', null));
+    return status();
   }
 
   globalThis.LithiumStore = Object.freeze({
-    load,
+    load: reload,
     failClosed,
     status,
     snapshot,

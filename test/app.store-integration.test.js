@@ -303,9 +303,11 @@ describe('load fails closed on a real page (review I1)', () => {
     return { world, page };
   }
 
-  async function expectFailedClosed(world, page) {
+  // reason: 'read-failed' when the store failed itself, 'page-failed' when the page called
+  // failClosed() (spec §17 row 28).
+  async function expectFailedClosed(world, page, reason) {
     expect(page.run('LithiumStore.status()')).toEqual({
-      load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false,
+      load: 'read-failed', readOnly: true, readOnlyReason: reason, quarantined: false, pendingInit: null, canWrite: false,
     });
     expect(S.requestOps(world.cloud).filter(Boolean)).toEqual([]);
     expect(page.run('items')).toEqual([]);
@@ -323,12 +325,12 @@ describe('load fails closed on a real page (review I1)', () => {
 
   it('a throwing normalize during load: read-failed, zero writes, no pull, edits write nothing', async () => {
     const { world, page } = await openSignedIn(withFixture('store-normalize.js', 'test/fixtures/normalize-throws.js'));
-    await expectFailedClosed(world, page);
+    await expectFailedClosed(world, page, 'read-failed');
   });
 
   it('a throwing snapshot mapping in loadAll: the page fails the store closed, no pull, edits write nothing', async () => {
     const { world, page } = await openSignedIn(withFixture('app.js', 'test/fixtures/deepclone-throws.js'));
-    await expectFailedClosed(world, page);
+    await expectFailedClosed(world, page, 'page-failed');
     expect(page.consoleLog.some((l) => l.includes('Failed to load data'))).toBe(true);
   });
 });

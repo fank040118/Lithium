@@ -44,14 +44,14 @@ afterEach(() => {
 describe('load status', () => {
   it('starts as loading with no snapshot', () => {
     boot();
-    expect(store.status()).toEqual({ load: 'loading', readOnly: false, readOnlyReason: null, quarantined: false });
+    expect(store.status()).toEqual({ load: 'loading', readOnly: false, readOnlyReason: null, quarantined: false, pendingInit: null, canWrite: false });
     expect(store.snapshot().fields).toBeNull();
   });
 
   it('read failure yields read-failed, null fields and zero writes', async () => {
     boot({ startpage_items: [link()] }, { get: reject('boom') });
     const status = await store.load();
-    expect(status).toEqual({ load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false });
+    expect(status).toEqual({ load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false, pendingInit: null, canWrite: false });
     expect(store.status()).toEqual(status);
     expect(store.snapshot().fields).toBeNull();
     expect(writes()).toBe(0);
@@ -60,7 +60,7 @@ describe('load status', () => {
   it('no keys at all is fresh with defaults and zero writes', async () => {
     boot();
     const status = await store.load();
-    expect(status).toEqual({ load: 'fresh', readOnly: false, readOnlyReason: null, quarantined: false });
+    expect(status).toEqual({ load: 'fresh', readOnly: false, readOnlyReason: null, quarantined: false, pendingInit: null, canWrite: true });
     const { fields } = store.snapshot();
     expect(fields.items.map((i) => i.id)).toEqual(['1', '2', '3']);
     expect(fields.engines).toEqual([]);
@@ -99,7 +99,7 @@ describe('load status', () => {
     const engines = [{ id: 'e1', name: 'E', url: 'https://e.test/?q=%s' }];
     boot({ startpage_engines: engines, startpage_selected_engine: 'e1' });
     const status = await store.load();
-    expect(status).toEqual({ load: 'ok', readOnly: false, readOnlyReason: null, quarantined: false });
+    expect(status).toEqual({ load: 'ok', readOnly: false, readOnlyReason: null, quarantined: false, pendingInit: null, canWrite: true });
     const { fields } = store.snapshot();
     expect(fields.items.map((i) => i.id)).toEqual(['1', '2', '3']);
     expect(fields.engines).toEqual(engines);
@@ -154,7 +154,7 @@ describe('load status', () => {
     const original = [link(), { id: 'x', type: 'mystery', name: 'Future' }];
     boot({ startpage_items: original, startpage_grid_columns: '10', startpage_weather_cities: [weatherCity({ lat: 'bad' })] });
     const status = await store.load();
-    expect(status).toEqual({ load: 'ok', readOnly: false, readOnlyReason: null, quarantined: true });
+    expect(status).toEqual({ load: 'ok', readOnly: false, readOnlyReason: null, quarantined: true, pendingInit: null, canWrite: true });
     expect(setSpy).toHaveBeenCalledTimes(2);
     const backupKey = Object.keys(setSpy.mock.calls[0][0])[0];
     expect(backupKey).toMatch(/^lithium_backup_\d+$/);
@@ -301,7 +301,7 @@ describe('sp_ localStorage migration (§8.1)', () => {
     boot({ startpage_engines: [] }, { set: reject('quota') });
     const status = await store.load();
     expect(localStorage.getItem('sp_startpage_items')).not.toBeNull();
-    expect(status).toEqual({ load: 'ok', readOnly: false, readOnlyReason: null, quarantined: false });
+    expect(status).toEqual({ load: 'ok', readOnly: false, readOnlyReason: null, quarantined: false, pendingInit: null, canWrite: true });
     expect(cs._data).not.toHaveProperty('startpage_items');
     // Not migrated this load: the view shows what the extension storage holds (defaults).
     expect(store.snapshot().fields.items.map((i) => i.id)).toEqual(['1', '2', '3']);
@@ -529,7 +529,7 @@ describe('load fails closed on unexpected processing errors (review I1)', () => 
     const events = [];
     store.subscribe((e) => events.push(e.type));
     const status = await store.load();
-    expect(status).toEqual({ load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false });
+    expect(status).toEqual({ load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false, pendingInit: null, canWrite: false });
     expect(store.snapshot().fields).toBeNull();
     expect(writes()).toBe(0);
     expect(events).toContain('status');
@@ -563,22 +563,22 @@ describe('load fails closed on unexpected processing errors (review I1)', () => 
       normalize(...args) { seen = store.status(); return N.normalize(...args); },
     });
     expect((await store.load()).load).toBe('ok');
-    expect(seen).toEqual({ load: 'loading', readOnly: false, readOnlyReason: null, quarantined: false });
+    expect(seen).toEqual({ load: 'loading', readOnly: false, readOnlyReason: null, quarantined: false, pendingInit: null, canWrite: false });
   });
 
   it('load() never rejects, even when the storage area itself throws', async () => {
     cs = createMockChromeStorage({ startpage_items: [link()] });
     store = loadStoreModule({ storage: { get local() { throw new Error('no area'); } } });
     await expect(store.load()).resolves.toEqual({
-      load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false,
+      load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false, pendingInit: null, canWrite: false,
     });
     expect(store.snapshot().fields).toBeNull();
   });
 
-  it('failClosed() turns a loaded store read-failed (page-side backstop)', async () => {
+  it('failClosed() turns a loaded store read-failed with reason page-failed (page-side backstop, spec §17 row 28)', async () => {
     boot({ startpage_items: [link()] });
     expect((await store.load()).load).toBe('ok');
-    expect(store.failClosed()).toEqual({ load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false });
+    expect(store.failClosed()).toEqual({ load: 'read-failed', readOnly: true, readOnlyReason: 'page-failed', quarantined: false, pendingInit: null, canWrite: false });
     expect(store.snapshot().fields).toBeNull();
     expect(await store.saveFields({ items: [] })).toBe('read-only');
     expect(writes()).toBe(0);

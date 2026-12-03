@@ -76,7 +76,7 @@ describe('lossy load: backup, then quarantine', () => {
     expect(cs._data.startpage_items).toEqual([link()]);
     expect(cs._data.startpage_grid_columns).toBe(9); // untouched field not rewritten
     expect(status.quarantined).toBe(true);
-    expect(store.quarantine.get()).toEqual(cs._data.lithium_quarantine);
+    expect(store.quarantine.get()).toEqual({ ...cs._data.lithium_quarantine, cloudBackupKeys: [] });
     expect(store.snapshot().fields.items).toEqual([link()]);
   });
 
@@ -99,7 +99,7 @@ describe('lossy load: backup, then quarantine', () => {
     boot(lossyData(), { failSet: () => true });
     const before = JSON.parse(JSON.stringify(cs._data));
     const status = await store.load();
-    expect(status).toEqual({ load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false });
+    expect(status).toEqual({ load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false, pendingInit: null, canWrite: false });
     expect(calls).toEqual([['set', [BACKUP_KEY]]]); // only the backup was attempted
     expect(cs._data).toEqual(before);
     expect(store.snapshot().fields).toBeNull();
@@ -170,7 +170,7 @@ describe('lossy load: backup, then quarantine', () => {
   it('a record without consent object is quarantined, consent null is explicit', async () => {
     boot({ startpage_items: [link()], lithium_quarantine: { origin: 'local', droppedCount: 2, backupKey: 'lithium_backup_1', at: 1 } });
     await store.load();
-    expect(store.quarantine.get()).toEqual({ origin: 'local', droppedCount: 2, backupKey: 'lithium_backup_1', consent: null, at: 1 });
+    expect(store.quarantine.get()).toEqual({ origin: 'local', droppedCount: 2, backupKey: 'lithium_backup_1', consent: null, at: 1, cloudBackupKeys: [] });
   });
 });
 
@@ -249,7 +249,7 @@ describe('quarantine.resolve', () => {
   it('a failed lossy write over a pending record leaves no quarantine view', async () => {
     const pending = { origin: 'local', droppedCount: 1, backupKey: 'lithium_backup_1', consent: null, at: 1 };
     boot({ ...lossyData(), lithium_backup_1: { startpage_items: [] }, lithium_quarantine: pending }, { failSet: () => true });
-    expect(await store.load()).toEqual({ load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false });
+    expect(await store.load()).toEqual({ load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false, pendingInit: null, canWrite: false });
     expect(store.quarantine.get()).toBeNull();
     expect(cs._data.lithium_quarantine).toEqual(pending);
   });
