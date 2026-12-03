@@ -244,6 +244,24 @@ describe('flush with chained storage calls', () => {
 });
 
 describe('fault injection', () => {
+  it('flush waits for the catch path of an injected read failure and what follows it', async () => {
+    const { clock, storage } = setup();
+    const a = storage.api('a').local;
+    storage.failNext('get', new Error('boom'));
+    const steps = [];
+    // Layered async functions: the rejection reaches the catch a few microtask ticks later, like in app.js.
+    const load = async () => { await a.get('k'); };
+    const loadAll = async () => { await load(); };
+    (async () => {
+      try { await loadAll(); } catch { steps.push('caught'); }
+      await a.set({ k: 1 });
+      steps.push('next');
+    })();
+    await clock.flush();
+    expect(steps).toEqual(['caught', 'next']);
+    expect(storage.dump()).toEqual({ k: 1 });
+  });
+
   it('failNext rejects once and does not apply the write', async () => {
     const { storage } = setup();
     const err = new Error('disk full');

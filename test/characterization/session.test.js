@@ -9,17 +9,17 @@ const AUTH_AND_BASELINE_KEYS = [
 ];
 
 describe('session chain (current behavior)', () => {
-  // 阶段 3a 起按规格 §8.2 改变：认证键并入 lithium_auth（D8 的 sessionId CAS），基线与基线 uid 并入同步记录（§4.6）
+  // 阶段 3a 起按规格 §8.2 改变：认证键并入 lithium_auth（D8 的 sessionId CAS），登出时基线失效随认证记录一并处理；阶段 3b 起按规格 §4.6：基线与 _fb_sync_baseline_uid 并入同步记录（baseUid）
   it('sign-out removes auth and baseline keys but keeps baseline uid and rev keys', async () => {
     const world = S.newWorld();
     const doc = world.cloud.setDoc(S.UID, S.docFields(S.LOCAL_ITEMS));
     world.storage.seed(S.signedInSeed({ baselineTime: doc.updateTime, editRev: 3, syncedRev: 3 }));
-    const page = await S.openSettled(world);
+    const page = await world.openPage();
     const before = world.storage.dump();
     for (const key of AUTH_AND_BASELINE_KEYS) expect(before).toHaveProperty(key);
 
     page.document.getElementById('sync-logout-btn').click();
-    await S.settle(world);
+    await world.clock.flush();
 
     const after = world.storage.dump();
     for (const key of AUTH_AND_BASELINE_KEYS) expect(after).not.toHaveProperty(key);
@@ -38,16 +38,16 @@ describe('session chain (current behavior)', () => {
     // Signed out, but the local data was last synced with uid-a (the baseline uid survives sign-out).
     const signedOutOnUidA = { ...S.localKeys(S.LOCAL_ITEMS), _fb_edit_rev: 1, _fb_synced_rev: 1, _fb_sync_baseline_uid: 'uid-a' };
 
-    // 阶段 3a 起按规格 §8.2 改变：换号检测由 _fb_sync_baseline_uid 改为同步记录的 baseUid，uid 变化时在同一次写入中使旧基线失效（§9 阶段 3a）
+    // 阶段 3a 起按规格 §9：uid 变化时在同一次 set 中使旧基线失效（§17 #10）；阶段 3b 起按规格 §4.6：换号检测由 _fb_sync_baseline_uid 改为同步记录的 baseUid
     it('switching account forces pull and lands the new account\'s cloud', async () => {
       const world = S.newWorld({ accounts });
       const doc = world.cloud.setDoc('uid-b', S.docFields(S.CLOUD_ITEMS));
       world.storage.seed(signedOutOnUidA);
-      const page = await S.openSettled(world);
+      const page = await world.openPage();
       expect(S.gridNames(page)).toEqual(['LocalAlpha']);
 
       await S.signInThroughForm(world, page, 'b@example.com');
-      await S.advanceSettled(world, S.DEBOUNCE_MS * 3);
+      await world.clock.advance(S.DEBOUNCE_MS * 3);
 
       expect(S.requestOps(world.cloud).filter(Boolean)).toEqual(['signIn', 'GET']);
       const get = S.requestsOf(world.cloud, 'GET')[0];
@@ -63,13 +63,13 @@ describe('session chain (current behavior)', () => {
       expect(page.errors).toEqual([]);
     });
 
-    // 阶段 3a 起按规格 §8.2 改变：同上，换号时旧基线随 uid 变化一并失效，不再依赖「强制拉取」绕过快路径
+    // 阶段 3a 起按规格 §9 改变：uid 变化时旧基线即失效（§17 #10），不再靠「强制拉取」绕过快路径；阶段 3b 起 baseUid 并入同步记录（§4.6）
     it('the forced pull lands even when the cloud updateTime equals a stale local baseline', async () => {
       const world = S.newWorld({ accounts });
       const doc = world.cloud.setDoc('uid-b', S.docFields(S.CLOUD_ITEMS));
       // An automatic pull would take the fast path here and keep uid-a's data under uid-b.
       world.storage.seed({ ...signedOutOnUidA, ...S.baselineKeys(doc.updateTime) });
-      const page = await S.openSettled(world);
+      const page = await world.openPage();
 
       await S.signInThroughForm(world, page, 'b@example.com');
 
@@ -78,15 +78,15 @@ describe('session chain (current behavior)', () => {
       expect(page.run('fbGetSyncConflict()')).toBeNull();
     });
 
-    // 阶段 2 起按规格 §4.6 改变：脏判定改为 cid（D7）；换号时的冲突弹窗在阶段 4/5 按设计稿替换
+    // 阶段 2 起按规格 §4.6 改变：脏判定改为 cid（D7）；冲突弹窗 UI 在阶段 5 拆分（§2.2）
     it('a dirty local state of the previous account raises a conflict instead of uploading', async () => {
       const world = S.newWorld({ accounts });
       world.cloud.setDoc('uid-b', S.docFields(S.CLOUD_ITEMS));
       world.storage.seed({ ...signedOutOnUidA, _fb_edit_rev: 2, _fb_synced_rev: 1 });
-      const page = await S.openSettled(world);
+      const page = await world.openPage();
 
       await S.signInThroughForm(world, page, 'b@example.com');
-      await S.advanceSettled(world, S.DEBOUNCE_MS * 3);
+      await world.clock.advance(S.DEBOUNCE_MS * 3);
 
       expect(page.run('fbGetSyncConflict()')).not.toBeNull();
       expect(page.document.getElementById('sync-conflict-overlay').classList.contains('hidden')).toBe(false);
@@ -101,12 +101,12 @@ describe('session chain (current behavior)', () => {
     const world = S.newWorld();
     const doc = world.cloud.setDoc(S.UID, S.docFields(S.LOCAL_ITEMS));
     world.storage.seed(S.signedInSeed({ baselineTime: doc.updateTime }));
-    const pageA = await S.openSettled(world);
-    const pageB = await S.openSettled(world);
+    const pageA = await world.openPage();
+    const pageB = await world.openPage();
     expect(pageB.run('fbIsSignedIn()')).toBe(true);
 
     pageA.document.getElementById('sync-logout-btn').click();
-    await S.settle(world);
+    await world.clock.flush();
 
     // The storage change reached both pages, but only the page that signed out knows about it.
     expect(world.storage.dump()).not.toHaveProperty('_fb_refresh');
@@ -117,7 +117,7 @@ describe('session chain (current behavior)', () => {
     // B keeps working as a signed-in page, yet its upload is stopped by the storage re-read (§8):
     // no PATCH, and the auth keys are not written back.
     pageB.run('setMainGridColumns(10, true)');
-    await S.advanceSettled(world, S.DEBOUNCE_MS * 3);
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
     expect(world.storage.dump().startpage_grid_columns).toBe(10);
     expect(S.requestsOf(world.cloud, 'PATCH')).toHaveLength(0);
     expect(world.storage.dump()).not.toHaveProperty('_fb_refresh');

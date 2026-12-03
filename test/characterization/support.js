@@ -54,10 +54,6 @@ export const gridNames = (page) => [...page.document.querySelectorAll('#grid-con
 export const requestOps = (cloud) => cloud.requests.map((r) => r.op);
 export const requestsOf = (cloud, op) => cloud.requests.filter((r) => r.op === op);
 
-// Local writes made by a given repo file (attributed from the call stack).
-export const keysWrittenBy = (world, file) => world.storage.writes
-  .filter((w) => w.area === 'local' && w.op !== 'get' && w.file === file)
-  .flatMap((w) => w.keys);
 
 // A device that is signed in as UID with a clean local state: local keys == `items`, a Known baseline
 // at `baselineTime`, rev counters as given. Returns the seed so a test can extend it.
@@ -83,30 +79,5 @@ export async function signInThroughForm(world, page, email, password = 'pw') {
   page.document.getElementById('login-email').value = email;
   page.document.getElementById('login-password').value = password;
   page.document.getElementById('login-submit-btn').click();
-  await settle(world);
-}
-
-// A response body (Response.json()) settles through real I/O hops the fake clock does not track, so one
-// flush() can return mid-chain. Flush until neither the requests nor the storage writes move for a few rounds.
-export async function settle(world, quietRounds = 4) {
-  let quiet = 0;
-  let last = '';
-  while (quiet < quietRounds) {
-    await world.clock.flush();
-    const now = `${world.cloud ? world.cloud.requests.length : 0}/${world.storage.writes.length}`;
-    quiet = now === last ? quiet + 1 : 0;
-    last = now;
-  }
-}
-
-export async function openSettled(world, opts) {
-  const page = await world.openPage(opts);
-  await settle(world);
-  return page;
-}
-
-// Moves the clock and lets the chains started by timers finish.
-export async function advanceSettled(world, ms) {
-  await world.clock.advance(ms);
-  await settle(world);
+  await world.clock.flush();
 }

@@ -14,6 +14,9 @@ import { preconditionOf, preconditionViolations } from './setupSignedInFirebase.
 //     PATCH body : {fields:{items,engines,clocks:stringValue(JSON), selected_engine:stringValue,
 //                           grid_columns,updated_at,format_version:integerValue}}, no updateMask.
 
+// Captured at load so vi.useFakeTimers() in a test cannot stall settlement.
+const realSetImmediate = typeof setImmediate === 'function' ? setImmediate : (fn) => setTimeout(fn, 0);
+
 export const FAIL_OPS = ['GET', 'PATCH', 'DELETE', 'token', 'signIn', 'signUp', 'lookup', 'deleteAccount', 'sendOobCode'];
 
 // Fields firebase.js stores as JSON strings (spec appendix A); decoded by getDoc.
@@ -88,12 +91,28 @@ export function createCloudDouble({
   let lastMicros = 0;
 
   const wallMs = () => (clock ? clock.wall() : Date.now());
-  const track = (p) => (clock ? clock.track(p) : p);
+  // The clock sees a tracked promise as done the instant it settles, which can be before the awaiting
+  // page code has taken its next step (and tracked the next call): flush() would return between
+  // `await fetch()` and `await res.json()`. Hold the tracking one real-I/O hop past the settlement.
+  const hop = () => new Promise((resolve) => realSetImmediate(resolve));
+  const track = (p) => {
+    if (clock) clock.track(Promise.resolve(p).then(hop, hop));
+    return p;
+  };
 
   // ── responses ──
-  const respond = (status, body) => new Response(JSON.stringify(body ?? {}), {
-    status, headers: { 'Content-Type': 'application/json' },
-  });
+  // Reading a body settles through real I/O hops, so json()/text() are clock-tracked too: otherwise
+  // flush() returns between `await fetch(...)` and `await res.json()` and cuts the chain short.
+  const respond = (status, body) => {
+    const res = new Response(JSON.stringify(body ?? {}), {
+      status, headers: { 'Content-Type': 'application/json' },
+    });
+    for (const name of ['json', 'text']) {
+      const read = res[name].bind(res);
+      res[name] = () => track(read());
+    }
+    return res;
+  };
   const errBody = (status, message, errStatus) => ({
     error: { code: status, message, ...(errStatus ? { status: errStatus } : {}) },
   });

@@ -345,6 +345,32 @@ describe('cloud double: requests, failures, hangs', () => {
     expect((await fs('GET')).res.status).toBe(404);
   });
 
+  it('flush waits for a fetch -> res.json() -> next step chain started outside any timer', async () => {
+    const { clock, cloud } = setup();
+    const steps = [];
+    (async () => {
+      const res = await cloud.fetch(docUrl(), { method: 'GET', headers: { Authorization: 'Bearer none' } });
+      steps.push('fetched');
+      const body = await res.json();
+      steps.push('read');
+      await cloud.fetch(docUrl(), { method: 'GET', headers: { Authorization: 'Bearer none' } });
+      steps.push(`next:${body.error.code}`);
+    })();
+    await clock.flush();
+    expect(steps).toEqual(['fetched', 'read', 'next:401']);
+  });
+
+  it('flush waits for res.text() as well', async () => {
+    const { clock, cloud } = setup();
+    let text = null;
+    (async () => {
+      const res = await cloud.fetch(docUrl(), { method: 'GET', headers: { Authorization: 'Bearer none' } });
+      text = await res.text();
+    })();
+    await clock.flush();
+    expect(JSON.parse(text).error.code).toBe(401);
+  });
+
   it('hangNext never settles for one request and does not block clock.flush', async () => {
     const { cloud, clock, fs } = setup();
     cloud.hangNext('GET');

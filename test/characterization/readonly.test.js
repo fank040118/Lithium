@@ -21,7 +21,9 @@ describe('read-only firewall (current behavior)', () => {
     const seed = S.signedInSeed({ baselineTime: doc.updateTime });
     world.storage.seed(seed);
     world.storage.failNext('get', new Error('storage read failed'), { keys: ['startpage_items'] });
-    const page = await S.openSettled(world);
+    const page = await world.openPage();
+    // The fast path: token + GET only, so nothing landed and the firewall was not lifted.
+    expect(S.requestOps(world.cloud).filter(Boolean)).toEqual(['token', 'GET']);
 
     // The page shows the defaults it fell back to, not the stored items.
     const defaults = page.run('getDefaultData().map((i) => i.name)');
@@ -35,10 +37,10 @@ describe('read-only firewall (current behavior)', () => {
     const message = page.run("t('toast.syncStorageReadOnly')");
     expect(message).toBeTruthy();
     page.run('setMainGridColumns(10, true)');
-    await S.advanceSettled(world, 100);
+    await world.clock.advance(100);
     expect(toastOf(page).textContent).toBe(message);
     expect(toastOf(page).classList.contains('hidden')).toBe(false);
-    await S.advanceSettled(world, S.DEBOUNCE_MS * 3);
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
     expect(startpageWrites(world)).toEqual([]);
     expect(world.storage.dump()).toMatchObject({ startpage_grid_columns: 8, _fb_edit_rev: 0, _fb_synced_rev: 0 });
     expect(S.requestsOf(world.cloud, 'PATCH')).toHaveLength(0);
@@ -48,7 +50,7 @@ describe('read-only firewall (current behavior)', () => {
     // The toast appears once per page session: after it faded, a second edit stays silent.
     expect(toastOf(page).classList.contains('hidden')).toBe(true);
     page.run('setMainGridColumns(11, true)');
-    await S.advanceSettled(world, 100);
+    await world.clock.advance(100);
     expect(toastOf(page).classList.contains('hidden')).toBe(true);
     expect(toastOf(page).textContent).toBe('');
     expect(startpageWrites(world)).toEqual([]);
@@ -62,8 +64,9 @@ describe('read-only firewall (current behavior)', () => {
     // Older baseline and a clean local state: the startup pull lands the cloud document.
     world.storage.seed(S.signedInSeed({ baselineTime: S.STALE_UPDATE_TIME }));
     world.storage.failNext('get', new Error('storage read failed'), { keys: ['startpage_items'] });
-    const page = await S.openSettled(world);
+    const page = await world.openPage();
 
+    expect(S.requestOps(world.cloud).filter(Boolean)).toEqual(['token', 'GET']);
     expect(page.run('isStorageLoadFailed()')).toBe(false);
     const stored = world.storage.dump();
     expect(stored.startpage_items).toEqual(S.CLOUD_ITEMS);
@@ -72,7 +75,7 @@ describe('read-only firewall (current behavior)', () => {
 
     // Later edits persist and upload again.
     page.run('setMainGridColumns(10, true)');
-    await S.advanceSettled(world, S.DEBOUNCE_MS + 100);
+    await world.clock.advance(S.DEBOUNCE_MS + 100);
     expect(world.storage.dump().startpage_grid_columns).toBe(10);
     const patches = S.requestsOf(world.cloud, 'PATCH');
     expect(patches).toHaveLength(1);

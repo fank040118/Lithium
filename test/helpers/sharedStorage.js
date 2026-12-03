@@ -197,7 +197,9 @@ function createBackend({ areaName, clock, hub, writes, sameValueEvents }) {
 
     if (op !== 'get' && failWritesLeft > 0) {
       failWritesLeft -= 1;
-      return Promise.reject(new Error(`storage.${areaName}.${op}: injected write failure`));
+      return clock.track(new Promise((_, reject) => settleAfterEvents(
+        reject, new Error(`storage.${areaName}.${op}: injected write failure`),
+      )));
     }
     const fault = takeFault(op, keys);
     if (!fault) {
@@ -206,7 +208,8 @@ function createBackend({ areaName, clock, hub, writes, sameValueEvents }) {
     }
     switch (fault.type) {
       case 'fail':
-        return Promise.reject(fault.error);
+        // Tracked like a normal call: the page's catch path (and what it does next) is part of the chain.
+        return clock.track(new Promise((_, reject) => settleAfterEvents(reject, fault.error)));
       case 'hang':
         if (fault.commit) apply(op, arg);
         return new Promise(() => {});
