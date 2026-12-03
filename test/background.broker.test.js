@@ -1,0 +1,353 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, it, expect, afterEach } from 'vitest';
+import { createWorld } from './helpers/world.js';
+
+// Lock broker protocol, FIFO queues and lock order (spec §4.4, plan stage 2 Task 2), exercised
+// through the real background.js in the stage-0 world with bare page ports.
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const BACKGROUND_FILE = path.join(ROOT, 'background.js');
+
+let world;
+
+afterEach(() => {
+  if (world) world.assertNoErrors();
+  world = null;
+});
+
+function startWorld() {
+  world = createWorld({ seed: 'broker' });
+  world.startBackground();
+  return world;
+}
+
+// A bare port standing in for a page's lock client: records every message the background sends.
+function openPort(ctxId) {
+  const port = world.runtime.pageApi(ctxId).connect({ name: 'lithium-lock' });
+  const inbox = [];
+  port.onMessage.addListener((m) => inbox.push(m));
+  return {
+    port,
+    inbox,
+    send(type, fields = {}) { port.postMessage({ type, ...fields }); },
+    of(type) { return inbox.filter((m) => m.type === type); },
+    grantFor(reqId) { return inbox.find((m) => m.type === 'grant' && m.reqId === reqId) || null; },
+    denyFor(reqId) { return inbox.find((m) => m.type === 'deny' && m.reqId === reqId) || null; },
+  };
+}
+
+async function hello(ctxId) {
+  const p = openPort(ctxId);
+  p.send('hello', { pageId: ctxId, unsettled: false, unsettledGrant: null });
+  await world.clock.flush();
+  return p;
+}
+
+function request(p, reqId, lock, holderId) {
+  p.send('request', { reqId, lock, holderId, waitTimeout: 50000 });
+}
+
+function debugState() {
+  return world.backgroundContext.lithiumLockBroker.debugState();
+}
+
+describe('background lock broker: protocol, FIFO and lock order', () => {
+  it('grants each lock FIFO across ports', async () => {
+    startWorld();
+    const a = await hello('page-a');
+    const b = await hello('page-b');
+    const c = await hello('page-c');
+    request(a, 'a1', 'data', 'ha');
+    await world.clock.flush();
+    request(b, 'b1', 'data', 'hb');
+    await world.clock.flush();
+    request(c, 'c1', 'data', 'hc');
+    await world.clock.flush();
+
+    expect(a.grantFor('a1')).not.toBeNull();
+    expect(b.grantFor('b1')).toBeNull();
+    expect(c.grantFor('c1')).toBeNull();
+    expect(debugState().queues.data).toEqual(['b1', 'c1']);
+
+    a.send('release', { grantId: a.grantFor('a1').grantId });
+    await world.clock.flush();
+    expect(b.grantFor('b1')).not.toBeNull();
+    expect(c.grantFor('c1')).toBeNull();
+
+    b.send('release', { grantId: b.grantFor('b1').grantId });
+    await world.clock.flush();
+    expect(c.grantFor('c1')).not.toBeNull();
+
+    // The sync lock has its own queue: held data does not block another holder's sync request.
+    request(a, 'a2', 'sync', 'ha2');
+    await world.clock.flush();
+    expect(a.grantFor('a2')).not.toBeNull();
+  });
+
+  it('release hands the lock to the next waiter', async () => {
+    startWorld();
+    const a = await hello('page-a');
+    const b = await hello('page-b');
+    request(a, 'a1', 'sync', 'ha');
+    await world.clock.flush();
+    request(b, 'b1', 'sync', 'hb');
+    await world.clock.flush();
+    const grantA = a.grantFor('a1');
+    expect(debugState().holders.sync).toBe(grantA.grantId);
+    expect(b.grantFor('b1')).toBeNull();
+
+    a.send('release', { grantId: grantA.grantId });
+    await world.clock.flush();
+    const grantB = b.grantFor('b1');
+    expect(grantB).not.toBeNull();
+    expect(debugState().holders.sync).toBe(grantB.grantId);
+    expect(debugState().queues.sync).toEqual([]);
+
+    // A second release of the same grant (or an unknown grant) changes nothing.
+    a.send('release', { grantId: grantA.grantId });
+    a.send('release', { grantId: 'nope:1' });
+    await world.clock.flush();
+    expect(debugState().holders.sync).toBe(grantB.grantId);
+  });
+
+  it('cancel removes a queued request', async () => {
+    startWorld();
+    const a = await hello('page-a');
+    const b = await hello('page-b');
+    const c = await hello('page-c');
+    request(a, 'a1', 'data', 'ha');
+    request(b, 'b1', 'data', 'hb');
+    request(c, 'c1', 'data', 'hc');
+    await world.clock.flush();
+    expect(debugState().queues.data).toEqual(['b1', 'c1']);
+
+    b.send('cancel', { reqId: 'b1' });
+    await world.clock.flush();
+    expect(debugState().queues.data).toEqual(['c1']);
+
+    a.send('release', { grantId: a.grantFor('a1').grantId });
+    await world.clock.flush();
+    expect(b.grantFor('b1')).toBeNull();
+    expect(c.grantFor('c1')).not.toBeNull();
+  });
+
+  it('unknown cancel is ignored', async () => {
+    startWorld();
+    const a = await hello('page-a');
+    const b = await hello('page-b');
+    request(a, 'a1', 'data', 'ha');
+    request(b, 'b1', 'data', 'hb');
+    await world.clock.flush();
+
+    b.send('cancel', { reqId: 'never-sent' });
+    // Another port cannot cancel b's request by guessing its reqId.
+    a.send('cancel', { reqId: 'b1' });
+    // Cancelling a request that was already granted does not release the grant.
+    a.send('cancel', { reqId: 'a1' });
+    await world.clock.flush();
+
+    expect(debugState().queues.data).toEqual(['b1']);
+    expect(debugState().holders.data).toBe(a.grantFor('a1').grantId);
+    expect(b.of('deny')).toEqual([]);
+  });
+
+  it('same holderId requesting sync while holding data is denied with order', async () => {
+    startWorld();
+    const a = await hello('page-a');
+    request(a, 'a1', 'data', 'h1');
+    await world.clock.flush();
+    expect(a.grantFor('a1')).not.toBeNull();
+
+    request(a, 'a2', 'sync', 'h1');
+    await world.clock.flush();
+    expect(a.denyFor('a2')).toEqual({ type: 'deny', reqId: 'a2', reason: 'order' });
+    expect(a.grantFor('a2')).toBeNull();
+    expect(debugState().queues.sync).toEqual([]);
+    expect(debugState().holders.sync).toBeNull();
+
+    // The allowed order (sync, then data) is granted.
+    request(a, 'a3', 'sync', 'h2');
+    await world.clock.flush();
+    request(a, 'a4', 'data', 'h2');
+    await world.clock.flush();
+    expect(a.grantFor('a3')).not.toBeNull();
+    expect(a.denyFor('a4')).toBeNull();
+    expect(debugState().queues.data).toEqual(['a4']);
+  });
+
+  it('same holderId re-requesting a held lock is denied with order', async () => {
+    startWorld();
+    const a = await hello('page-a');
+    request(a, 'a1', 'data', 'h1');
+    request(a, 's1', 'sync', 'h2');
+    await world.clock.flush();
+
+    request(a, 'a2', 'data', 'h1');
+    request(a, 's2', 'sync', 'h2');
+    await world.clock.flush();
+    expect(a.denyFor('a2')).toEqual({ type: 'deny', reqId: 'a2', reason: 'order' });
+    expect(a.denyFor('s2')).toEqual({ type: 'deny', reqId: 's2', reason: 'order' });
+    expect(debugState().queues).toEqual({ data: [], sync: [] });
+
+    // After the release the same holderId may take the lock again.
+    a.send('release', { grantId: a.grantFor('a1').grantId });
+    await world.clock.flush();
+    request(a, 'a3', 'data', 'h1');
+    await world.clock.flush();
+    expect(a.grantFor('a3')).not.toBeNull();
+  });
+
+  it("same holderId on a new port before the old port's disconnect is not denied", async () => {
+    startWorld();
+    const old = await hello('page-a');
+    request(old, 'r1', 'data', 'h1');
+    await world.clock.flush();
+    expect(old.grantFor('r1')).not.toBeNull();
+
+    // The page reconnects; its old port's disconnect reaches the background only later.
+    world.runtime.delayDisconnect('page-a', 1000);
+    old.port.disconnect();
+    const fresh = await hello('page-a');
+    request(fresh, 'r2', 'data', 'h1');
+    request(fresh, 'r3', 'sync', 'h1');
+    await world.clock.flush();
+    expect(fresh.denyFor('r2')).toBeNull();
+    expect(fresh.denyFor('r3')).toBeNull();
+    expect(debugState().queues.data).toEqual(['r2']);
+    expect(fresh.grantFor('r3')).not.toBeNull();
+
+    await world.clock.advance(1000);
+    await world.clock.flush();
+    expect(fresh.grantFor('r2')).not.toBeNull();
+  });
+
+  it('different holderIds on one page get data and sync concurrently', async () => {
+    startWorld();
+    const a = await hello('page-a');
+    request(a, 'r1', 'data', 'edit-1');
+    request(a, 'r2', 'sync', 'sync-1');
+    await world.clock.flush();
+    const data = a.grantFor('r1');
+    const sync = a.grantFor('r2');
+    expect(data).not.toBeNull();
+    expect(sync).not.toBeNull();
+    expect(data.grantId).not.toBe(sync.grantId);
+    expect(a.of('deny')).toEqual([]);
+    expect(debugState().holders).toEqual({ data: data.grantId, sync: sync.grantId });
+  });
+
+  it('ack lists every valid grant of the port, empty while only queued', async () => {
+    startWorld();
+    const a = await hello('page-a');
+    const b = await hello('page-b');
+    request(a, 'r1', 'data', 'h1');
+    request(a, 'r2', 'sync', 'h2');
+    request(b, 'q1', 'data', 'hb');
+    await world.clock.flush();
+    const ids = [a.grantFor('r1').grantId, a.grantFor('r2').grantId];
+
+    // The page lists only one grant: the ack still carries all of the port's valid grants.
+    a.send('heartbeat', { hbId: 1, grantIds: [ids[0]] });
+    b.send('heartbeat', { hbId: 7, grantIds: [] });
+    await world.clock.flush();
+    const ackA = a.of('ack').at(-1);
+    expect(ackA.hbId).toBe(1);
+    expect(ackA.instanceId).toBe(debugState().instanceId);
+    expect([...ackA.validGrantIds].sort()).toEqual([...ids].sort());
+    expect(b.of('ack').at(-1)).toEqual({ type: 'ack', hbId: 7, instanceId: debugState().instanceId, validGrantIds: [] });
+
+    a.send('release', { grantId: ids[0] });
+    a.send('heartbeat', { hbId: 2, grantIds: [ids[1]] });
+    await world.clock.flush();
+    expect(a.of('ack').at(-1).validGrantIds).toEqual([ids[1]]);
+  });
+
+  it("disconnect drops the port's queued requests", async () => {
+    startWorld();
+    const a = await hello('page-a');
+    const b = await hello('page-b');
+    const c = await hello('page-c');
+    request(a, 'a1', 'data', 'ha');
+    request(b, 'b1', 'data', 'hb');
+    request(b, 'b2', 'sync', 'hb2');
+    request(c, 'c1', 'data', 'hc');
+    await world.clock.flush();
+    expect(b.grantFor('b2')).not.toBeNull();
+    expect(debugState().queues.data).toEqual(['b1', 'c1']);
+
+    b.port.disconnect();
+    await world.clock.flush();
+    expect(debugState().queues.data).toEqual(['c1']);
+    expect(debugState().holders.sync).toBeNull();
+
+    a.send('release', { grantId: a.grantFor('a1').grantId });
+    await world.clock.flush();
+    expect(c.grantFor('c1')).not.toBeNull();
+  });
+
+  it('each instance has a fresh instanceId and grantIds embed it', async () => {
+    startWorld();
+    const a = await hello('page-a');
+    const first = a.of('welcome')[0].instanceId;
+    expect(typeof first).toBe('string');
+    expect(first.length).toBeGreaterThan(0);
+    request(a, 'r1', 'data', 'h1');
+    request(a, 'r2', 'sync', 'h2');
+    await world.clock.flush();
+    const g1 = a.grantFor('r1');
+    const g2 = a.grantFor('r2');
+    expect(g1.instanceId).toBe(first);
+    expect(g1.grantId.startsWith(`${first}:`)).toBe(true);
+    expect(g2.grantId.startsWith(`${first}:`)).toBe(true);
+    expect(g1.grantId).not.toBe(g2.grantId);
+
+    world.killBackground();
+    world.startBackground();
+    const b = await hello('page-b');
+    const second = b.of('welcome')[0].instanceId;
+    expect(second).not.toBe(first);
+    request(b, 'r1', 'data', 'h1');
+    await world.clock.flush();
+    expect(b.grantFor('r1').instanceId).toBe(second);
+    expect(b.grantFor('r1').grantId.startsWith(`${second}:`)).toBe(true);
+  });
+
+  // F18: MV3 only wakes a service worker for events whose listeners were registered synchronously in
+  // the first run of the script; requests arriving before lithium_lock_state is read only queue.
+  it('onConnect is registered synchronously before the session read resolves', async () => {
+    world = createWorld({ seed: 'broker' });
+    const shim = `
+      globalThis.__trace = [];
+      const __api = globalThis.browser ?? globalThis.chrome;
+      const __addListener = __api.runtime.onConnect.addListener;
+      __api.runtime.onConnect.addListener = (fn) => { __trace.push('onConnect.addListener'); __addListener(fn); };
+      const __get = __api.storage.session.get;
+      let __openGate;
+      const __gate = new Promise((resolve) => { __openGate = resolve; });
+      globalThis.__releaseSession = () => __openGate();
+      __api.storage.session.get = (keys) => { __trace.push('session.get'); return __gate.then(() => __get(keys)); };
+    `;
+    const source = `${shim}\n${fs.readFileSync(BACKGROUND_FILE, 'utf8')}\n;__trace.push('script-end');`;
+    const ctx = world.startBackground({ source, filename: BACKGROUND_FILE });
+    const trace = ctx.__trace;
+    expect(trace).toContain('onConnect.addListener');
+    expect(trace.indexOf('onConnect.addListener')).toBeLessThan(trace.indexOf('script-end'));
+    expect(trace.indexOf('onConnect.addListener')).toBeLessThan(trace.indexOf('session.get'));
+
+    // While the read is pending, the connection is served but requests only queue.
+    const a = await hello('page-a');
+    expect(a.of('welcome')).toHaveLength(1);
+    request(a, 'r1', 'data', 'h1');
+    request(a, 'r2', 'sync', 'h2');
+    await world.clock.flush();
+    expect(a.of('grant')).toEqual([]);
+    expect(debugState().queues).toEqual({ data: ['r1'], sync: ['r2'] });
+
+    ctx.__releaseSession();
+    await world.clock.flush();
+    expect(a.grantFor('r1')).not.toBeNull();
+    expect(a.grantFor('r2')).not.toBeNull();
+  });
+});
