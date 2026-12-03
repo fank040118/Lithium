@@ -186,6 +186,38 @@ describe("resolve('continue') against the locked re-read", () => {
   });
 });
 
+describe('a write whose grant is lost after the issue (Task 8 review Minor 2)', () => {
+  // The grant is lost while the set is in flight; `after` runs once it landed (another page).
+  const loseGrant = (after) => ({
+    failures: {
+      set: async (obj, real) => {
+        for (const g of h.client.grants()) h.client.forceInvalidate(g.grantId);
+        await real(obj);
+        if (after) await after(obj);
+      },
+    },
+  });
+
+  it('resolve is ok when the re-read shows the consent, write-failed when it does not', async () => {
+    let store = await loaded(withPending(), loseGrant());
+    expect(await store.quarantine.resolve('continue')).toBe('ok');
+    expect(store.status().quarantined).toBe(false);
+    store = await loaded(withPending(), loseGrant(() => { h.cs._data.lithium_quarantine = pending({ at: 9 }); }));
+    expect(await store.quarantine.resolve('continue')).toBe('write-failed');
+    expect(store.status().quarantined).toBe(true);
+  });
+
+  it('backupCloudRaw is ok when the re-read shows the backup, write-failed when it does not', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(NOW);
+    let store = await loaded({ lithium_data: record() }, loseGrant());
+    expect(await store.quarantine.backupCloudRaw({ a: 1 })).toEqual({ status: 'ok', backupKey: `lithium_backup_${NOW}` });
+    store = await loaded({ lithium_data: record() }, loseGrant((obj) => {
+      for (const key of Object.keys(obj)) h.cs._data[key] = { other: true };
+    }));
+    expect(await store.quarantine.backupCloudRaw({ a: 1 })).toEqual({ status: 'write-failed' });
+  });
+});
+
 describe('records without a backup (spec §17 row 29; Task 7 hand-off)', () => {
   it('non-object quarantine record can be resolved with continue', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(NOW);

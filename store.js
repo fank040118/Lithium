@@ -339,8 +339,10 @@
       if (!status().canWrite) return { status: 'read-only' };
       const out = await withWriteLock({ syncGrant }, async (grant, area) => {
         const { key } = await allocBackupKeyLocked(area);
-        const w = await writeLocked(chainGrants(grant, syncGrant), () => area.set({ [key]: raw === undefined ? null : raw }));
-        return w === 'ok' || w === 'uncertain' ? { status: 'ok', backupKey: key } : writeStatus(w);
+        const value = raw === undefined ? null : raw;
+        const w = await settleUncertain(
+          await writeLocked(chainGrants(grant, syncGrant), () => area.set({ [key]: value })), area, { [key]: value });
+        return w === 'ok' ? { status: 'ok', backupKey: key } : writeStatus(w);
       });
       return out.status === 'ok' ? { status: 'ok', backupKey: out.backupKey } : { status: quarantineStatus(out) };
     },
@@ -373,8 +375,9 @@
       rawHash = await rawHashOf(stored[record.backupKey]);
     }
     const next = { ...record, consent: { at: Date.now(), rawHash } };
-    const w = await writeLocked([grant], () => area.set({ [KEYS.quarantine]: next }));
-    if (w !== 'ok' && w !== 'uncertain') return { ...writeStatus(w), events };
+    const w = await settleUncertain(
+      await writeLocked([grant], () => area.set({ [KEYS.quarantine]: next })), area, { [KEYS.quarantine]: next });
+    if (w !== 'ok') return { ...writeStatus(w), events };
     return { status: 'ok', events: [...events, ...adoptQuarantineRead(parseQuarantine(next))] };
   }
 
@@ -1045,8 +1048,11 @@
 
   // The frame. `body(grant, area)` resolves an internal result { status, ..., events? }; anything
   // it throws is write-failed. `gated` false (prefs.set): an in-lock initialization ending
-  // read-only does not stop the body (review #3 m3). A lost grant is given back only once its
-  // writes settled (rule 2) before this resolves, so a caller may redo right away.
+  // read-only does not stop the body (review #3 m3). A gated entry whose in-lock initialization
+  // did not complete (pendingInit still set: the grant was lost before its write was issued) is
+  // lock-lost without running the body, so commit / rebuild redo instead of finding no record
+  // (Task 8 review I1). A lost grant is given back only once its writes settled (rule 2) before
+  // this resolves, so a caller may redo right away.
   async function withWriteLock({ syncGrant = null, gated = true }, body) {
     const got = await acquireForWrite(syncGrant);
     if (!got.grant) return got;
@@ -1055,7 +1061,9 @@
     let out;
     try {
       initEvents = await ensureInitializedLocked(grant);
-      out = gated && !status().canWrite ? readOnlyResult() : await body(grant, getArea());
+      if (gated && !status().canWrite) out = readOnlyResult();
+      else if (gated && state.pendingInit !== null) out = { status: 'lock-lost' };
+      else out = await body(grant, getArea());
     } catch (err) {
       console.error('[Lithium] Store write failed unexpectedly:', err);
       out = { status: 'write-failed' };
@@ -1092,6 +1100,29 @@
     return grants.every((g) => g.isValid()) ? 'ok' : 'uncertain';
   }
 
+  // After an 'uncertain' write (issued and resolved, grant lost meanwhile): does a re-read show
+  // what was written? `expected` maps key -> value, undefined meaning removed. Same rule as
+  // updateSync; a failed re-read counts as not shown.
+  async function shownByReread(area, expected) {
+    const N = LithiumNormalize;
+    try {
+      const read = (await area.get(Object.keys(expected))) || {};
+      return Object.entries(expected).every(([key, value]) => (value === undefined
+        ? read[key] === undefined
+        : N.canonicalJson(read[key]) === N.canonicalJson(value)));
+    } catch (err) {
+      console.warn('[Lithium] Failed to re-read after a lost grant:', err);
+      return false;
+    }
+  }
+
+  // 'ok', or for 'uncertain' 'ok' only when a re-read shows the write, else 'write-failed' (these
+  // entries have no write-unknown status); any other result unchanged.
+  async function settleUncertain(w, area, expected) {
+    if (w !== 'uncertain') return w;
+    return (await shownByReread(area, expected)) ? 'ok' : 'write-failed';
+  }
+
   function writeStatus(w) {
     return w === 'read-only' ? readOnlyResult() : { status: w };
   }
@@ -1100,11 +1131,13 @@
     return { type: 'data', source: 'self', kind, cid: record.cid };
   }
 
-  // A written record becomes the snapshot, unless the store turned read-only meanwhile.
-  function adoptWritten(record) {
-    if (state.readOnly) return;
+  // A written record becomes the snapshot, unless the store turned read-only meanwhile; then
+  // no data event is dispatched either (nothing the page could apply changed).
+  function adoptWritten(record, kind) {
+    if (state.readOnly) return [];
     state.record = record;
     state.snapshot = freezeSnapshot(record.fields, record);
+    return [dataSelfEvent(record, kind)];
   }
 
   // A locked (or refreshed) re-read of lithium_quarantine; the event when the view changed.
@@ -1123,8 +1156,7 @@
     const w = await writeLocked(grants, () => area.set(set));
     if (w === 'uncertain') return { status: 'uncertain', record, kind, onWritten };
     if (w !== 'ok') return writeStatus(w);
-    adoptWritten(record);
-    return { status: 'ok', cid: record.cid, rev: record.rev, events: [dataSelfEvent(record, kind), ...onWritten()] };
+    return { status: 'ok', cid: record.cid, rev: record.rev, events: [...adoptWritten(record, kind), ...onWritten()] };
   }
 
   // Re-reads lithium_data and lithium_quarantine without the lock and adopts them (D9: the result
@@ -1168,7 +1200,8 @@
     else if (forkedCids.has(record.cid)) result = { status: 'write-unknown', forked: true, ...ids };
     else if (current && current.inc === record.inc && current.rev >= record.rev + current.anc.length) result = { status: 'ok', ...ids };
     else result = { status: 'write-unknown', ...ids };
-    if (result.status === 'ok') events = [...events, dataSelfEvent(record, kind), ...onWritten()];
+    // The refresh already adopted the current record; the self event only while writable.
+    if (result.status === 'ok' && !state.readOnly) events = [...events, dataSelfEvent(record, kind), ...onWritten()];
     emitAll(events);
     return result;
   }
@@ -1447,14 +1480,15 @@
       }
       if (Object.keys(writes).length === 0 && !removeWallpaper) return 'ok';
       const out = await withWriteLock({ gated: false }, async (grant, area) => {
-        const steps = [];
-        if (Object.keys(writes).length > 0) steps.push(() => area.set(writes));
-        if (removeWallpaper) steps.push(() => area.remove(WALLPAPER_KEY));
-        for (const step of steps) {
-          const w = await writeLocked([grant], step, { gated: false });
-          if (w !== 'ok' && w !== 'uncertain') return { status: w };
-        }
-        return { status: 'ok' };
+        // The set and the removal touch disjoint keys and are issued together under one lease
+        // check, so a lost grant cannot split them (Task 8 review Minor 3).
+        const ops = [];
+        if (Object.keys(writes).length > 0) ops.push(() => area.set(writes));
+        if (removeWallpaper) ops.push(() => area.remove(WALLPAPER_KEY));
+        const expected = { ...writes, ...(removeWallpaper ? { [WALLPAPER_KEY]: undefined } : {}) };
+        const w = await settleUncertain(
+          await writeLocked([grant], () => Promise.all(ops.map((op) => op())), { gated: false }), area, expected);
+        return { status: w };
       });
       return out.status === 'aborted' ? 'lock-unavailable' : out.status;
     },

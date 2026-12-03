@@ -156,6 +156,18 @@ describe('commit results (§10.3 "commit 返回值")', () => {
   });
 });
 
+describe('a write landing after the store turned read-only (Task 8 review Minor 5)', () => {
+  it('adopts nothing and dispatches no data event', async () => {
+    const store = await loaded(undefined, {
+      failures: { set: async (obj, real) => { await real(obj); store.failClosed(); } },
+    });
+    h.events.length = 0;
+    expect(await store.commit(addItem('l2'))).toMatchObject({ status: 'ok' });
+    expect(h.events.filter((e) => e.type === 'data')).toEqual([]);
+    expect(store.snapshot().fields).toBeNull();
+  });
+});
+
 describe('commit over a record it cannot chain on (review I3)', () => {
   it.each([
     ['deleted', undefined, 'record-invalid'],
@@ -420,6 +432,23 @@ describe('status and lock discipline', () => {
     other.release();
   });
 
+  it('prefs.set after a lost grant: ok only when a re-read shows the write (review Minor 2, 3)', async () => {
+    let clobber = false;
+    const store = await loaded(undefined, {
+      failures: {
+        set: async (obj, real) => {
+          for (const g of h.client.grants()) h.client.forceInvalidate(g.grantId);
+          await real(obj);
+          if (clobber) await real({ startpage_wallpaper_blur: 19 }); // another page wrote after us
+        },
+      },
+    });
+    expect(await store.prefs.set({ blur: 4, wallpaper: null })).toBe('ok'); // set and removal both issued
+    expect(h.removeSpy).toHaveBeenCalledWith('startpage_wallpaper');
+    clobber = true;
+    expect(await store.prefs.set({ blur: 5 })).toBe('write-failed');
+  });
+
   it('prefs.set works on a read-failed page (P-L3)', async () => {
     h = bootV2({ startpage_wallpaper_blur: 2 }, {
       failures: { get: (keys, real) => (keys.includes('lithium_data') ? Promise.reject(new Error('boom')) : real(keys)) },
@@ -488,6 +517,8 @@ describe('writes during a pending initialization (review B1; review #2 I1, #3 I1
     ['replace', (store) => store.replace({ ...defaults() }, { expectedCid: 'not-the-migrated-cid', sync: (v) => v }), { status: 'local-changed' }],
     ['updateSync', (store) => store.updateSync((v) => ({ ...v, baseUid: 'u1' })), { status: 'ok' }],
     ['prefs.set', (store) => store.prefs.set({ blur: 3 }), 'ok'],
+    ['quarantine.resolve', (store) => store.quarantine.resolve('continue'), 'ok'],
+    ['backupCloudRaw', (store) => store.quarantine.backupCloudRaw({ a: 1 }), { status: 'ok' }],
   ])('%s during pendingInit initializes first under the same lock', async (_name, call, expected) => {
     const store = await bootBusy({ startpage_items: [link()] });
     const result = await settle(call(store));
@@ -538,6 +569,43 @@ describe('writes during a pending initialization (review B1; review #2 I1, #3 I1
     expect(stored().fields.items.map((i) => i.id)).toEqual(['l1', 'l2']);
     expect(h.client.grants()).toEqual([]); // the retry released at once
     expect(store.status()).toMatchObject({ load: 'ok', pendingInit: null });
+  });
+
+  // Task 8 review I1: the in-lock initialization's write is refused (grant lost before the issue).
+  function loseGrantOnLockedInitRead(times) {
+    let left = times;
+    return {
+      failures: {
+        get: async (keys, real) => {
+          const out = await real(keys);
+          if (left > 0 && keys.includes('lithium_migration') && h.client.grants().some((g) => g.holderId !== 'other-page')) {
+            left -= 1;
+            for (const g of h.client.grants()) h.client.forceInvalidate(g.grantId);
+          }
+          return out;
+        },
+      },
+    };
+  }
+
+  it('commit whose in-lock initialization loses the grant redoes instead of aborting', async () => {
+    const store = await bootBusy({ startpage_items: [link()] }, loseGrantOnLockedInitRead(1));
+    const result = await settle(store.commit(addItem('l2')));
+    expect(result).toMatchObject({ status: 'ok' });
+    expect(h.acquires).toHaveLength(2); // the redo, with a fresh holderId
+    expect(h.acquires[0].holderId).not.toBe(h.acquires[1].holderId);
+    expect(stored().fields.items.map((i) => i.id)).toEqual(['l1', 'l2']);
+    expect(store.status()).toMatchObject({ load: 'ok', pendingInit: null });
+  });
+
+  it.each([
+    ['replace', (store) => store.replace({ ...defaults() }, { expectedCid: 'x', sync: (v) => v })],
+    ['updateSync', (store) => store.updateSync((v) => v)],
+  ])('%s whose in-lock initialization loses the grant returns lock-lost without writing', async (_n, call) => {
+    const store = await bootBusy({ startpage_items: [link()] }, loseGrantOnLockedInitRead(1));
+    expect(await settle(call(store))).toEqual({ status: 'lock-lost' });
+    expect(h.writes()).toBe(0);
+    expect(store.status()).toMatchObject({ load: 'initializing', pendingInit: 'migration' });
   });
 
   it('write whose in-lock initialization ends read-failed returns read-only', async () => {
