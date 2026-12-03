@@ -1611,13 +1611,13 @@ async function _uploadTask(ctx, { manual }) {
 
 // D7 / review B2: a dirty record that does not descend from the synced one, or
 // any upload after a fork event (D29), is compared with the cloud before a PATCH.
-// After an upload task's internal pull: the record the pull itself judged
-// (ctx.judgedCid, set by _pullCore, never a snapshot read afterwards, R-T13e). Only
-// a cloud-empty result makes that record importable as it is: there is nothing
-// in the cloud a non-descendant could overwrite. Every other judged record is a
-// landed one, which descends from the synced cid by construction.
+// After an upload task's internal pull (ruling R-T13e): only a cloud-empty
+// result makes a record importable as it is (there is nothing in the cloud a
+// non-descendant could overwrite), and only the one that pull saw the empty
+// cloud for (ctx.emptyCloudCid, set by _pullCore itself, never a snapshot read
+// afterwards). Any other record must descend from the synced cid.
 function _noteJudged(ctx, pull) {
-  ctx.importCid = pull && pull.outcome === 'cloud-empty' ? ctx.judgedCid : null;
+  ctx.importCid = pull && pull.outcome === 'cloud-empty' ? ctx.emptyCloudCid : null;
 }
 
 // A pull compared a snapshot taken when _forkSeq was `seq`: forks up to then are covered.
@@ -1881,10 +1881,9 @@ function syncToCloud(options = {}) {
 async function _pullCore(ctx, {
   mode, trigger, compareWhenClean = false, reuseStorageRead = false, expectedLocal = null, relanded = false,
 }) {
-  // ctx.judgedCid (ruling R-T13e): set by this pull to the record it compared
-  // and landed / adopted, or saw an empty cloud for; null otherwise. Read by the
-  // calling upload task (_noteJudged), never derived from a later snapshot.
-  ctx.judgedCid = null;
+  // ctx.emptyCloudCid (ruling R-T13e): the record this pull saw an empty cloud
+  // for (cloudEmpty); null otherwise. The upload task's import candidate.
+  ctx.emptyCloudCid = null;
   const sessionChanged = () => {
     _syncState = 'idle';
     _updateSyncUI();
@@ -1929,7 +1928,7 @@ async function _pullCore(ctx, {
   // baseline, so subsequent automatic uploads are allowed again. A 404
   // (Absent) and an existing document without fields (Known) are distinct
   // baselines (I2).
-  // judgedCid: the record on display when the empty cloud was seen (an upload
+  // emptyCloudCid: the record on display when the empty cloud was seen (an upload
   // task may import exactly that one); a fork seen by then is covered too, as
   // there is nothing in the cloud to overwrite (ruling R-T13e).
   const cloudEmpty = async (baseline, cloud) => {
@@ -1940,7 +1939,7 @@ async function _pullCore(ctx, {
     if (!(await _adoptCloudVersion(ctx, baseline))) return sessionChanged();
     _clearConflictPending();
     _noteForkCompared(forkSeq);
-    ctx.judgedCid = judged && typeof judged.cid === 'string' ? judged.cid : null;
+    ctx.emptyCloudCid = judged && typeof judged.cid === 'string' ? judged.cid : null;
     return { applied: false, outcome: 'cloud-empty', cloud };
   };
 
@@ -2139,7 +2138,6 @@ async function _pullCore(ctx, {
   // been suppressed (e.g. a conflict was still pending), so re-queue here.
   if (_isDirty()) scheduleSyncToCloud();
   _afterCloudDataChanged();
-  ctx.judgedCid = result.cid;
   return { applied: true, outcome: 'applied' };
 }
 
@@ -2216,7 +2214,6 @@ async function _afterLocalChanged(ctx, {
     _syncState = 'idle';
     _updateSyncUI(cloudTsMs);
     if (_isDirty()) scheduleSyncToCloud();
-    ctx.judgedCid = exact ? now.cid : r.cid;
     return { applied: true, outcome: 'adopted' };
   }
   if (_isDirtyAgainst(now, syncedCid)) return recordDifferent();
