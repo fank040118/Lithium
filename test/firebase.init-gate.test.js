@@ -336,3 +336,118 @@ describe('the readiness gate (S-L5, review m16)', () => {
   });
 });
 
+// Ruling R-T13f: a steady page never emits a status event, so a failed first read of the sync view
+// is retried by other means as well.
+describe('sync view read retry without a status event (R-T13f)', () => {
+  async function bootFailingOnce() {
+    installUiMocks();
+    const booted = await boot();
+    mountAuthDom();
+    installFbInitEventTracking();
+    window.showSigninNotice = vi.fn();
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const real = booted.store.readSyncView;
+    let failures = 1;
+    booted.store.readSyncView = async () => {
+      if (failures > 0) {
+        failures -= 1;
+        throw new Error('read failed');
+      }
+      return real();
+    };
+    return booted;
+  }
+
+  it('a steady ok page whose first read failed recovers auto sync on the backoff timer', async () => {
+    vi.useFakeTimers();
+    const { fb, net } = await bootFailingOnce();
+    net.doc = cloudDoc(fb, fields([canonLink('cloud')]));
+
+    await fb.fbInit();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(net.log).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(2000);
+    for (let i = 0; i < 10; i += 1) await vi.advanceTimersByTimeAsync(0);
+    expect(net.log).toEqual(['GET']); // the startup pull it held back
+  });
+
+  it('a deferred data event retries the read and then judges the edit', async () => {
+    const { fb, store } = await bootFailingOnce();
+    const schedule = vi.fn();
+    await fb.fbInit();
+    globalThis.scheduleSyncToCloud = schedule;
+
+    globalThis.items = [canonLink('edit')];
+    store.emit({ type: 'data', source: 'self', kind: 'edit', cid: 'x' });
+    await settle();
+
+    expect(schedule).toHaveBeenCalled();
+  });
+
+  it('a manual pull retries the read and runs when it succeeds', async () => {
+    const { fb, net } = await bootFailingOnce();
+    const { showToast } = installUiMocks();
+    await fb.fbInit();
+    net.log.length = 0;
+    net.doc = cloudDoc(fb, fields([canonLink('cloud')]));
+
+    await fb._handleSyncBtn('download');
+
+    expect(net.log[0]).toBe('GET');
+    expect(showToast).not.toHaveBeenCalledWith('toast.syncStorageUnavailable', 'error');
+  });
+});
+
+// Ruling R-T13g: the startup pull of a page read-only at fbInit runs once the store recovers.
+describe('a read-only page at fbInit (R-T13g)', () => {
+  it('records the startup pull and runs it once the store recovers to writable', async () => {
+    installUiMocks();
+    const { fb, net, store } = await boot({
+      status: { load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', canWrite: false },
+    });
+    mountAuthDom();
+    installFbInitEventTracking();
+    window.showSigninNotice = vi.fn();
+
+    await fb.fbInit();
+    await settle();
+    expect(net.log).toEqual([]);
+
+    store.setStatus(DONE);
+    store.emit({ type: 'status' });
+    await settle();
+    expect(net.log).toEqual(['GET']);
+  });
+});
+
+// Review 13b Minor 4: the pending pull consumed after a REAL initialization completes.
+describe('the pending pull after a real lock-timeout initialization', () => {
+  it('runs once after the store\'s retry completes the initialization', async () => {
+    vi.useFakeTimers();
+    const fb = loadFirebaseModule();
+    const net = cloud();
+    const { storage } = await setupSignedInFirebase(fb, { store: false, extraRoutes: net.routes });
+    storage._data.startpage_items = [canonLink('legacy')];
+    const lockClient = createInProcessLockClient({ setTimeout: realSetTimeout, clearTimeout: realClearTimeout, waitTimeout: 30 });
+    const held = await lockClient.acquire('data', { holderId: 'other-page' });
+    const store = loadStoreModule({ storage: storage.storage, lockClient });
+    await store.load();
+    expect(store.status().pendingInit).toBe('migration');
+    await fb._loadCloudBaseline();
+    fb._subscribeStore();
+    net.doc = cloudDoc(fb, fields([canonLink('cloud')]));
+
+    await fb._pullAfterSignIn({ trigger: 'startup' });
+    expect(net.log).toEqual([]);
+
+    held.release();
+    await vi.advanceTimersByTimeAsync(1000); // the store's first init retry (RECONNECT_BACKOFF_MS[0])
+    for (let i = 0; i < 200 && net.log.length === 0; i += 1) {
+      await new Promise((resolve) => { realSetTimeout(resolve, 2); });
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    expect(store.status().pendingInit).toBeNull();
+    expect(net.log).toEqual(['GET']);
+  });
+});

@@ -524,46 +524,91 @@ function _adoptSyncView(view, epoch = _authEpoch) {
 }
 
 // The store's sync view (stage 2 ruling F8): the baseline, the baseline
-// account and the synced cid, read fresh. Resolves the view, or null when
-// there is no store or the read failed.
-async function _readSyncView() {
+// account and the synced cid, read fresh. Resolves { ok: true, view },
+// { ok: false } when the read failed, or { ok: true, view: null } without a
+// store (unit tests of firebase.js alone).
+async function _readSyncViewResult() {
   const store = globalThis.LithiumStore;
-  if (!store || typeof store.readSyncView !== 'function') return null;
+  if (!store || typeof store.readSyncView !== 'function') return { ok: true, view: null };
   try {
-    return (await store.readSyncView()).view;
-  } catch {
-    return null;
+    return { ok: true, view: (await store.readSyncView()).view };
+  } catch (err) {
+    return { ok: false, err };
   }
+}
+
+// The view, or null (no store, or the read failed: callers keep what they had).
+async function _readSyncView() {
+  const r = await _readSyncViewResult();
+  return r.ok ? r.view : null;
 }
 
 // fbInit's baseline load, through the store's sync view (ruling F8).
 // Readiness gate (S-L5, review m16): until this read succeeds no sync task
 // runs (_dequeueGuard: storage-unavailable) and the store's data / sync events
-// are only noted (_rejudgeAfterReady), then judged once here. A read that
-// throws leaves the page not ready; the store's next status event retries it
-// (_afterStoreStatus). Without a store (unit tests of firebase.js alone) the
-// page is ready with the in-memory defaults.
+// are only noted (_rejudgeAfterReady), then judged once it does. A read that
+// throws leaves the page not ready; it is retried (ruling R-T13f) on the
+// store's next status event, on a deferred data / sync event, before a manual
+// sync or pull, and on a bounded backoff timer (_ensureSyncViewReady). Without
+// a store the page is ready with the in-memory defaults.
 async function _loadCloudBaseline() {
-  const store = globalThis.LithiumStore;
-  if (!store || typeof store.readSyncView !== 'function') {
-    _syncViewReady = true;
-    return _cloudBaseline;
-  }
-  let view;
-  try {
-    view = (await store.readSyncView()).view;
-  } catch (err) {
-    console.warn('[firebase] the sync view could not be read; sync waits for the store:', err);
+  const r = await _readSyncViewResult();
+  if (!r.ok) {
+    console.warn('[firebase] the sync view could not be read; sync waits for it:', r.err);
     _syncViewReady = false;
+    _armSyncViewRetry();
     return _cloudBaseline;
   }
-  _adoptSyncView(view);
+  if (r.view) _adoptSyncView(r.view);
   _syncViewReady = true;
+  _clearSyncViewRetry();
   if (_rejudgeAfterReady) {
     _rejudgeAfterReady = false;
     if (_isDirty()) scheduleSyncToCloud();
   }
   return _cloudBaseline;
+}
+
+// Single-flight retry of a failed sync view read (rulings R-T13f): resolves
+// true once ready. A success runs what the gate held back (_afterSyncReady).
+let _syncViewReading = null;
+
+function _ensureSyncViewReady() {
+  if (_syncViewReady) return Promise.resolve(true);
+  if (!_syncViewReading) {
+    _syncViewReading = _loadCloudBaseline()
+      .then(() => {
+        if (_syncViewReady) _afterSyncReady();
+        return _syncViewReady;
+      })
+      .catch((err) => {
+        console.error('[firebase] sync view retry failed', err);
+        return false;
+      })
+      .finally(() => { _syncViewReading = null; });
+  }
+  return _syncViewReading;
+}
+
+// Bounded backoff for that retry: 2 s doubling to 60 s, until ready.
+const FB_SYNC_VIEW_RETRY_MS = [2000, 4000, 8000, 16000, 32000, 60000];
+let _syncViewRetryTimer = null;
+let _syncViewRetryIndex = 0;
+
+function _armSyncViewRetry() {
+  if (_syncViewRetryTimer !== null) return;
+  const ms = FB_SYNC_VIEW_RETRY_MS[Math.min(_syncViewRetryIndex, FB_SYNC_VIEW_RETRY_MS.length - 1)];
+  _syncViewRetryIndex += 1;
+  _syncViewRetryTimer = setTimeout(() => {
+    _syncViewRetryTimer = null;
+    _ensureSyncViewReady();
+  }, ms);
+}
+
+function _clearSyncViewRetry() {
+  if (_syncViewRetryTimer !== null) clearTimeout(_syncViewRetryTimer);
+  _syncViewRetryTimer = null;
+  _syncViewRetryIndex = 0;
 }
 
 // Re-reads the synced cid into memory (after a store write that set it, or a
@@ -1469,7 +1514,12 @@ async function _dequeueGuard(task, ctx) {
   if (_storeReadOnly()) return skip('storage-read-only');
   // m16: the sync view could not be read yet (fbInit's read threw): nothing
   // runs until it is (retried on the store's next status event).
-  if (!_syncViewReady) return skip('storage-unavailable');
+  if (!_syncViewReady) {
+    // Judged again once the read succeeds (review 13b m2).
+    if (task.kind === 'upload' && task.auto) _rejudgeAfterReady = true;
+    _ensureSyncViewReady();
+    return skip('storage-unavailable');
+  }
   // 3. Storage and auth, for every task: each one ends up writing keys back.
   const read = await _readSyncStorage();
   if (!ctx.alive()) return skip('session-changed');
@@ -2367,11 +2417,12 @@ function _onStoreEvent(event) {
   // _loadCloudBaseline judges once when it succeeds.
   if (!_syncViewReady && (type === 'data' || type === 'sync')) {
     _rejudgeAfterReady = true;
+    _ensureSyncViewReady(); // R-T13f: a page with no status event still retries
     return;
   }
   switch (type) {
     case 'status':
-      _afterStoreStatus();
+      _afterStoreStatus().catch((err) => console.error('[firebase] status handling failed', err));
       break;
     case 'data':
       if (event.source === 'self' && (event.kind === 'edit' || event.kind === 'rebuild') && _isDirty()) {
@@ -2506,9 +2557,15 @@ let _uploadDeferredForInit = false;
 // a sync view read that failed, then run what initialization held back.
 async function _afterStoreStatus() {
   if (!_syncViewReady) {
-    await _loadCloudBaseline();
-    if (!_syncViewReady) return;
+    await _ensureSyncViewReady(); // runs _afterSyncReady itself on success
+    return;
   }
+  _afterSyncReady();
+}
+
+// What the gates held back, once the page is ready and the store writable: the
+// pending pull, and an automatic upload skipped meanwhile.
+function _afterSyncReady() {
   _maybeRunPendingPull();
   const st = _storeStatus();
   if (_uploadDeferredForInit && !st.initializing && !st.readOnly) {
@@ -2595,6 +2652,9 @@ async function _handleSyncBtn(direction) {
   if (downloadBtn) downloadBtn.disabled = true;
 
   try {
+    // R-T13f: a page whose sync view read failed tries it again first; only a
+    // still failing read ends as the storage-unavailable toast (dequeue guard).
+    await _ensureSyncViewReady();
     if (direction === 'upload') {
       // Every outcome, the storage firewall and a pending conflict (which
       // re-surfaces the dialog) included, comes back as a skip reason.
@@ -3549,10 +3609,14 @@ async function fbInit() {
     return;
   }
 
-  // D11 / S-L6: a read-only page never syncs (reload to retry). A pending
-  // initialization is not read-only: the startup pull is recorded by
-  // _pullAfterSignIn and runs once the initialization completes (Task 13b).
-  if (!_storeInitializing() && _storeReadOnly()) return;
+  // D11 / S-L6: a read-only page never syncs. Ruling R-T13g: its startup pull
+  // is recorded and runs once the store recovers to writable (Task 9 recovery
+  // emits a status event). A pending initialization is not read-only: the
+  // startup pull is recorded by _pullAfterSignIn and runs once it completes.
+  if (!_storeInitializing() && _storeReadOnly()) {
+    _recordPendingPull('startup', false);
+    return;
+  }
 
   await _pullAfterSignIn({ trigger: 'startup' });
 }

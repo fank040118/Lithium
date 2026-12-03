@@ -386,6 +386,14 @@ describe('_handleConflictChoice', () => {
 
   afterEach(() => { delete globalThis._updateSyncUI; });
 
+  // Stage 2 Task 13b: a choice refused while the store initializes keeps the dialog with that reason.
+  it('store-initializing shows the initializing inline error and keeps the dialog', async () => {
+    const { fb } = arrange({ ok: false, code: 'store-initializing' }, { pendingAfter: true });
+    await fb._handleConflictChoice('local');
+    expect(hidden()).toBe(false);
+    expect($('sync-conflict-error').textContent).toBe('store.toast.initializing');
+  });
+
   // Addendum A row 13: the backup failure has its own message, never the read-only one.
   it('cloud-backup-missing shows the backup-failed toast, not a read-only one', async () => {
     const { fb, showToast } = arrange({ ok: false, code: 'cloud-backup-missing' }, { pendingAfter: true });
