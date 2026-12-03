@@ -41,12 +41,6 @@
       return LithiumNormalize.normalize({}, 'local').fields;
     }
 
-    // The migration level a read is at: lithium_migration.to, 0 when missing or malformed.
-    function migrationLevel(read) {
-      const m = read[KEYS.migration];
-      return m && typeof m === 'object' && Number.isSafeInteger(m.to) ? m.to : 0;
-    }
-
     // The lithium_migration value of a write that completes the level (the 'auth' row, and the
     // lossy / shell rows below the level): the original `from` is kept.
     function levelMarker(read) {
@@ -97,7 +91,7 @@
     const AUTH_WRITING_ROWS = Object.freeze(['auth', 'lossy', 'shell', 'migration']);
 
     function planLoad(read, previous = null) {
-      const auth = migrationLevel(read) < LithiumRecords.MIGRATION_LEVEL
+      const auth = LithiumRecords.migrationLevel(read) < LithiumRecords.MIGRATION_LEVEL
         ? LithiumMigrate.planAuthFromLegacy(read, { pageId: PAGE_ID, planned: previous && previous.auth })
         : null;
       const plan = classifyLoad(read, auth);

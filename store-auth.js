@@ -145,7 +145,11 @@
       if (state.pendingInit !== null) return { status: 'lock-lost' };
       const refused = refusal(signedOut);
       if (refused) return refused;
-      const read = (await area.get([KEYS.auth, KEYS.data, ...M.SYNC_VIEW_KEYS])) || {};
+      const read = (await area.get([KEYS.auth, KEYS.data, KEYS.migration, ...M.SYNC_VIEW_KEYS])) || {};
+      // Below the migration level (final review M1): the load's migration has not run on this
+      // storage (a read-failed page, or no load yet). An auth record or sync view written now would
+      // make that migration skip the v1 seeds (trusted syncedCid, baseline uid); zero writes.
+      if (R.migrationLevel(read) < R.MIGRATION_LEVEL) return readOnlyResult();
       const raw = read[KEYS.auth];
       if (R.isUnsupportedAuthRecord(raw)) return { ...readOnlyResult(), events: adopt(raw, 'refresh') };
       const prev = R.usableAuthRecord(raw);

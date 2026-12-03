@@ -258,9 +258,16 @@
     return { drop: false, action: 'refresh', source };
   }
 
+  // The migration level a read is at: lithium_migration.to, 0 when missing or malformed.
+  function migrationLevel(read) {
+    const m = read[KEYS.migration];
+    return m && typeof m === 'object' && Number.isSafeInteger(m.to) ? m.to : 0;
+  }
+
   root.LithiumRecords = Object.freeze({
     SCHEMA,
     MIGRATION_LEVEL,
+    migrationLevel,
     AUTH_SCHEMA,
     KEYS,
     KINDS,

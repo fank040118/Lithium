@@ -164,6 +164,28 @@ describe('load: the auth completion (A1-2, A0-1, D20)', () => {
     expect(h.store.readAuth().sessionId).toBe(auth.sessionId);
   });
 
+  it('the v1 seeds (trusted syncedCid, baseline uid) land in the same set as the auth completion', async () => {
+    // Trusted: edit == synced, a Known baseline, the baseline uid equal to the signed-in uid.
+    const trusted = { startpage_items: [link()], ...baselineKeys(), _fb_sync_baseline_uid: 'u1', _fb_edit_rev: 3, _fb_synced_rev: 3 };
+    h = bootV2({ ...trusted, ...legacyAuth() }, { onChanged: 'chrome' });
+    await h.store.load();
+    expect(h.setSpy).toHaveBeenCalledTimes(1);
+    let set = h.setSpy.mock.calls[0][0];
+    expect(set).toHaveProperty('lithium_auth');
+    expect(set.lithium_sync_transit).toMatchObject({ syncedCid: set.lithium_data.cid });
+    expect(h.store.snapshot().cid).toBe(set.lithium_data.cid);
+
+    // No baseline uid yet (a pre-baseline-uid install): the signed-in uid is seeded with the auth.
+    unloadStoreModule();
+    loadStoreModule({ storage: createMockChromeStorage().storage });
+    h = bootV2({ startpage_items: [link()], ...baselineKeys(), ...legacyAuth() }, { onChanged: 'chrome' });
+    await h.store.load();
+    expect(h.setSpy).toHaveBeenCalledTimes(1);
+    set = h.setSpy.mock.calls[0][0];
+    expect(set).toHaveProperty('lithium_auth');
+    expect(set._fb_sync_baseline_uid).toBe('u1');
+  });
+
   it('migration level is MIGRATION_LEVEL while the data schema stays 1', async () => {
     expect(R().MIGRATION_LEVEL).toBe(2);
     expect(R().SCHEMA).toBe(1);
@@ -472,6 +494,35 @@ describe('updateAuth (A1-6; D8, D22, §4.5)', () => {
     store = await loaded({ lithium_auth: { ...signedInRecord(), schema: 2 } });
     expect(await signOut(store, null)).toMatchObject({ status: 'read-only' });
     expect(h.writes()).toBe(0);
+  });
+
+  it('a store below the migration level refuses the auth write with zero writes (keeps the v1 seed)', async () => {
+    // A v1 device whose first load could not read: the page is read-failed and signed out with
+    // sessionId null, and storage is still unmigrated (no lithium_migration).
+    let failGet = true;
+    const v1 = { startpage_items: [link()], ...syncKeys(), _fb_edit_rev: 3, _fb_synced_rev: 3, ...legacyAuth() };
+    delete v1.lithium_sync_transit;
+    h = bootV2(v1, {
+      onChanged: 'chrome',
+      failures: { get: (keys, real) => (failGet ? Promise.reject(new Error('boom')) : real(keys)) },
+    });
+    expect(await h.store.load()).toMatchObject({ readOnlyReason: 'read-failed' });
+    failGet = false;
+    h.setSpy.mockClear();
+    h.removeSpy.mockClear();
+    expect(await h.store.updateAuth({ signedOut: true }, { expectSessionId: null, newSession: true }))
+      .toMatchObject({ status: 'read-only' });
+    expect(h.writes()).toBe(0);
+    expect(h.cs._data).not.toHaveProperty('lithium_auth');
+    expect(h.cs._data).not.toHaveProperty('lithium_sync_transit');
+    expect(h.cs._data).toMatchObject(legacyAuth());
+    // The next load still migrates with the trusted seed.
+    const cs = h.cs;
+    unloadStoreModule();
+    h = bootV2(cs._data, { onChanged: 'chrome' });
+    await h.store.load();
+    expect(h.cs._data.lithium_sync_transit).toMatchObject({ syncedCid: h.cs._data.lithium_data.cid });
+    expect(h.store.readAuth()).toMatchObject({ state: 'signed-in', uid: 'u1' });
   });
 
   it('sign-out is refused while the lock broker is unavailable', async () => {
