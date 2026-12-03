@@ -215,15 +215,25 @@ describe('account deletion on a read-only page', () => {
       mountAuthDom();
       globalThis._updateSyncUI = vi.fn();
       globalThis._showDeleteAccountConfirm = vi.fn(async () => true);
-      const store = stubStore({ readOnly: true });
-      store.status = () => ({ load: reason === 'page-failed' ? 'read-failed' : reason, readOnly: true, readOnlyReason: reason, quarantined: false });
+      const store = stubStore();
       await fb.markLocalCloudDataChanged(); // a debounced upload is pending
+      // A queued task behind a running one (both queued while writable): _dropQueuedSyncTasks
+      // would settle the queued one as session-changed.
+      let release;
+      const running = fb._enqueueSync({ kind: 'test-hold', auto: false, run: () => new Promise((r) => { release = r; }) });
+      const queued = fb._enqueueSync({ kind: 'test-queued', auto: false, run: async () => ({ ran: true }) });
+      await vi.waitFor(() => expect(typeof release).toBe('function'));
+      store.status = () => ({ load: reason === 'page-failed' ? 'read-failed' : reason, readOnly: true, readOnlyReason: reason, quarantined: false });
       const timers = vi.getTimerCount();
 
       await expect(fb.fbDeleteAccount()).rejects.toThrow('storage-read-only');
 
       expect(fb._getSyncDebugState().accountDeleting).toBe(false);
       expect(vi.getTimerCount()).toBe(timers); // the pending upload was not dropped
+      release({ ran: 'hold' });
+      await expect(running).resolves.toEqual({ ran: 'hold' });
+      // Not dropped by the refused deletion: it reaches its own dequeue guard (read-only skip).
+      expect(await queued).toEqual({ uploaded: false, reason: 'storage-read-only' }); // dropped would be 'session-changed'
       expect(fb.fbIsSignedIn()).toBe(true);
 
       await fb._handleDeleteAccount();

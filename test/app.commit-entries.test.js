@@ -475,6 +475,83 @@ describe('Task 11b: write-unknown and forks (spec §4.4 verdict, D29; R5-n4, R-T
   });
 });
 
+describe('Task 11b fix round: save again only for idempotent mutators (ruling R-T11h)', () => {
+  afterEach(() => {
+    document.body.innerHTML = '';
+    delete globalThis.chrome;
+    delete globalThis.t;
+    vi.restoreAllMocks();
+  });
+
+  // The first write lands, but its outcome reaches the page as write-unknown.
+  function landedButUnknown() {
+    const real = globalThis.LithiumStore;
+    let first = true;
+    globalThis.LithiumStore = {
+      ...real,
+      commit: async (mutator, opts) => {
+        const result = await real.commit(mutator, opts);
+        if (!first) return result;
+        first = false;
+        return { status: 'write-unknown', cid: result.cid };
+      },
+    };
+  }
+
+  it('a whole-field write-unknown offers no Save again', async () => {
+    const { app } = await bootUnit();
+    landedButUnknown();
+    await app.runCommit(globalThis.LithiumMutations.setWholeField('clocks', []));
+    expect(dialogOpen()).toBe(true);
+    expect(document.querySelector('#store-dialog-actions [data-action="resave"]')).toBeNull();
+    expect(document.querySelector('#store-dialog-actions [data-action="ignore"]')).not.toBeNull();
+  });
+
+  it.each([
+    ['setGridColumns', () => globalThis.LithiumMutations.setGridColumns(10), (f) => f.grid_columns === 10],
+    ['addEngine', () => globalThis.LithiumMutations.addEngine({ id: 'e1', name: 'E', url: 'https://e.test/?q=%s' }), (f) => f.engines.length === 1],
+    ['selectEngine', () => globalThis.LithiumMutations.selectEngine('bing'), (f) => f.selected_engine === 'bing'],
+  ])('idempotent re-run after a landed first write changes nothing (%s)', async (_name, make, check) => {
+    const { app, cs, toastSpy } = await bootUnit();
+    landedButUnknown();
+    await app.runCommit(make());
+    expect(check(cs._data.lithium_data.fields)).toBe(true);
+    const record = cs._data.lithium_data;
+    const setSpy = vi.spyOn(cs.storage.local, 'set');
+
+    clickDialog('resave');
+    await vi.waitFor(() => expect(dialogOpen()).toBe(false));
+    for (let i = 0; i < 20; i += 1) await new Promise((r) => setTimeout(r, 0));
+
+    expect(setSpy).not.toHaveBeenCalled();
+    expect(cs._data.lithium_data).toBe(record);
+    expect(check(cs._data.lithium_data.fields)).toBe(true);
+    // A quiet 'unchanged', not a refusal (e.g. normalize rejecting a duplicate id as lossy).
+    expect(toastSpy).not.toHaveBeenCalled();
+  });
+
+  it('a write already told of as forked is not asked about again', async () => {
+    const { app, toastSpy } = await bootUnit();
+    app.handleStoreEvent({ type: 'fork', mine: true, overwrittenCid: 'w9', cid: 'x' });
+    scriptedCommits([{ status: 'write-unknown', cid: 'w9', forked: true }]);
+    await app.runCommit(globalThis.LithiumMutations.setGridColumns(9));
+    expect(toastSpy.mock.calls.filter(([key]) => key === 'store.toast.forked')).toHaveLength(1);
+    expect(dialogOpen()).toBe(false);
+  });
+
+  it('a lock-unavailable result on a loaded (writable) page shows the lockUnavailable notice', async () => {
+    const lockClient = createInProcessLockClient();
+    const { app, toastSpy } = await bootUnit({ lockClient });
+    lockClient.setUnavailable(true);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    expect((await app.setMainGridColumns(10, true)).status).toBe('lock-unavailable');
+
+    expect(toastSpy).toHaveBeenCalledWith('store.toast.lockUnavailable', 'error');
+    expect(warn.mock.calls.some(([msg]) => String(msg).includes('not finished loading'))).toBe(false);
+  });
+});
+
 describe('Task 11b: read-only notices by reason', () => {
   afterEach(() => {
     document.body.innerHTML = '';
@@ -573,6 +650,30 @@ describe('Task 11b: sliders (spec §4.4 continuous controls; addendum C prefs ro
     expect(a.run('selectedEngineId')).toBe('bing'); // the event was applied
     expect(a.document.getElementById('grid-columns-range').value).toBe('11');
     expect(a.document.documentElement.style.getPropertyValue('--rt-main-grid-max-width')).toBe('1040px');
+  });
+
+  it('a grid drag back to its start (no change event) ends on pointerup: the page follows the store again', async () => {
+    const { world, a, b } = await twoPages();
+    slide(a, 'grid-columns-range', 11, 'input');
+    slide(a, 'grid-columns-range', 8, 'input');
+    a.document.getElementById('grid-columns-range').dispatchEvent(new a.window.Event('pointerup'));
+    await world.clock.advance(10);
+    await S.runSettled(world, b, 'setMainGridColumns(10, true)');
+    await world.clock.advance(100);
+    expect(a.document.getElementById('grid-columns-range').value).toBe('10');
+    expect(a.document.documentElement.style.getPropertyValue('--rt-main-grid-max-width')).toBe('944px');
+  });
+
+  it('an effect drag back to its start ends on blur: the page follows the store again', async () => {
+    const { world, a, b } = await twoPages({}, { startpage_wallpaper_blur: 5 });
+    slide(a, 'wallpaper-blur-range', 12, 'input');
+    slide(a, 'wallpaper-blur-range', 5, 'input');
+    a.document.getElementById('wallpaper-blur-range').dispatchEvent(new a.window.Event('blur'));
+    await world.clock.advance(10);
+    b.run('wallpaperBlur = 9');
+    await S.runSettled(world, b, "saveWallpaperEffect('blur')");
+    await world.clock.advance(100);
+    expect(a.run('wallpaperBlur')).toBe(9);
   });
 
   it('wallpaper effect slider commits only its own key', async () => {

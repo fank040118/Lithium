@@ -391,7 +391,7 @@ describe('app.js canvas/file layer', () => {
 
     it('② 成功: processWallpaper → saveWallpaper → applyWallpaper chain runs, value reset', async () => {
       globalThis.processWallpaper = vi.fn().mockResolvedValue('WALLPAPER_DATA');
-      globalThis.saveWallpaper = vi.fn().mockResolvedValue();
+      globalThis.saveWallpaper = vi.fn().mockResolvedValue('ok'); // prefs.set's status (stage 2 Task 11b contract)
       globalThis.applyWallpaper = vi.fn();
 
       const e = { target: { files: [{ name: 'w.jpg' }], value: 'keepme' } };

@@ -5,6 +5,11 @@
 // names, and answers { abort: reason } when the target is gone, so edits made by another page to
 // other items or fields survive. Pure: no storage, no DOM, no UI state.
 //
+// Idempotent mutators (ruling R-T11h) carry `idempotent: true`: re-running one on a fresh snapshot
+// after the first run may already have landed changes nothing more and never reverts another page's
+// edit, so the page may offer "save again" after a write of unknown outcome. Whole-field replacements
+// (setWholeField) never are: re-running an edit-time whole list reverts other tabs' edits.
+//
 // Also home of the tree helpers findItem / removeItem / insertOrCombineItem (moved from app.js,
 // which keeps thin wrappers).
 //
@@ -14,6 +19,8 @@
   'use strict';
 
   const N = LithiumNormalize;
+
+  const idempotent = (mutator) => Object.assign(mutator, { idempotent: true });
 
   const ABORT_TARGET_MISSING = Object.freeze({ abort: 'target-missing' });
   const ABORT_PARENT_MISSING = Object.freeze({ abort: 'parent-missing' });
@@ -154,19 +161,21 @@
   const hasEngine = (draft, id) => N.DEFAULT_ENGINES.some((e) => e.id === id) || draft.engines.some((e) => e.id === id);
 
   function selectEngine(id) {
-    return (draft) => {
+    return idempotent((draft) => {
       if (!hasEngine(draft, id)) return ABORT_TARGET_MISSING; // another page deleted it
       draft.selected_engine = id;
       return undefined;
-    };
+    });
   }
 
+  // Idempotent by id: an engine with this id already stored (a first run that landed) is left as it is.
   function addEngine(engine) {
     const added = N.deepClone(engine);
-    return (draft) => {
+    return idempotent((draft) => {
+      if (draft.engines.some((e) => e.id === added.id)) return undefined;
       draft.engines.push(N.deepClone(added));
       return undefined;
-    };
+    });
   }
 
   // Deleting the selected engine falls back to the first available one (app.js deleteEngine).
@@ -189,18 +198,20 @@
   function setClocks(expectedPrev, next) {
     const expected = N.canonicalJson(expectedPrev);
     const clocks = N.deepClone(next);
-    return (draft) => {
+    // Idempotent through its precondition: after a landed first run the stored clocks differ from
+    // expectedPrev, so a re-run aborts and the page asks (overwrite / discard) instead of writing.
+    return idempotent((draft) => {
       if (N.canonicalJson(draft.clocks) !== expected) return ABORT_PRECONDITION;
       draft.clocks = N.deepClone(clocks);
       return undefined;
-    };
+    });
   }
 
   function setGridColumns(n) {
-    return (draft) => {
+    return idempotent((draft) => {
       draft.grid_columns = n;
       return undefined;
-    };
+    });
   }
 
   // Transitional (stage 2 Task 11 only): replaces one synced field wholesale. A null value is a

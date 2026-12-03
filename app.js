@@ -89,8 +89,9 @@ async function runCommit(mutator, opts, hooks = {}) {
   if (result.status === 'ok' || result.status === 'write-unknown') await markSyncedDataChanged();
   if (result.status !== 'ok') {
     reportCommitResult(result, {
-      // "Save again" re-runs the same mutator (a fresh commit at the queue tail).
-      onRetry: () => runCommit(mutator, opts, hooks),
+      // "Save again" re-runs the same mutator (a fresh commit at the queue tail), only for a mutator
+      // declared idempotent (ruling R-T11h): a whole-field replay would revert other tabs' edits.
+      onRetry: mutator.idempotent === true ? () => runCommit(mutator, opts, hooks) : null,
       onPreconditionFailed: hooks.onPreconditionFailed,
     });
   }
@@ -104,7 +105,10 @@ const TARGET_MISSING_REASONS = Object.freeze(['target-missing', 'parent-missing'
 // read-only reason table). A lock client that can never reconnect (the
 // extension was reloaded or updated) needs a page reload whatever the reason.
 // null: no reason yet (the first load is still running), nothing to say.
-function readOnlyNoticeKey() {
+// `status`: the refused write's status. A lock-unavailable result on a page that
+// is not (yet) read-only (the broker went away after the load) still gets the
+// lock-unavailable notice.
+function readOnlyNoticeKey(status) {
   const lockState = typeof LithiumStore.lockState === 'function' ? LithiumStore.lockState() : null;
   if (lockState === 'terminal') return 'store.toast.reloadRequired';
   switch (LithiumStore.status().readOnlyReason) {
@@ -113,18 +117,20 @@ function readOnlyNoticeKey() {
       return 'toast.syncStorageReadOnly';
     case 'lock-unavailable': return 'store.toast.lockUnavailable';
     case 'unsupported-schema': return 'store.toast.updateRequired';
-    default: return null;
+    default: return status === 'lock-unavailable' ? 'store.toast.lockUnavailable' : null;
   }
 }
 
 // Once per page and notice key.
-function showReadOnlyNotice() {
-  const key = readOnlyNoticeKey();
+function showReadOnlyNotice(status) {
+  const key = readOnlyNoticeKey(status);
   if (!key) {
     console.warn('[Lithium] Write skipped: the store has not finished loading.');
     return;
   }
-  console.warn('[Lithium] Storage write skipped: the store is read-only, not overwriting stored data.');
+  console.warn(status === 'lock-unavailable'
+    ? '[Lithium] Storage write skipped: the lock broker is unavailable.'
+    : '[Lithium] Storage write skipped: the store is read-only, not overwriting stored data.');
   if (_readOnlyNoticesShown.has(key)) return;
   _readOnlyNoticesShown.add(key);
   showToast(t(key), 'error');
@@ -150,7 +156,7 @@ function reportCommitResult(result, { onRetry = null, onPreconditionFailed = nul
       return;
     case 'read-only':
     case 'lock-unavailable':
-      showReadOnlyNotice();
+      showReadOnlyNotice(r.status);
       return;
     case 'write-unknown':
       console.warn('[Lithium] Write outcome unknown:', r.cid || '', r.forked ? '(forked)' : '');
@@ -222,8 +228,13 @@ function showStoreDialog({ key = null, titleKey, bodyKey, bodyParams, actions })
     return btn;
   }));
   el.overlay.classList.remove('hidden');
-  _storeDialog = { key };
+  _storeDialog = { key, spec: { key, titleKey, bodyKey, bodyParams, actions } };
   return _storeDialog;
+}
+
+// Language change: the open question is rendered again in the new language.
+function rerenderStoreDialog() {
+  if (_storeDialog) showStoreDialog(_storeDialog.spec);
 }
 
 function hideStoreDialog() {
@@ -241,12 +252,17 @@ const writeUnknownKey = (cid) => `write-unknown:${cid}`;
 function showWriteUnknownDialog(result, onRetry) {
   const cid = result.cid || null;
   if (cid !== null) {
-    if (_writeUnknownCids.has(cid)) return;
+    // One notice per write (spec §4.4): asked already, or its fork already told.
+    if (_writeUnknownCids.has(cid) || _forkNoticeCids.has(cid)) return;
     _writeUnknownCids.add(cid);
   }
   const actions = [{ id: 'ignore', labelKey: 'store.dialog.writeUnknown.ignore' }];
   if (typeof onRetry === 'function') {
-    actions.push({ id: 'resave', labelKey: 'store.dialog.writeUnknown.resave', onClick: () => { onRetry(); } });
+    actions.push({
+      id: 'resave',
+      labelKey: 'store.dialog.writeUnknown.resave',
+      onClick: () => { Promise.resolve(onRetry()).catch((err) => console.warn('[Lithium] Save again failed:', err)); },
+    });
   }
   showStoreDialog({
     key: cid === null ? null : writeUnknownKey(cid),
@@ -264,6 +280,7 @@ function handleForkEvent(event) {
   if (!event.mine || LithiumStore.status().readOnly) return;
   const cid = event.overwrittenCid;
   if (_storeDialog && _storeDialog.key === writeUnknownKey(cid)) {
+    _storeDialog.spec.bodyKey = 'store.dialog.writeUnknown.forkedBody';
     document.getElementById('store-dialog-body').textContent = t('store.dialog.writeUnknown.forkedBody');
     return;
   }
@@ -412,6 +429,19 @@ let _gridColumnsPreview = null;
 // (the mirror keeps the stored value). persist=true: the drag ended (`change`):
 // commits the value once (spec §4.4 "continuous controls commit when the
 // operation ends"); the page follows the store's data event.
+// A drag that ends without a `change` event (the value went back to where it
+// started, e.g. 8 -> 11 -> 8) still ends: on pointerup / pointercancel / blur,
+// checked after the gesture's own `change` could have run, the page goes back
+// to following the store.
+function endGridColumnsDrag() {
+  setTimeout(() => {
+    if (_gridColumnsPreview === null) return;
+    _gridColumnsPreview = null;
+    applyMainGridColumns();
+    updateGridItemSizes();
+  }, 0);
+}
+
 function setMainGridColumns(value, persist = false) {
   const nextValue = clampMainGridColumns(value);
   if (!persist) {
@@ -551,6 +581,15 @@ function updateEffectSlidersEnabled() {
     const range = $(id);
     if (range) range.disabled = _prefsReadFailed;
   }
+}
+
+// As endGridColumnsDrag, for the effect sliders.
+function endEffectDrag() {
+  setTimeout(() => {
+    if (_effectDragging === null) return;
+    _effectDragging = null;
+    refreshPrefsFromStore().catch((err) => console.warn('[Lithium] Failed to apply preferences:', err));
+  }, 0);
 }
 
 async function loadPrefs() {
@@ -1184,7 +1223,9 @@ async function handleWallpaperUpload(e) {
   wallpaper = processed;
   const result = await saveWallpaper();
   if (result !== 'ok') {
-    wallpaper = previous; // not persisted: keep memory consistent with what is stored
+    // Not persisted: show what is stored (another tab may have saved one meanwhile).
+    wallpaper = previous;
+    await refreshPrefsFromStore().catch((err) => console.warn('[Lithium] Failed to re-read preferences:', err));
     // A failed write of a large image is almost always the quota (addendum C, review m3).
     if (result === 'write-failed') showToast(t('toast.wallpaperSaveFailedQuota'), 'error');
     else reportCommitResult(result);
@@ -1200,6 +1241,7 @@ async function removeWallpaperAction() {
     // Not persisted: keep memory and view consistent with what is stored.
     console.warn('[Lithium] Failed to remove the wallpaper:', result);
     wallpaper = previous;
+    await refreshPrefsFromStore().catch((err) => console.warn('[Lithium] Failed to re-read preferences:', err));
     reportCommitResult(result); // write-failed -> store.toast.writeFailed
   }
   applyWallpaper();
@@ -2169,8 +2211,9 @@ function askClocksOverwrite(next) {
         id: 'overwrite',
         labelKey: 'store.dialog.clocksChanged.overwrite',
         onClick: () => {
+          // A page that became read-only meanwhile still submits: runCommit reports why it cannot.
           const current = LithiumStore.snapshot().fields;
-          if (current) commitClocks(current.clocks, next);
+          commitClocks(current ? current.clocks : [], next);
         },
       },
     ],
@@ -2529,6 +2572,7 @@ function setupEventListeners() {
       _effectDragging = null;
       saveWallpaperEffect('blur');
     });
+    for (const type of ['pointerup', 'pointercancel', 'blur']) blurRange.addEventListener(type, endEffectDrag);
   }
   if (dimRange) {
     dimRange.addEventListener('input', (e) => {
@@ -2540,6 +2584,7 @@ function setupEventListeners() {
       _effectDragging = null;
       saveWallpaperEffect('dim');
     });
+    for (const type of ['pointerup', 'pointercancel', 'blur']) dimRange.addEventListener(type, endEffectDrag);
   }
 
   $('#icon-upload-btn').addEventListener('click', () => {
@@ -2623,6 +2668,7 @@ function setupEventListeners() {
     gridColumnsRange.addEventListener('change', (e) => {
       setMainGridColumns(e.target.value, true);
     });
+    for (const type of ['pointerup', 'pointercancel', 'blur']) gridColumnsRange.addEventListener(type, endGridColumnsDrag);
   }
 
   // Centralized Escape handler. Walks dialogs top-down (highest z-index
@@ -2821,6 +2867,9 @@ window.addEventListener('lithium:langchange', () => {
   if (quarantineOverlay && !quarantineOverlay.classList.contains('hidden')) {
     renderQuarantinePromptText(quarantinePromptRecord ?? getQuarantineStore()?.quarantine.get() ?? null);
   }
+
+  // Store dialog (if open): its question in the new language.
+  rerenderStoreDialog();
 
   // Toast: in-flight messages already committed are intentionally left as-is.
 });
