@@ -1123,6 +1123,16 @@
     return (await shownByReread(area, expected)) ? 'ok' : 'write-failed';
   }
 
+  // Settles once EVERY promise has settled, then rejects with the first rejection. Unlike
+  // Promise.all it never reports a multi-op write settled while one op is still in flight, so
+  // the lock client keeps the grant until everything landed (rule 2, release after settle).
+  async function allLanded(promises) {
+    const results = await Promise.allSettled(promises);
+    const failed = results.find((r) => r.status === 'rejected');
+    if (failed) throw failed.reason;
+    return results.map((r) => r.value);
+  }
+
   function writeStatus(w) {
     return w === 'read-only' ? readOnlyResult() : { status: w };
   }
@@ -1487,7 +1497,7 @@
         if (removeWallpaper) ops.push(() => area.remove(WALLPAPER_KEY));
         const expected = { ...writes, ...(removeWallpaper ? { [WALLPAPER_KEY]: undefined } : {}) };
         const w = await settleUncertain(
-          await writeLocked([grant], () => Promise.all(ops.map((op) => op())), { gated: false }), area, expected);
+          await writeLocked([grant], () => allLanded(ops.map((op) => op())), { gated: false }), area, expected);
         return { status: w };
       });
       return out.status === 'aborted' ? 'lock-unavailable' : out.status;

@@ -449,6 +449,25 @@ describe('status and lock discipline', () => {
     expect(await store.prefs.set({ blur: 5 })).toBe('write-failed');
   });
 
+  it('prefs.set: a rejected set does not settle the write while the removal is still in flight', async () => {
+    let finishRemove;
+    const store = await loaded(undefined, {
+      failures: {
+        set: () => Promise.reject(new Error('quota')),
+        remove: (keys, real) => new Promise((resolve) => { finishRemove = () => resolve(real(keys)); }),
+      },
+    });
+    let done = false;
+    const setting = store.prefs.set({ blur: 4, wallpaper: null }).then((r) => { done = true; return r; });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(typeof finishRemove).toBe('function');
+    expect(done).toBe(false);
+    expect(h.client.grants()).toHaveLength(1); // the grant is kept: the removal has not landed
+    finishRemove();
+    expect(await setting).toBe('write-failed');
+    expect(h.client.grants()).toEqual([]);
+  });
+
   it('prefs.set works on a read-failed page (P-L3)', async () => {
     h = bootV2({ startpage_wallpaper_blur: 2 }, {
       failures: { get: (keys, real) => (keys.includes('lithium_data') ? Promise.reject(new Error('boom')) : real(keys)) },
@@ -596,6 +615,14 @@ describe('writes during a pending initialization (review B1; review #2 I1, #3 I1
     expect(h.acquires[0].holderId).not.toBe(h.acquires[1].holderId);
     expect(stored().fields.items.map((i) => i.id)).toEqual(['l1', 'l2']);
     expect(store.status()).toMatchObject({ load: 'ok', pendingInit: null });
+  });
+
+  it('commit whose in-lock initialization keeps losing the grant stops after COMMIT_REDO_MAX redos', async () => {
+    const store = await bootBusy({ startpage_items: [link()] }, loseGrantOnLockedInitRead(Infinity));
+    expect(await settle(store.commit(addItem('l2')))).toEqual({ status: 'lock-lost' });
+    expect(h.acquires).toHaveLength(1 + globalThis.LITHIUM_LOCK_PARAMS.COMMIT_REDO_MAX);
+    expect(h.writes()).toBe(0);
+    expect(store.status()).toMatchObject({ load: 'initializing', pendingInit: 'migration' });
   });
 
   it.each([
