@@ -148,11 +148,20 @@
 
   // Port of app.js migrateLegacyLocalStorage (§8.1): move `sp_*` values into
   // extension storage only where the extension has none, and remove the
-  // localStorage copies only after the write succeeded. Throws on failure; the
-  // caller then refuses to load (the sp_* copies stay untouched).
+  // localStorage copies only after the write succeeded. Best effort (controller
+  // ruling): an unreadable localStorage or a rejected migration write leaves the
+  // sp_* copies untouched and the load continues; the next load retries. Only
+  // the extension-storage get (the same storage as the main read) may throw out
+  // of here, and the caller then treats it as a failed read.
   async function migrateLegacyLocalStorage(area) {
     if (!extensionArea() || !localStorageOrNull()) return;
-    const legacyData = readLegacyLocalStorage(LEGACY_LOCAL_STORAGE_KEYS);
+    let legacyData;
+    try {
+      legacyData = readLegacyLocalStorage(LEGACY_LOCAL_STORAGE_KEYS);
+    } catch (err) {
+      console.warn('[Lithium] Failed to read legacy localStorage, skipping migration:', err);
+      return;
+    }
     const legacyKeys = Object.keys(legacyData);
     if (legacyKeys.length === 0) return;
 
@@ -161,7 +170,12 @@
     for (const key of legacyKeys) {
       if (typeof current[key] === 'undefined') migrated[key] = legacyData[key];
     }
-    if (Object.keys(migrated).length > 0) await area.set(migrated);
+    try {
+      if (Object.keys(migrated).length > 0) await area.set(migrated);
+    } catch (err) {
+      console.warn('[Lithium] Legacy localStorage migration failed, keeping sp_ keys:', err);
+      return;
+    }
     removeLegacyLocalStorage(legacyKeys);
   }
 

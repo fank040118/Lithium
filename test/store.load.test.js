@@ -290,15 +290,40 @@ describe('sp_ localStorage migration (§8.1)', () => {
     expect(localStorage.getItem('sp_startpage_weather_cities')).toBeNull();
   });
 
-  it('keeps the sp_ keys when the write fails and refuses to load (read-only, nothing lost)', async () => {
+  it('sp_ migration set failure keeps sp_ keys and still loads normally', async () => {
+    // Controller ruling: the migration is best effort; the load status comes from the main read.
     localStorage.setItem('sp_startpage_items', JSON.stringify([link({ id: 'legacy' })]));
-    boot({}, { set: reject('quota') });
+    boot({ startpage_engines: [] }, { set: reject('quota') });
     const status = await store.load();
     expect(localStorage.getItem('sp_startpage_items')).not.toBeNull();
+    expect(status).toEqual({ load: 'ok', readOnly: false, readOnlyReason: null, quarantined: false });
+    expect(cs._data).not.toHaveProperty('startpage_items');
+    // Not migrated this load: the view shows what the extension storage holds (defaults).
+    expect(store.snapshot().fields.items.map((i) => i.id)).toEqual(['1', '2', '3']);
+  });
+
+  it('a failed sp_ migration is retried by the next load', async () => {
+    localStorage.setItem('sp_startpage_items', JSON.stringify([link({ id: 'legacy' })]));
+    boot({ startpage_engines: [] });
+    let fail = true;
+    const realSet = cs.storage.local.set;
+    setSpy.mockImplementation((v) => (fail ? Promise.reject(new Error('quota')) : realSet(v)));
+    await store.load();
+    expect(localStorage.getItem('sp_startpage_items')).not.toBeNull();
+    fail = false;
+    await store.load();
+    expect(localStorage.getItem('sp_startpage_items')).toBeNull();
+    expect(store.snapshot().fields.items[0].id).toBe('legacy');
+  });
+
+  it('a throwing extension get during migration counts as a failed read', async () => {
+    localStorage.setItem('sp_startpage_items', JSON.stringify([link({ id: 'legacy' })]));
+    boot({}, { get: reject('boom') });
+    const status = await store.load();
     expect(status.load).toBe('read-failed');
     expect(status.readOnly).toBe(true);
-    expect(store.snapshot().fields).toBeNull();
-    expect(cs._data).not.toHaveProperty('startpage_items');
+    expect(localStorage.getItem('sp_startpage_items')).not.toBeNull();
+    expect(writes()).toBe(0);
   });
 
   it('keeps unparseable sp_ values as raw strings like before', async () => {
