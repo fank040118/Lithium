@@ -1415,11 +1415,13 @@ function _resolveLocalAfterPull(pull) {
 // Resolves { resolved: true, code? } | { resolved: false, reason }; a failed
 // GET or import rejects.
 async function _resolveCloudTask(ctx, expectedLocal = null) {
+  // Taken before the pull, whose empty-cloud adoption moves the baseline account.
+  const switching = _needsSwitchPull();
   _syncState = 'downloading';
   _lastSyncError = null;
   _updateSyncUI();
   const pull = await _pullCore(ctx, { mode: 'resolve-cloud', trigger: 'resolve-cloud', expectedLocal });
-  if (pull.outcome === 'cloud-empty') return _resolveCloudImport(ctx);
+  if (pull.outcome === 'cloud-empty') return _resolveCloudImport(ctx, { switching });
   if (!pull.applied) return { resolved: false, reason: pull.outcome };
   return { resolved: true };
 }
@@ -1427,9 +1429,19 @@ async function _resolveCloudTask(ctx, expectedLocal = null) {
 // The import of choose-cloud when the cloud has no data. The pull has cleared
 // the pending conflict and set the baseline (I2). The import is guarded like
 // choose-local (firewall, deletion, §8 cleared rows) and sent once with the
-// precondition of that baseline; a failure is reported, not recovered.
-async function _resolveCloudImport(ctx) {
-  const stop = (reason) => ({ resolved: false, reason });
+// precondition of that baseline; a failure is reported, not recovered —
+// except a refusal while the store initializes or is read-only (addendum B
+// 0.5): the cloud would stay empty, unseen, until the next edit, so the upload
+// is re-armed once the store is writable (_afterSyncReady), as for a skipped
+// automatic upload. Not when the task began on an account switch (D18: the
+// user picks a side; `switching`, taken before the pull moved the baseline).
+async function _resolveCloudImport(ctx, { switching = false } = {}) {
+  const stop = (reason) => {
+    if (!switching && (reason === 'store-initializing' || reason === 'storage-read-only') && ctx.alive()) {
+      _uploadDeferredForInit = true;
+    }
+    return { resolved: false, reason };
+  };
   // The firewall: a read-only page holds no real data to import (D11).
   if (_storeInitializing()) return stop('store-initializing');
   if (_storeReadOnly()) return stop('storage-read-only');
@@ -1967,12 +1979,10 @@ async function _pushCore(ctx, { precondition, requireDescent = false, manual = f
   // cid, stay dirty and are picked up by a follow-up upload. The body (from
   // snap) and cidAtStart are also the in-flight snapshot of spec §6.3 (D16).
   const record = LithiumStore.snapshot();
-  if (record.fields === null) {
-    _syncState = 'idle';
-    _updateSyncUI();
-    return { uploaded: false, reason: 'storage-read-only' };
-  }
+  // The store state first: a pending initialization without fields is
+  // reported as initializing, not read-only (its own toast).
   const refusal = _storeStateRefusal(record)
+    ?? (record.fields === null ? 'storage-read-only' : null)
     ?? (requireDescent ? _descentRefusal(ctx, record, manual) : null);
   if (refusal) {
     _syncState = 'idle';
@@ -2755,7 +2765,9 @@ function _maybeRunPendingPull() {
   _pullAfterSignIn({ trigger: pending.trigger, force: pending.force });
 }
 
-// An automatic upload skipped while the store initialized (_dequeueGuard).
+// An automatic upload skipped while the store initialized (_dequeueGuard), or
+// choose-cloud's import refused while it initialized or was read-only
+// (_resolveCloudImport). Cleared by _resetSession.
 let _uploadDeferredForInit = false;
 
 // The store's status changed (load, initialization, read-only, recovery): retry
@@ -2769,13 +2781,14 @@ async function _afterStoreStatus() {
 }
 
 // What the gates held back, once the page is ready and the store writable: the
-// pending pull, and an automatic upload skipped meanwhile.
+// pending pull, and an automatic upload skipped meanwhile. Not over an account
+// switch or a pending conflict (the user decides those; D18).
 function _afterSyncReady() {
   _maybeRunPendingPull();
   const st = _storeStatus();
   if (_uploadDeferredForInit && !st.initializing && !st.readOnly) {
     _uploadDeferredForInit = false;
-    if (_isDirty()) scheduleSyncToCloud();
+    if (!_needsSwitchPull() && !_conflictPending && _isDirty()) scheduleSyncToCloud();
   }
 }
 

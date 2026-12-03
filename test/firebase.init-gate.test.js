@@ -243,6 +243,78 @@ describe('uploads and manual actions during pendingInit', () => {
   });
 });
 
+// Addendum B 0.5 (todo import-refused-followups item 1): choose-cloud's import into an empty cloud
+// refused because the store started initializing during the task is uploaded once the store is
+// writable again (an automatic upload, still under every _pushCore check). Choose-local refused the
+// same way keeps its conflict for the user to retry. The store goes initializing on the task's
+// second sync-view read (the dequeue guard's is the first): the pull's re-read after its GET, or
+// choose-local's own §8 re-read.
+describe('a conflict choice refused during initialization (0.5)', () => {
+  async function bootConflict() {
+    vi.useFakeTimers();
+    installUiMocks();
+    const booted = await boot();
+    const { fb, net } = booted;
+    globalThis.items = [canonLink('local')];
+    net.doc = cloudDoc(fb, fields([canonLink('cloud')]));
+    await fb.syncFromCloud();
+    expect(fb.fbGetSyncConflict()).toMatchObject({ isAccountSwitch: false });
+    net.log.length = 0;
+    return booted;
+  }
+  function initializeOnRead(store, n) {
+    const real = store.readSyncView;
+    let reads = 0;
+    store.readSyncView = async () => {
+      reads += 1;
+      if (reads === n) store.setStatus(INITIALIZING);
+      return real();
+    };
+  }
+  async function finishInit(store) {
+    store.setStatus(DONE);
+    store.emit({ type: 'status' });
+    await vi.advanceTimersByTimeAsync(0);
+    await settle();
+  }
+
+  it('an import refused during initialization uploads once the store is writable', async () => {
+    const { fb, net, store } = await bootConflict();
+    net.doc = null;
+    initializeOnRead(store, 2);
+
+    await expect(fb.fbResolveSyncConflict('cloud')).resolves.toEqual({ ok: false, code: 'store-initializing' });
+    expect(net.log).toEqual(['GET']);
+    expect(fb.fbGetSyncConflict()).toBeNull();
+    expect(fb._getSyncDebugState().uploadScheduled).toBe(false);
+
+    await finishInit(store);
+    expect(fb._getSyncDebugState().uploadScheduled).toBe(true);
+    await vi.advanceTimersByTimeAsync(2100);
+    await settle();
+    expect(net.log).toEqual(['GET', 'PATCH']);
+    expect(fb._isDirty()).toBe(false);
+  });
+
+  it('a choose-local refused during initialization keeps the conflict for the user', async () => {
+    const { fb, net, store } = await bootConflict();
+    initializeOnRead(store, 2);
+
+    await expect(fb.fbResolveSyncConflict('local')).resolves.toEqual({ ok: false, code: 'store-initializing' });
+    expect(net.log).toEqual([]);
+
+    await finishInit(store);
+    await vi.advanceTimersByTimeAsync(2100);
+    await settle();
+    expect(fb._getSyncDebugState().uploadScheduled).toBe(false);
+    expect(net.log).toEqual([]);
+    expect(fb.fbGetSyncConflict()).not.toBeNull();
+    // The user retries.
+    await expect(fb.fbResolveSyncConflict('local')).resolves.toEqual({ ok: true });
+    expect(net.log).toEqual(['PATCH']);
+  });
+});
+
 describe('D12: a lossy pendingInit never uploads (real store)', () => {
   it('lossy pendingInit never uploads', async () => {
     const fb = loadFirebaseModule();

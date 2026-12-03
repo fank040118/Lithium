@@ -609,6 +609,29 @@ describe('store state re-checked at the payload (R-FIN4)', () => {
 
     expect(net.patches).toEqual([]);
   });
+
+  // The store state is judged before the record's shape: a pending initialization whose view has
+  // no fields is reported as initializing (its toast), not as read-only.
+  it('a pending-init snapshot without fields is refused as store-initializing', async () => {
+    let booted;
+    booted = await boot({
+      seed: seedStoreRecords(fields(LOCAL_ITEMS), { dirty: true }),
+      onToken: () => {
+        const real = globalThis.LithiumStore;
+        globalThis.LithiumStore = {
+          ...real,
+          snapshot: () => ({ ...real.snapshot(), fields: null, cid: null }),
+          status: () => ({ ...real.status(), pendingInit: 'migration' }),
+        };
+      },
+    });
+    const { fb, net } = booted;
+    net.doc = firestoreDoc(fb, fields(CLOUD_ITEMS), SEED_UPDATE_TIME);
+
+    await expect(fb.syncToCloud({ force: true })).resolves.toEqual({ ok: true, skipped: true, reason: 'store-initializing' });
+
+    expect(net.patches).toEqual([]);
+  });
 });
 
 // Task (f) of the stage-2 final fixes: choose-local and choose-cloud's import check the store state
