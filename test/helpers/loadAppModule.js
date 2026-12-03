@@ -17,7 +17,7 @@ const MIGRATE_SRC = readFileSync(path.join(__dirname, '../../store-migrate.js'),
 // right after store-normalize.js, like newtab.html.
 const STORE_SRC = readFileSync(path.join(__dirname, '../../store.js'), 'utf8');
 // The store's parts (stage 2 Task 11c) load right before store.js, like newtab.html.
-const STORE_PART_SRCS = ['store-load.js', 'store-events.js']
+const STORE_PART_SRCS = ['store-load.js', 'store-events.js', 'store-writers.js']
   .map((name) => readFileSync(path.join(__dirname, '../../', name), 'utf8'));
 // The app-domain mutators (and the tree helpers app.js aliases) load right after store.js, like newtab.html (stage 2 Task 10).
 const MUTATIONS_SRC = readFileSync(path.join(__dirname, '../../mutations.js'), 'utf8');
