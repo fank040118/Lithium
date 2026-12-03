@@ -2,7 +2,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { createRoutedFetch, jsonResponse } from './helpers/mockFetch.js';
-import { TEST_UID, setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute, setBaseline, markSynced, isSyncedNow, storedSyncedCid } from './helpers/setupSignedInFirebase.js';
+import { TEST_UID, setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute, setBaseline, markSynced } from './helpers/setupSignedInFirebase.js';
 import { canonLink } from './helpers/canonicalItems.js';
 import { bootRealStore } from './helpers/firebaseRealStore.js';
 import { installGlobalsStore } from './helpers/globalsStore.js';

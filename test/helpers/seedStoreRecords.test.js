@@ -45,4 +45,14 @@ describe('seedStoreRecords', () => {
       _fb_sync_baseline_uid: 'u',
     });
   });
+
+  it('dirty refuses an explicit syncedCid, follows a record cid override, and seeds an Absent baseline', () => {
+    const R = records();
+    expect(() => seedStoreRecords({}, { dirty: true, syncedCid: true })).toThrow(TypeError);
+    const seed = seedStoreRecords({}, { dirty: true, record: { cid: 'mine' }, baseline: 'absent' });
+    expect(seed.lithium_data.anc).toEqual(['mine', 'mine-parent']);
+    expect(R.isValidDataRecord(seed.lithium_data)).toBe(true);
+    expect(seed.lithium_sync_transit.syncedCid).toBe('mine-parent');
+    expect(seed).toMatchObject({ _fb_cloud_update_time: 'absent', _fb_cloud_sync_ts: 0 });
+  });
 });

@@ -4,9 +4,8 @@ import { jsonResponse, createRoutedFetch } from './helpers/mockFetch.js';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { installUiMocks } from './helpers/uiMocks.js';
 import { installGlobalsStore } from './helpers/globalsStore.js';
-import { TEST_UID, setupSignedInFirebase as setupSignedInFirebaseBase, firestoreGetRoute, firestorePatchRoute, preconditionOf, setBaseline, markSynced, isSyncedNow, storedSyncedCid } from './helpers/setupSignedInFirebase.js';
+import { TEST_UID, setupSignedInFirebase as setupSignedInFirebaseBase, firestoreGetRoute, firestorePatchRoute, preconditionOf, setBaseline, markSynced } from './helpers/setupSignedInFirebase.js';
 import { canonLink } from './helpers/canonicalItems.js';
-import { installGlobalsStore } from './helpers/globalsStore.js';
 
 // Canonical fixtures (canonLink items, grid 8 on both sides): since stage 1 Task 5 firebase.js
 // compares and lands through LithiumNormalize (spec §4.6, D12) instead of an identity fallback
@@ -797,8 +796,8 @@ describe('fbResolveSyncConflict', () => {
     globalThis.items = localItems;
     fb.scheduleSyncToCloud();
     // No-op under real timers; under fake timers this drops the auto-upload
-    // timer markLocalCloudDataChanged scheduled so a later syncFromCloud is the
-    // only thing that could queue a PATCH.
+    // timer just scheduled so a later syncFromCloud is the only thing that
+    // could queue a PATCH.
     vi.clearAllTimers();
     return setup;
   }

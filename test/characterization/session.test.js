@@ -87,6 +87,25 @@ describe('session chain (current behavior)', () => {
     });
 
     // 阶段 2 起按规格 §4.6 改变：脏判定改为 cid（D7）；冲突弹窗 UI 在阶段 5 拆分（§2.2）
+    // Ruling R-T13b (阶段 2 起按规格 B2 / D7 改变，用户可见)：登出状态下迁移的旧键数据不受信任（无 uid，
+    // syncedCid 为 null）；登录另一账号且本地与云端不同时弹冲突，不再静默以云端替换本地（基线为 c0fd06b 的静默落地）。
+    it('a v1 device migrated while signed out asks instead of silently replacing its data on an account switch', async () => {
+      const world = S.newWorld({ accounts });
+      world.cloud.setDoc('uid-b', S.docFields(S.CLOUD_ITEMS));
+      world.storage.seed({ ...S.localKeys(S.LOCAL_ITEMS), _fb_edit_rev: 1, _fb_synced_rev: 1, _fb_sync_baseline_uid: 'uid-a' });
+      const page = await world.openPage();
+      expect(world.storage.dump().lithium_sync_transit.syncedCid).toBeNull();
+
+      await S.signInThroughForm(world, page, 'b@example.com');
+      await world.clock.advance(S.DEBOUNCE_MS * 3);
+
+      expect(page.run('fbGetSyncConflict()')).not.toBeNull();
+      expect(S.storedFields(world.storage.dump()).items).toEqual(S.LOCAL_ITEMS);
+      expect(S.gridNames(page)).toEqual(['LocalAlpha']);
+      expect(S.requestsOf(world.cloud, 'PATCH')).toHaveLength(0);
+      expect(world.cloud.getDoc('uid-b').fields.items).toEqual(S.CLOUD_ITEMS);
+    });
+
     it('a dirty local state of the previous account raises a conflict instead of uploading', async () => {
       const world = S.newWorld({ accounts });
       world.cloud.setDoc('uid-b', S.docFields(S.CLOUD_ITEMS));

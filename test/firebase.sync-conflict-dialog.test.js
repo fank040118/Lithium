@@ -755,9 +755,8 @@ async function realConflict({ extraRoutes = [] } = {}) {
     ],
   });
   mountAuthDom();
+  // Dirty: different globals are a new cid against the synced one (stage 2 Task 13).
   globalThis.items = [{ id: 'local-only' }];
-  storage._data._fb_edit_rev = 3;
-  storage._data._fb_synced_rev = 2;
   installFbInitEventTracking();
   delete globalThis.onSyncConflict;
   window.showSigninNotice = vi.fn();

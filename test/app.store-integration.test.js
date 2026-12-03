@@ -343,7 +343,6 @@ describe('load fails closed on a real page (review I1)', () => {
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     expect(keysWritten(world)).toEqual([]);
     expect(stored(world).items).toEqual(S.LOCAL_ITEMS);
-    expect(world.storage.dump()).toMatchObject({ _fb_edit_rev: 0, _fb_synced_rev: 0 });
     expect(S.requestOps(world.cloud).filter(Boolean)).toEqual([]);
   }
 
