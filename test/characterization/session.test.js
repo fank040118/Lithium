@@ -159,6 +159,40 @@ describe('session chain (current behavior)', () => {
     expect(pageB.errors).toEqual([]);
     expect(world.storage.listenerErrors).toEqual([]);
   });
+
+  // The upgrade path of every existing user (final review, ledger "characterization seeds pre-make
+  // lithium_auth"): a v1 device signed in through the legacy _fb_* keys only, with clean data synced
+  // with this account. The real page migrates the auth into lithium_auth (level 2) and keeps the
+  // trusted seeds (syncedCid, baseline uid); it stays signed in and uploads nothing.
+  it('a device with only the legacy auth keys and v1 data opens signed in, migrated, seeds intact', async () => {
+    const world = S.newWorld();
+    const doc = world.cloud.setDoc(S.UID, S.docFields(S.LOCAL_ITEMS));
+    const { lithium_auth: _premade, ...seed } = S.signedInSeed({ baselineTime: doc.updateTime, editRev: 3, syncedRev: 3 });
+    world.storage.seed(seed);
+    expect(world.storage.dump()).not.toHaveProperty('lithium_auth');
+
+    const page = await world.openPage();
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+
+    const after = world.storage.dump();
+    expect(page.run('fbIsSignedIn()')).toBe(true);
+    expect(page.run('fbGetEmail()')).toBe('user@example.com');
+    expect(after.lithium_migration).toMatchObject({ from: 'v1', to: 2 });
+    expect(after.lithium_auth).toMatchObject({ schema: 1, seq: 1, uid: S.UID, email: 'user@example.com', emailVerified: true });
+    expect(typeof after.lithium_auth.refresh).toBe('string'); // presence only
+    expect(page.run('_sessionId')).toBe(after.lithium_auth.sessionId);
+    // The trusted seeds land in the migration's one set with the auth completion, and the startup
+    // pull finds the state clean (no landing rewrites the record).
+    const dataWrites = world.storage.writes.filter((w) => w.area === 'local' && w.op === 'set' && w.keys.includes('lithium_data'));
+    expect(dataWrites).toHaveLength(1);
+    expect(dataWrites[0].keys).toEqual(expect.arrayContaining(['lithium_auth', 'lithium_migration', 'lithium_sync_transit']));
+    expect(after.lithium_sync_transit.syncedCid).toBe(after.lithium_data.cid);
+    expect(after._fb_sync_baseline_uid).toBe(S.UID);
+    expect(S.storedFields(after).items).toEqual(S.LOCAL_ITEMS);
+    expect(page.run('fbGetSyncConflict()')).toBeNull();
+    expect(S.requestsOf(world.cloud, 'PATCH')).toHaveLength(0);
+    expect(page.errors).toEqual([]);
+  });
 });
 
 // Addendum B 0.9 (D18, review C1; user ruling 2026-12-03): a real account switch (a previous baseline
