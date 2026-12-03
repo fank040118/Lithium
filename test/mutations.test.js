@@ -335,7 +335,7 @@ describe('engines', () => {
     expect(d.engines[1]).not.toBe(engine);
   });
 
-  it('addEngine is idempotent by id: an engine already stored with that id is left as it is', () => {
+  it('addEngine id guard: an engine already stored with that id is left as it is', () => {
     const d = draftOf();
     const before = JSON.stringify(d.engines);
     apply(M().addEngine({ id: 'e1', name: 'Other', url: 'https://other.test/?q=%s' }), d);
@@ -442,10 +442,10 @@ describe('through LithiumStore.commit', () => {
 // Ruling R-T11h: only mutators whose re-run on a fresh snapshot is harmless are marked idempotent
 // (the page offers "save again" after a write of unknown outcome only for those).
 describe('idempotent marks', () => {
-  it('marks setGridColumns, selectEngine, addEngine and setClocks; never addItem (R-T12a), the last-writer-wins item edits, moves or deletes', () => {
+  it('marks setGridColumns, selectEngine and setClocks; never addItem (R-T12a) or addEngine (R-FIN1), the last-writer-wins item edits, moves or deletes', () => {
     expect(M().setGridColumns(9).idempotent).toBe(true);
     expect(M().selectEngine('bing').idempotent).toBe(true);
-    expect(M().addEngine({ id: 'e9', name: 'E', url: 'u' }).idempotent).toBe(true);
+    expect(M().addEngine({ id: 'e9', name: 'E', url: 'u' }).idempotent).toBeUndefined();
     expect(M().setClocks([], []).idempotent).toBe(true);
     expect(M().addItem(link()).idempotent).toBeUndefined();
     expect(M().deleteEngine('e1').idempotent).toBeUndefined();

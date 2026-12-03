@@ -6,11 +6,13 @@
 // other items or fields survive. Pure: no storage, no DOM, no UI state.
 //
 // Idempotent mutators (ruling R-T11h) carry `idempotent: true`: re-running one on a fresh snapshot
-// after the first run may already have landed changes nothing more and never reverts another page's
-// edit, so the page may offer "save again" after a write of unknown outcome. Not marked: last-writer-
-// wins edits (setItemFields, setItemSize, moves), whose re-run could revert a later edit of the same
-// field made elsewhere; deletes, whose re-run reports target-missing for the delete that landed; and
-// addItem (ruling R-T12a), whose re-run would bring back an item another page deleted meanwhile.
+// re-asserts only this page's own value and can neither duplicate nor resurrect anything, so the page
+// may offer "save again" after a write of unknown outcome. Marked: the user's own scalar choices
+// (setGridColumns, selectEngine) and setClocks (guarded by its precondition). Not marked: item edits
+// (setItemFields, setItemSize, moves), whose re-run could revert a later edit of the same field made
+// elsewhere; deletes, whose re-run reports target-missing for the delete that landed; and the adds
+// addItem / addEngine (rulings R-T12a, R-FIN1), whose re-run would bring back an item or engine
+// another page deleted meanwhile.
 //
 // Also home of the tree helpers findItem / removeItem / insertOrCombineItem (moved from app.js,
 // which keeps thin wrappers).
@@ -174,14 +176,15 @@
     });
   }
 
-  // Idempotent by id: an engine with this id already stored (a first run that landed) is left as it is.
+  // Not idempotent (ruling R-FIN1): a re-run would bring back an engine another page deleted. The id
+  // guard stays as defence in depth: an engine with this id already stored is left as it is.
   function addEngine(engine) {
     const added = N.deepClone(engine);
-    return idempotent((draft) => {
+    return (draft) => {
       if (draft.engines.some((e) => e.id === added.id)) return undefined;
       draft.engines.push(N.deepClone(added));
       return undefined;
-    });
+    };
   }
 
   // Deleting the selected engine falls back to the first available one (app.js deleteEngine).

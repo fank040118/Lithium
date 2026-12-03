@@ -588,10 +588,12 @@ describe('Task 11b fix round: save again only for idempotent mutators (ruling R-
     };
   }
 
-  // Ruling R-T12a: an add is not offered either (a re-run would bring back an item deleted elsewhere).
+  // Rulings R-T12a / R-FIN1: an add is not offered either (a re-run would bring back an item or
+  // engine deleted elsewhere).
   it.each([
     ['setItemFields', () => globalThis.LithiumMutations.setItemFields('l1', { name: 'Renamed' })],
     ['addItem', () => globalThis.LithiumMutations.addItem({ id: 'n1', type: 'link', name: 'N', url: 'https://n.test/', size: '1x1' })],
+    ['addEngine', () => globalThis.LithiumMutations.addEngine({ id: 'e1', name: 'E', url: 'https://e.test/?q=%s' })],
   ])('a non-idempotent write-unknown offers no Save again (%s)', async (_name, make) => {
     const { app } = await bootUnit({ seed: seedStoreRecords({ items: [{ id: 'l1', type: 'link', name: 'L', url: 'https://l.test/', size: '1x1' }] }) });
     landedButUnknown();
@@ -603,7 +605,6 @@ describe('Task 11b fix round: save again only for idempotent mutators (ruling R-
 
   it.each([
     ['setGridColumns', () => globalThis.LithiumMutations.setGridColumns(10), (f) => f.grid_columns === 10],
-    ['addEngine', () => globalThis.LithiumMutations.addEngine({ id: 'e1', name: 'E', url: 'https://e.test/?q=%s' }), (f) => f.engines.length === 1],
     ['selectEngine', () => globalThis.LithiumMutations.selectEngine('bing'), (f) => f.selected_engine === 'bing'],
   ])('idempotent re-run after a landed first write changes nothing (%s)', async (_name, make, check) => {
     const { app, cs, toastSpy } = await bootUnit();
