@@ -19,6 +19,7 @@ const EXPORTED_NAMES = [
   '_isDirty',
   '_isDirtyAgainst',
   '_onStoreEvent',
+  '_subscribeStore',
   '_parseUpdateTimeNs',
   '_updateTimeToMs',
   '_sameUpdateTime',

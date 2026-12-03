@@ -2415,6 +2415,8 @@ function _getSyncDebugState() {
     lastSyncDisplayTs: _lastSyncDisplayTs,
     accountDeleting: _accountDeleting,
     inflightUpload: _inflightUpload,
+    uploadScheduled: _syncTimer !== null,
+    syncBusy: _syncCurrent !== null || _syncQueue.length > 0,
   };
 }
 
