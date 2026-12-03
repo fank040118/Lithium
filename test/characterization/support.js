@@ -42,10 +42,21 @@ export function authKeys({ uid = UID, refresh = REFRESH } = {}) {
   return { _fb_refresh: refresh, _fb_uid: uid, _fb_email_verified: true, _fb_email: 'user@example.com' };
 }
 
+// Every world made by newWorld() in the current test; assertWorldsClean() (afterEach) checks and forgets them.
+const liveWorlds = [];
+
 export function newWorld({ accounts } = {}) {
   const world = createWorld({ cloud: (clock) => createCloudDouble({ clock, uid: UID, ...(accounts ? { accounts } : {}) }) });
   world.cloud.seedRefreshToken(REFRESH, UID);
+  liveWorlds.push(world);
   return world;
+}
+
+// One error policy (timers, storage/port listeners, deliveries, page scripts): no test may pass while
+// an exception was swallowed somewhere in its world.
+export function assertWorldsClean() {
+  const worlds = liveWorlds.splice(0);
+  for (const world of worlds) world.assertNoErrors();
 }
 
 export const gridNames = (page) => [...page.document.querySelectorAll('#grid-container .grid-item-name')]
@@ -53,7 +64,6 @@ export const gridNames = (page) => [...page.document.querySelectorAll('#grid-con
 
 export const requestOps = (cloud) => cloud.requests.map((r) => r.op);
 export const requestsOf = (cloud, op) => cloud.requests.filter((r) => r.op === op);
-
 
 // A device that is signed in as UID with a clean local state: local keys == `items`, a Known baseline
 // at `baselineTime`, rev counters as given. Returns the seed so a test can extend it.

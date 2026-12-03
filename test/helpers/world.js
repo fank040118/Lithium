@@ -10,11 +10,28 @@ import { createRuntime } from './runtimeDouble.js';
 // Multi-page world (spec §10.1): several extension pages (JSDOM, classic scripts executed through
 // node:vm so top-level let/const are shared like in a browser) plus an optional background vm
 // context, all on one fake clock, one chrome.storage double and one runtime port double.
+//
+// Context ids: pages are `page-N`; every background incarnation gets its own id `background#N`
+// (world.backgroundId). A closed page and a killed background are clock.discard()ed: an await chain
+// that was in flight never resumes, so a dead context cannot write.
+// Page-visible async settlement goes through clock.deliver so a frozen page holds it:
+//   fetch() and Response.json()/text()/arrayBuffer()/blob()  -> 'fetch-resolve'
+//   crypto.subtle.*                                          -> 'crypto-resolve' (backend clock-tracked)
+// The fetch backend is clock-tracked by the world, unless the cloud sets `tracksOwnRequests` (the
+// createCloudDouble does, so that a deliberately hung request is never waited on).
+// Errors: world.errors lists every exception caught anywhere (timers, listeners, deliveries, scripts);
+// world.assertNoErrors() throws if there is any (use it in afterEach).
+// Randomness: createWorld({ seed }) makes Math.random, crypto.getRandomValues and crypto.randomUUID in
+// every context deterministic (per-context streams derived from the seed); without a seed they are real.
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const EXTENSION_ID = 'lithium-test';
 const PAGE_URL = `chrome-extension://${EXTENSION_ID}/newtab.html`;
-const BACKGROUND_ID = 'background';
+const BACKGROUND_PREFIX = 'background#';
+const SUBTLE_METHODS = [
+  'digest', 'encrypt', 'decrypt', 'sign', 'verify', 'generateKey', 'deriveKey', 'deriveBits',
+  'importKey', 'exportKey', 'wrapKey', 'unwrapKey',
+];
 const BACKGROUND_FILE = 'background.js';
 const NO_BACKGROUND = 'background.js not present (stage 2)';
 
@@ -84,9 +101,48 @@ function define(target, name, value) {
   Object.defineProperty(target, name, { value, configurable: true, writable: true });
 }
 
+// mulberry32: small, fast, good enough for test interleavings.
+export function seededRandom(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function hashString(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i += 1) h = Math.imul(h ^ str.charCodeAt(i), 16777619);
+  return h >>> 0;
+}
+
+function fillRandom(view, rng) {
+  const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+  for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(rng() * 256);
+  return view;
+}
+
+function uuidFrom(rng) {
+  const b = fillRandom(new Uint8Array(16), rng);
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const hex = [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+function formatError({ ctxId, source, error }) {
+  return `[${ctxId ?? '-'} ${source}] ${error && error.stack ? error.stack : String(error)}`;
+}
+
 // `cloud` is a cloud double, or a factory `(clock) => cloud` for doubles that need the world's clock
 // (createCloudDouble): the world creates the clock, so the factory is the way to share it.
-export function createWorld({ storageMode = 'chrome', cloud: cloudOrFactory = null, coldStartMs = 0 } = {}) {
+// coldStartMs: Infinity means the background never restarts on its own (see also blockBackgroundStart).
+export function createWorld({
+  storageMode = 'chrome', cloud: cloudOrFactory = null, coldStartMs = 0, seed,
+} = {}) {
   if (storageMode !== 'chrome' && storageMode !== 'firefox') {
     throw new Error(`createWorld: unknown storageMode "${storageMode}"`);
   }
@@ -97,13 +153,64 @@ export function createWorld({ storageMode = 'chrome', cloud: cloudOrFactory = nu
   const runtime = createRuntime({ clock });
   const pages = [];
   let pageSeq = 0;
-  let background = null; // { context, registry, gen, log }
+  let background = null; // { id, context, registry, gen, log }
+  let backgroundSeq = 0;
+  const backgroundLogs = []; // logs of every incarnation, newest last
   let lastBackgroundOpts = null; // what a cold start re-runs after the background was killed
+  let startBlocked = false;
+  let wakePending = false; // a page connect is waiting for a background to start
+
+  const rngFor = (ctxId) => (seed === undefined ? null : seededRandom(hashString(`${seed}:${ctxId}`)));
+
+  const trackFetch = (p) => (cloud && cloud.tracksOwnRequests ? p : clock.track(p));
+
+  // Body readers settle in the reading context too.
+  function deliverResponse(ctxId, res) {
+    if (!res || typeof res !== 'object') return res;
+    for (const name of ['json', 'text', 'arrayBuffer', 'blob']) {
+      if (typeof res[name] !== 'function') continue;
+      const read = res[name].bind(res);
+      res[name] = () => {
+        let body;
+        try { body = read(); } catch (err) { body = Promise.reject(err); }
+        return clock.settle(ctxId, 'fetch-resolve', trackFetch(Promise.resolve(body)));
+      };
+    }
+    return res;
+  }
 
   // No cloud double: network calls fail like an offline browser instead of reaching the real network.
-  const worldFetch = cloud
-    ? cloud.fetch
-    : () => Promise.reject(new TypeError('Failed to fetch'));
+  function fetchFor(ctxId) {
+    return (url, options) => {
+      let backend;
+      try {
+        backend = cloud ? cloud.fetch(url, options) : Promise.reject(new TypeError('Failed to fetch'));
+      } catch (err) {
+        backend = Promise.reject(err);
+      }
+      return clock.settle(ctxId, 'fetch-resolve', trackFetch(Promise.resolve(backend))
+        .then((res) => deliverResponse(ctxId, res)));
+    };
+  }
+
+  // WebCrypto is real asynchronous work: track it and settle it in the calling context.
+  function cryptoFor(ctxId, rng) {
+    const real = globalThis.crypto;
+    const subtle = {};
+    for (const name of SUBTLE_METHODS) {
+      if (typeof real.subtle[name] !== 'function') continue;
+      subtle[name] = (...args) => {
+        let backend;
+        try { backend = real.subtle[name](...args); } catch (err) { backend = Promise.reject(err); }
+        return clock.settle(ctxId, 'crypto-resolve', clock.track(backend));
+      };
+    }
+    return {
+      subtle,
+      getRandomValues: (view) => (rng ? fillRandom(view, rng) : real.getRandomValues(view)),
+      randomUUID: () => (rng ? uuidFrom(rng) : real.randomUUID()),
+    };
+  }
 
   function buildChrome({ incognito, rawStorage, runtimeApi }) {
     return {
@@ -118,7 +225,8 @@ export function createWorld({ storageMode = 'chrome', cloud: cloudOrFactory = nu
     if (storageMode === 'firefox') target.browser = chromeApi;
   }
 
-  // Timer callbacks of a closed page / dead background must not run; uncaught errors are recorded.
+  // Timer callbacks of a closed page / dead background must not run (the clock also discards them);
+  // uncaught errors are recorded.
   function guardTimers(target, isAlive, onError) {
     for (const name of ['setTimeout', 'setInterval']) {
       const orig = target[name];
@@ -148,6 +256,7 @@ export function createWorld({ storageMode = 'chrome', cloud: cloudOrFactory = nu
     }
     virtualConsole.on('jsdomError', (err) => {
       errors.push(err);
+      clock.reportError(id, 'jsdom', err);
       consoleLog.push(`[jsdomError] ${err.stack || err.message}`);
     });
 
@@ -165,6 +274,7 @@ export function createWorld({ storageMode = 'chrome', cloud: cloudOrFactory = nu
 
     const recordError = (err) => {
       errors.push(err);
+      clock.reportError(id, 'uncaught', err);
       consoleLog.push(`[uncaught] ${err && err.stack ? err.stack : String(err)}`);
     };
     const registry = [];
@@ -174,8 +284,10 @@ export function createWorld({ storageMode = 'chrome', cloud: cloudOrFactory = nu
       rawStorage: raw,
       runtimeApi: runtime.pageApi(id, { incognito, url: PAGE_URL }),
     }));
-    define(window, 'fetch', worldFetch);
-    define(window, 'crypto', globalThis.crypto);
+    define(window, 'fetch', fetchFor(id));
+    const rng = rngFor(id);
+    define(window, 'crypto', cryptoFor(id, rng));
+    if (rng) window.Math.random = rng;
     define(window, 'localStorage', createMemoryStorage(seedLocalStorage));
     clock.installInto(window, id);
     guardTimers(window, () => !closed, recordError);
@@ -218,7 +330,7 @@ export function createWorld({ storageMode = 'chrome', cloud: cloudOrFactory = nu
         closed = true;
         runtime.closePage(id);
         for (const [ev, fn] of registry.splice(0)) ev.removeListener(fn);
-        clock.freeze(id);
+        clock.discard(id); // in-flight await chains of a closed document never resume
         const i = pages.indexOf(page);
         if (i >= 0) pages.splice(i, 1);
         window.close();
@@ -252,27 +364,50 @@ export function createWorld({ storageMode = 'chrome', cloud: cloudOrFactory = nu
     return { source: fs.readFileSync(file, 'utf8'), filename: file };
   }
 
+  // Service-worker globals real background code may use (stage 2 broker).
+  function installWorkerGlobals(sandbox, id, recordError) {
+    Object.assign(sandbox, {
+      URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal,
+      Headers, Request, Response, Event, EventTarget,
+      structuredClone: (v, o) => structuredClone(v, o),
+      atob: (s) => atob(s),
+      btoa: (s) => btoa(s),
+      queueMicrotask: (fn) => queueMicrotask(() => {
+        if (clock.isDiscarded(id)) return;
+        try { fn(); } catch (err) { recordError(err); }
+      }),
+    });
+  }
+
   function startBackground(opts = {}) {
     if (background) return background.context;
     const { source, filename } = readBackgroundSource(opts);
     lastBackgroundOpts = opts.source !== undefined ? { source, filename } : null;
+    wakePending = false;
 
+    const id = `${BACKGROUND_PREFIX}${++backgroundSeq}`;
     const sandbox = {};
     const context = vm.createContext(sandbox);
     const gen = { alive: true };
     const registry = [];
     const log = [];
-    background = { context, registry, gen, log };
+    background = { id, context, registry, gen, log };
+    backgroundLogs.push(log);
 
-    const recordError = (err) => log.push(`[uncaught] ${err && err.stack ? err.stack : String(err)}`);
-    const rawApi = trackedStorageApi(storage.api(BACKGROUND_ID), registry);
+    const recordError = (err) => {
+      clock.reportError(id, 'uncaught', err);
+      log.push(`[uncaught] ${err && err.stack ? err.stack : String(err)}`);
+    };
+    const rawApi = trackedStorageApi(storage.api(id), registry);
     installApis(sandbox, buildChrome({
       incognito: false,
       rawStorage: rawApi,
-      runtimeApi: runtime.backgroundApi(BACKGROUND_ID),
+      runtimeApi: runtime.backgroundApi(id),
     }));
-    sandbox.fetch = worldFetch;
-    sandbox.crypto = globalThis.crypto;
+    sandbox.fetch = fetchFor(id);
+    const rng = rngFor(id);
+    sandbox.crypto = cryptoFor(id, rng);
+    installWorkerGlobals(sandbox, id, recordError);
     sandbox.console = {
       log: (...a) => log.push(`[log] ${formatLog(a)}`),
       info: (...a) => log.push(`[info] ${formatLog(a)}`),
@@ -286,9 +421,10 @@ export function createWorld({ storageMode = 'chrome', cloud: cloudOrFactory = nu
         runScript(fs.readFileSync(file, 'utf8'), file, context);
       }
     };
-    clock.installInto(sandbox, BACKGROUND_ID);
+    clock.installInto(sandbox, id);
     guardTimers(sandbox, () => gen.alive, recordError);
     vm.runInContext('globalThis.self = globalThis', context);
+    if (rng) vm.runInContext('Math', context).random = rng;
 
     try {
       runScript(source, filename, context);
@@ -299,11 +435,13 @@ export function createWorld({ storageMode = 'chrome', cloud: cloudOrFactory = nu
     return context;
   }
 
+  // A terminated service worker runs no more code: its in-flight await chains never resume.
   function killBackground() {
     runtime.killBackground();
     if (!background) return;
     background.gen.alive = false;
     for (const [ev, fn] of background.registry) ev.removeListener(fn);
+    clock.discard(background.id);
     background = null;
   }
 
@@ -316,15 +454,23 @@ export function createWorld({ storageMode = 'chrome', cloud: cloudOrFactory = nu
   // A page connecting while no background runs wakes it after coldStartMs (fake clock). Stage 0 has
   // no background.js, so without a source remembered from startBackground({ source }) the wake is a
   // no-op: the connect simply stays pending until a test calls startBackground() itself.
-  runtime.onWake(() => {
+  // While blockBackgroundStart() is in effect (or coldStartMs is Infinity) the wake never starts it;
+  // unblockBackgroundStart() starts it after coldStartMs if a connect is still waiting.
+  function scheduleWake() {
+    if (startBlocked || Number(coldStartMs) === Infinity) return;
     clock.setTimeout(() => {
-      if (background) return;
+      if (background || startBlocked) return;
       try {
         startBackground(lastBackgroundOpts || {});
       } catch (err) {
         if (err.message !== NO_BACKGROUND) throw err;
       }
     }, coldStartMs);
+  }
+
+  runtime.onWake(() => {
+    wakePending = true;
+    scheduleWake();
   });
 
   return {
@@ -338,7 +484,23 @@ export function createWorld({ storageMode = 'chrome', cloud: cloudOrFactory = nu
     startBackground,
     killBackground,
     restartBrowser,
+    // The background cannot start (e.g. the browser refuses to spawn the service worker): connects
+    // stay pending. Explicit startBackground() calls still work.
+    blockBackgroundStart() { startBlocked = true; },
+    unblockBackgroundStart() {
+      startBlocked = false;
+      if (wakePending && !background) scheduleWake();
+    },
+    seed: seed === undefined ? null : seed,
+    get backgroundId() { return background ? background.id : null; },
     get backgroundContext() { return background ? background.context : null; },
     get backgroundLog() { return background ? background.log : []; },
+    get backgroundLogs() { return backgroundLogs.slice(); },
+    // Every exception caught in any context: { ctxId, source, error }.
+    get errors() { return clock.errors.slice(); },
+    assertNoErrors() {
+      if (!clock.errors.length) return;
+      throw new Error(`world: ${clock.errors.length} uncaught error(s):\n${clock.errors.map(formatError).join('\n')}`);
+    },
   };
 }

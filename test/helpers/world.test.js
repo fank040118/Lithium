@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { createWorld, readNewtabScripts } from './world.js';
+import { createWorld, readNewtabScripts, seededRandom } from './world.js';
+import { createCloudDouble } from './cloudDouble.js';
 
 const BG_STUB = `
 const api = globalThis.browser ?? globalThis.chrome;
@@ -245,3 +246,222 @@ describe('world', () => {
     expect(b.run('n')).toBe(1);
   });
 });
+
+const PORT_AND_GET = `
+  globalThis.log = [];
+  globalThis.port = chrome.runtime.connect({ name: 'p' });
+  port.onDisconnect.addListener(() => log.push('disconnect'));
+  globalThis.doGet = () => chrome.storage.local.get('k').then((r) => log.push('get:' + r.k));
+`;
+
+describe('world: frozen pages settle nothing until thaw (spec §10.1, C1)', () => {
+  for (const [order, expected] of [
+    [['storage-resolve', 'port-disconnect'], ['get:1', 'disconnect']],
+    [['port-disconnect', 'storage-resolve'], ['disconnect', 'get:1']],
+  ]) {
+    it(`get callback vs onDisconnect on thaw: ${order.join(' > ')}`, async () => {
+      const world = createWorld();
+      world.startBackground({ source: 'chrome.runtime.onConnect.addListener((p) => { globalThis.bgPort = p; });' });
+      const page = await world.openPage({ scripts: [] });
+      page.run(PORT_AND_GET);
+      await world.clock.flush();
+      world.storage.seed({ k: 1 });
+      page.freeze();
+      page.run('doGet()');
+      await world.clock.flush();
+      world.backgroundContext.bgPort.disconnect();
+      await world.clock.advance(100);
+      expect(page.run('JSON.stringify(log)')).toBe('[]');
+      await page.thaw({ order });
+      await world.clock.flush();
+      expect(JSON.parse(page.run('JSON.stringify(log)'))).toEqual(expected);
+      world.assertNoErrors();
+    });
+  }
+
+  it('fetch and Response.json in a frozen page settle only on thaw', async () => {
+    const world = createWorld({ cloud: (clock) => createCloudDouble({ clock }) });
+    world.cloud.setDoc('test-uid', { items: [] });
+    const page = await world.openPage({ scripts: [] });
+    page.run(`globalThis.steps = [];
+      globalThis.go = async () => {
+        const res = await fetch('https://firestore.googleapis.com/v1/projects/p/databases/(default)/documents/users/test-uid/data/settings');
+        steps.push('fetch:' + res.status);
+        await res.json();
+        steps.push('json');
+      };`);
+    page.freeze();
+    page.run('go()');
+    await world.clock.advance(1000);
+    expect(page.run('steps.length')).toBe(0);
+    expect(world.clock.heldLabels(page.id)).toEqual(['fetch-resolve']);
+    await page.thaw();
+    await world.clock.flush();
+    expect(JSON.parse(page.run('JSON.stringify(steps)'))).toEqual(['fetch:401', 'json']); // no id token: any settled response will do
+  });
+
+  it('a hung cloud request neither settles nor blocks flush', async () => {
+    const world = createWorld({ cloud: (clock) => createCloudDouble({ clock }) });
+    world.cloud.hangNext('GET');
+    const page = await world.openPage({ scripts: [] });
+    page.run(`globalThis.done = 0; fetch('https://firestore.googleapis.com/v1/projects/p/databases/(default)/documents/users/test-uid/data/settings').then(() => { done = 1; });`);
+    await world.clock.advance(60000);
+    expect(page.run('done')).toBe(0);
+  });
+});
+
+describe('world: dead contexts run no more code (I1)', () => {
+  it("a killed background's in-flight await chain does not write storage.session", async () => {
+    const world = createWorld();
+    world.startBackground({ source: `
+      chrome.runtime.onConnect.addListener(async () => {
+        await chrome.storage.session.get('x');
+        await crypto.subtle.digest('SHA-256', new TextEncoder().encode('x'.repeat(100000)));
+        await chrome.storage.session.set({ zombie: Date.now() });
+      });` });
+    const firstId = world.backgroundId;
+    const page = await world.openPage({ scripts: [] });
+    page.run("chrome.runtime.connect({ name: 'p' })");
+    await world.clock.drainDeliveries(); // the chain is now waiting on the digest (real async work)
+    world.killBackground();
+    await world.clock.flush();
+    expect(world.session.dump()).toEqual({});
+    expect(world.storage.writes).toEqual([]);
+    expect(world.clock.isDiscarded(firstId)).toBe(true);
+  });
+
+  it("a closed page's in-flight await chain does not write storage.local", async () => {
+    const world = createWorld();
+    const page = await world.openPage({ scripts: [] });
+    page.run("(async () => { await chrome.storage.local.get('a'); await chrome.storage.local.get('a'); await chrome.storage.local.set({ afterClose: 1 }); })()");
+    page.close();
+    await world.clock.flush();
+    expect(world.storage.dump()).toEqual({});
+  });
+
+  it('each background incarnation has its own context id', async () => {
+    const world = createWorld();
+    world.startBackground({ source: "chrome.storage.session.set({ boot: 1 });" });
+    const first = world.backgroundId;
+    await world.clock.flush();
+    world.killBackground();
+    world.startBackground({ source: "chrome.storage.session.set({ boot: 2 });" });
+    await world.clock.flush();
+    expect(first).toBe('background#1');
+    expect(world.backgroundId).toBe('background#2');
+    expect(world.storage.writes.map((w) => w.ctxId)).toEqual(['background#1', 'background#2']);
+  });
+});
+
+describe('world: background start can be blocked (I4)', () => {
+  const SRC = 'chrome.runtime.onConnect.addListener((p) => p.postMessage("hi"));';
+  const CONNECT = "globalThis.got = []; globalThis.port = chrome.runtime.connect({ name: 'p' }); port.onMessage.addListener((m) => got.push(m));";
+
+  it('blockBackgroundStart keeps the connect pending; unblock starts after coldStartMs', async () => {
+    const world = createWorld({ coldStartMs: 50 });
+    world.startBackground({ source: SRC });
+    world.killBackground();
+    world.blockBackgroundStart();
+    const page = await world.openPage({ scripts: [] });
+    page.run(CONNECT);
+    await world.clock.advance(10 * 60 * 1000);
+    expect(world.backgroundContext).toBeNull();
+    expect(page.run('got.length')).toBe(0);
+    world.unblockBackgroundStart();
+    await world.clock.advance(49);
+    expect(world.backgroundContext).toBeNull();
+    await world.clock.advance(1);
+    expect(world.backgroundContext).not.toBeNull();
+    expect(page.run('JSON.stringify(got)')).toBe('["hi"]');
+  });
+
+  it('coldStartMs Infinity never restarts the background on its own', async () => {
+    const world = createWorld({ coldStartMs: Infinity });
+    world.startBackground({ source: SRC });
+    world.killBackground();
+    const page = await world.openPage({ scripts: [] });
+    page.run(CONNECT);
+    await world.clock.advance(10 * 60 * 1000);
+    expect(world.backgroundContext).toBeNull();
+  });
+});
+
+describe('world: WebCrypto is clock-tracked (I5)', () => {
+  it('flush waits for a digest -> storage.set chain', async () => {
+    const world = createWorld();
+    const page = await world.openPage({ scripts: [] });
+    page.run("globalThis.done = 0; crypto.subtle.digest('SHA-256', new TextEncoder().encode('x'.repeat(100000))).then((buf) => chrome.storage.local.set({ h: buf.byteLength })).then(() => { done = 1; });");
+    await world.clock.flush();
+    expect(page.run('done')).toBe(1);
+    expect(world.storage.dump()).toEqual({ h: 32 });
+  });
+
+  it('a digest in a frozen page settles on thaw ("crypto-resolve")', async () => {
+    const world = createWorld();
+    const page = await world.openPage({ scripts: [] });
+    page.freeze();
+    page.run("globalThis.done = 0; crypto.subtle.digest('SHA-256', new Uint8Array([1])).then(() => { done = 1; });");
+    await world.clock.flush();
+    expect(page.run('done')).toBe(0);
+    expect(world.clock.heldLabels(page.id)).toEqual(['crypto-resolve']);
+    await page.thaw();
+    expect(page.run('done')).toBe(1);
+  });
+
+  it('the background has crypto and the service-worker globals stage 2 needs', async () => {
+    const world = createWorld();
+    const ctx = world.startBackground({ source: `
+      globalThis.kinds = [typeof URL, typeof TextEncoder, typeof TextDecoder, typeof AbortController,
+        typeof structuredClone, typeof queueMicrotask, typeof atob, typeof btoa, typeof crypto.randomUUID];
+      crypto.subtle.digest('SHA-256', new TextEncoder().encode('a'))
+        .then((b) => chrome.storage.session.set({ len: b.byteLength }));` });
+    await world.clock.flush();
+    expect(ctx.kinds.every((k) => k === 'function')).toBe(true);
+    expect(world.session.dump()).toEqual({ len: 32 });
+  });
+});
+
+describe('world: one error policy (I6)', () => {
+  it('storage listener, port listener and timer errors all reach world.errors; flush still resolves', async () => {
+    const world = createWorld();
+    world.startBackground({ source: "chrome.runtime.onConnect.addListener((p) => { p.onMessage.addListener(() => { throw new Error('bg-port'); }); });" });
+    const page = await world.openPage({ scripts: [] });
+    page.run("chrome.storage.local.onChanged.addListener(() => { throw new Error('page-storage'); });");
+    page.run("globalThis.p = chrome.runtime.connect({ name: 'p' }); p.postMessage(1); setTimeout(() => { throw new Error('page-timer'); }, 0);");
+    world.storage.api('x').local.set({ a: 1 });
+    await world.clock.flush();
+    const seen = world.errors.map((e) => [e.ctxId, e.source, e.error.message]);
+    expect(seen).toEqual(expect.arrayContaining([
+      [page.id, 'storage-listener', 'page-storage'],
+      ['background#1', 'port-listener', 'bg-port'],
+      [page.id, 'uncaught', 'page-timer'],
+    ]));
+    expect(seen).toHaveLength(3);
+    expect(() => world.assertNoErrors()).toThrow(/3 uncaught error/);
+  });
+
+  it('assertNoErrors passes on a clean world', async () => {
+    const world = createWorld();
+    await world.openPage({ scripts: [] });
+    expect(() => world.assertNoErrors()).not.toThrow();
+  });
+});
+
+describe('world: seedable randomness (m3)', () => {
+  it('the same seed gives the same Math.random / randomUUID per context; no seed stays real', async () => {
+    const draw = async (seed) => {
+      const world = createWorld({ seed });
+      const page = await world.openPage({ scripts: [] });
+      return page.run('[Math.random(), crypto.randomUUID(), crypto.getRandomValues(new Uint8Array(4)).join()].join("|")');
+    };
+    const a = await draw(42);
+    expect(await draw(42)).toBe(a);
+    expect(await draw(43)).not.toBe(a);
+    expect(a.split('|')[1]).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(createWorld({ seed: 7 }).seed).toBe(7);
+    expect(createWorld().seed).toBeNull();
+    const r = seededRandom(1);
+    expect(seededRandom(1)()).toBe(r());
+  });
+});
+

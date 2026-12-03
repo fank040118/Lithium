@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, afterEach } from 'vitest';
 import * as S from './support.js';
 
 // Characterization of the session chain as of stage 0 (spec §10.2): sign-out, account switch and the
@@ -9,6 +9,8 @@ const AUTH_AND_BASELINE_KEYS = [
 ];
 
 describe('session chain (current behavior)', () => {
+  afterEach(() => S.assertWorldsClean());
+
   // 阶段 3a 起按规格 §8.2 改变：认证键并入 lithium_auth（D8 的 sessionId CAS），登出时基线失效随认证记录一并处理；阶段 3b 起按规格 §4.6：基线与 _fb_sync_baseline_uid 并入同步记录（baseUid）
   it('sign-out removes auth and baseline keys but keeps baseline uid and rev keys', async () => {
     const world = S.newWorld();

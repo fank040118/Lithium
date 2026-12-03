@@ -14,9 +14,6 @@ import { preconditionOf, preconditionViolations } from './setupSignedInFirebase.
 //     PATCH body : {fields:{items,engines,clocks:stringValue(JSON), selected_engine:stringValue,
 //                           grid_columns,updated_at,format_version:integerValue}}, no updateMask.
 
-// Captured at load so vi.useFakeTimers() in a test cannot stall settlement.
-const realSetImmediate = typeof setImmediate === 'function' ? setImmediate : (fn) => setTimeout(fn, 0);
-
 export const FAIL_OPS = ['GET', 'PATCH', 'DELETE', 'token', 'signIn', 'signUp', 'lookup', 'deleteAccount', 'sendOobCode'];
 
 // Fields firebase.js stores as JSON strings (spec appendix A); decoded by getDoc.
@@ -91,12 +88,11 @@ export function createCloudDouble({
   let lastMicros = 0;
 
   const wallMs = () => (clock ? clock.wall() : Date.now());
-  // The clock sees a tracked promise as done the instant it settles, which can be before the awaiting
-  // page code has taken its next step (and tracked the next call): flush() would return between
-  // `await fetch()` and `await res.json()`. Hold the tracking one real-I/O hop past the settlement.
-  const hop = () => new Promise((resolve) => realSetImmediate(resolve));
+  // Backend-side tracking: clock.track holds the work one real-I/O hop past settlement, so flush()
+  // cannot return between `await fetch()` and `await res.json()`. The page-visible settlement
+  // (clock.deliver 'fetch-resolve', held while a page is frozen) is added by world.js per context.
   const track = (p) => {
-    if (clock) clock.track(Promise.resolve(p).then(hop, hop));
+    if (clock) clock.track(p);
     return p;
   };
 
@@ -352,6 +348,9 @@ export function createCloudDouble({
   return {
     fetch,
     requests,
+    // Every settling response is clock-tracked here (hung requests deliberately are not); world.js
+    // must not track fetch() again.
+    tracksOwnRequests: true,
 
     // fields: plain decoded values (arrays/objects become JSON strings, like firebase.js); null removes the doc.
     setDoc(forUid, fields, { formatVersion } = {}) {

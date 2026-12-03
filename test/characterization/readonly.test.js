@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, afterEach } from 'vitest';
 import * as S from './support.js';
 
 // Characterization of the read-only firewall as of stage 0 (spec §10.2): when loadAll() cannot read
@@ -12,6 +12,8 @@ const startpageWrites = (world) => world.storage.writes
 const toastOf = (page) => page.document.getElementById('app-toast');
 
 describe('read-only firewall (current behavior)', () => {
+  afterEach(() => S.assertWorldsClean());
+
   // 阶段 1 起：不再显示默认数据，按 §4.3 read-failed；只读页不写入、不同步（D11），提示文案与触发点随之改变
   it('load failure keeps defaults in memory and blocks writes', async () => {
     const world = S.newWorld();

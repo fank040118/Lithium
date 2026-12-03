@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, afterEach } from 'vitest';
 import { preconditionOf } from '../helpers/setupSignedInFirebase.js';
 import * as S from './support.js';
 
@@ -6,6 +6,8 @@ import * as S from './support.js';
 // on purpose; every such test carries the comment naming the stage and the spec section.
 
 describe('sync main chain (current behavior)', () => {
+  afterEach(() => S.assertWorldsClean());
+
   // 阶段 2 起按规格 §4.6 改变：_editRev / _syncedRev 退役（D7），按 cid 判脏；startpage_* 与两个 rev 键并入数据记录（§8.2）。基线键 _fb_cloud_update_time 在阶段 3b 并入同步记录（§4.6）
   it('edit then upload: a debounced PATCH carries the baseline precondition and marks the rev synced', async () => {
     const world = S.newWorld();
