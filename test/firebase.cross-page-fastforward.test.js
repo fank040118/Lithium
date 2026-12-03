@@ -58,6 +58,24 @@ function gateNextPatch(world) {
   return state;
 }
 
+// Real Firestore omits `fields` for a document without any; the cloud double sends `fields: {}`.
+// While armed, a GET of a field-less document is answered without the key (spec §7.3 'empty').
+function omitEmptyFields(world) {
+  const orig = world.cloud.fetch;
+  world.cloud.fetch = (url, options = {}) => {
+    const p = orig(url, options);
+    if (String(options.method || 'GET').toUpperCase() !== 'GET') return p;
+    return Promise.resolve(p).then(async (res) => {
+      if (res.status !== 200) return res;
+      const body = await res.clone().json();
+      if (!body.fields || Object.keys(body.fields).length > 0) return res;
+      delete body.fields;
+      return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+  };
+  return () => { world.cloud.fetch = orig; };
+}
+
 async function advanceUntil(world, cond, { stepMs = 10, maxMs = 20000 } = {}) {
   for (let waited = 0; !cond() && waited < maxMs; waited += stepMs) await world.clock.advance(stepMs);
   if (!cond()) throw new Error('advanceUntil: condition not reached');
@@ -369,6 +387,28 @@ describe('R-DC2: a stale pending conflict is dropped', () => {
     expect(conflictOf(a)).not.toBeNull();
     expect(dialogOpen(a)).toBe(true);
   });
+  it('R-DC3: another page\'s cloudEmpty adoption (synced cid kept, newer baseline) keeps the conflict', async () => {
+    const { world, pages: [a, b] } = await signedInPages(2);
+    // A third device writes; B's manual upload (record clean: its cid is the synced one) conflicts.
+    world.cloud.setDoc(S.UID, S.docFields([L1, { ...L2, name: 'Remote' }]));
+    await S.runSettled(world, b, 'syncToCloud({ force: true })');
+    const pending = conflictOf(b);
+    expect(pending).not.toBeNull();
+    expect(pending.syncedCidAtConflict).toBe(storedSync(world).syncedCid);
+    expect(storedRecord(world).cid).toBe(storedSync(world).syncedCid);
+    // The third device empties the document; A's automatic pull adopts it (cloudEmpty), writing a
+    // newer baseline with the synced cid unchanged.
+    world.cloud.setDoc(S.UID, {});
+    const restore = omitEmptyFields(world);
+    const syncedBefore = storedSync(world).syncedCid;
+    await S.runSettled(world, a, 'syncFromCloud()');
+    restore();
+    await world.clock.advance(200);
+    expect(json(a, '_getCloudBaseline().baseline.raw')).toBe(world.cloud.getDoc(S.UID).updateTime);
+    expect(storedSync(world).syncedCid).toBe(syncedBefore);
+    expect(conflictOf(b)).not.toBeNull();
+    expect(dialogOpen(b)).toBe(true);
+  });
 });
 
 describe('_syncViewSeq: an overlapped sync-view read', () => {
@@ -397,5 +437,28 @@ describe('_syncViewSeq: an overlapped sync-view read', () => {
     await S.runSettled(world, a, '(__releaseRead(), __heldEvent)');
     expect(memBaseline(a)).toBe(t1);
     expect(json(a, '_syncedCid')).toBe(storedSync(world).syncedCid);
+  });
+});
+
+describe('R-DC1 direction 2: store gates', () => {
+  it('a quarantined page does not adopt another page\'s sync view', async () => {
+    const world = S.newWorld();
+    const doc = world.cloud.setDoc(S.UID, S.docFields([L1, L2]));
+    world.storage.seed({
+      ...S.signedInSeed({ items: [L1, L2], baselineTime: doc.updateTime }),
+      ...seedStoreRecords(S.docFields([L1, L2]), { syncedCid: true }),
+      lithium_quarantine: { origin: 'local', droppedCount: 1, backupKey: 'lithium_backup_9', consent: null, at: 1 },
+    });
+    const a = await world.openPage();
+    const b = await world.openPage();
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    expect(json(a, 'LithiumStore.status().quarantined')).toBe(true);
+    const before = memBaseline(a);
+    // A newer view for this account whose synced cid is A's record (A would adopt it otherwise).
+    const newer = '2026-06-01T00:00:00.000001Z';
+    await S.runSettled(world, b, `LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(newer)} }, baseUid: ${JSON.stringify(S.UID)} }))`);
+    await world.clock.advance(200);
+    expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
+    expect(memBaseline(a)).toBe(before);
   });
 });

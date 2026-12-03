@@ -1235,8 +1235,9 @@ function _compareSnapshots(local, cloud) {
 // info shape { isAccountSwitch, localShortcutCount, localFolderCount,
 // cloudShortcutCount, cloudFolderCount, localEditTime (ms, 0 = unknown),
 // cloudUpdateTime (ms, 0 = none), cloudRaw, cloudState, cloudLossy,
-// cloudBackupKey, trigger } (built only by _recordConflict), so any omitted
-// field here would silently drop from the pending state.
+// cloudBackupKey, trigger, syncedCidAtConflict } (built only by
+// _recordConflict), so any omitted field here would silently drop from the
+// pending state. fbGetSyncConflict hands out a shallow copy of all of it.
 //   cloudLossy: the cloud document could not be represented without loss
 //     (D12, §6.7); the dialog does not show it yet (stage 4).
 //   cloudBackupKey: the backup of that lossy cloud's raw; null when it is not
@@ -1245,6 +1246,10 @@ function _compareSnapshots(local, cloud) {
 //     'empty' (a document without fields) or 'not-found' (GET 404) — the
 //     latter two are the cloud-absent marks of spec §7.3.
 //   cloudRaw: that GET's raw updateTime; null for 'not-found'.
+//   syncedCidAtConflict: this page's synced cid when the conflict was
+//     recorded (ruling R-DC3; internal, the dialog does not show it). R-DC2
+//     drops the conflict only once the stored synced cid has moved away from
+//     it, i.e. some page has since uploaded or landed.
 function _setConflictPending(info) {
   _conflictPending = info;
 }
@@ -1273,6 +1278,7 @@ function _recordConflict(ctx, {
     cloudLossy,
     cloudBackupKey,
     trigger,
+    syncedCidAtConflict: _syncedCid,
   });
   ctx.notifyConflict = true;
   _syncState = 'idle';
@@ -2590,12 +2596,16 @@ function _onStoreEvent(event) {
 // view overlapped (_syncViewSeq) is used: the synced cid follows it as
 // before. Then, when the stored view names this account's cloud version
 // (_viewDescribesCloud):
-//  - R-DC2: a pending conflict whose local record is exactly the stored
-//    synced one, under a stored baseline strictly newer than the cloud
+//  - R-DC2 (tightened by R-DC3): a pending conflict whose local record is
+//    exactly the stored synced one, that synced cid different from the one
+//    this page had when the conflict was recorded (syncedCidAtConflict), under
+//    a stored baseline strictly newer than the cloud
 //    version the conflict saw, is stale — another page has since uploaded
 //    this very record (or landed the cloud onto it), so local == cloud. A
-//    view not newer than the conflict (e.g. a cloudEmpty adoption keeping the
-//    old synced cid) proves nothing and keeps it. It is dropped, the view
+//    view that kept the synced cid (e.g. another page's cloudEmpty adoption)
+//    or is not newer than the conflict proves nothing and keeps it (the
+//    newer check still matters: a cross-page race can pair a moved synced cid
+//    with an older baseline). It is dropped, the view
 //    adopted, and auto-sync resumes; _updateSyncUI closes the dialog and the
 //    hint. Not for an account-switch conflict (the user must pick a side for
 //    the new account) nor while the store is initializing, read-only or
@@ -2629,6 +2639,11 @@ async function _afterSyncEvent() {
   if (_conflictPending) {
     if (_conflictPending.isAccountSwitch) return;
     if (_storeInitializing() || _storeReadOnly() || _storeQuarantined()) return;
+    // R-DC3: the stored synced cid must have moved since the conflict (an
+    // upload or landing happened) — a view that merely moved the baseline,
+    // e.g. another page's cloudEmpty adoption keeping the synced cid, proves
+    // nothing about this conflict.
+    if (view.syncedCid === _conflictPending.syncedCidAtConflict) return;
     if (record.cid !== view.syncedCid) return;
     if (!_storedNewerThan(view, _conflictPending.cloudRaw)) return;
     _adoptSyncView(view, epoch);
