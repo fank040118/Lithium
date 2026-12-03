@@ -517,6 +517,7 @@ function _baselineToView(baseline) {
 // instead of the previous account's (the store write itself went through).
 function _adoptSyncView(view, epoch = _authEpoch) {
   if (epoch !== _authEpoch) return;
+  _syncViewSeq += 1;
   _cloudBaseline = _baselineFromView(view.baseline);
   _lastCloudTs = _cloudBaseline.kind === 'known' ? _updateTimeToMs(_cloudBaseline.raw) : 0;
   _baselineUid = view.baseUid || null;
@@ -618,16 +619,51 @@ function _clearSyncViewRetry() {
   _syncViewRetryIndex = 0;
 }
 
-// Re-reads the synced cid into memory (after a store write that set it, or a
-// sync event). Resolves the fresh syncedCid; null when unreadable, which the
-// caller judges dirty. A failed read keeps this page's last known copy: nulling
-// it would make every later scheduling check dirty until the next sync event.
-async function _refreshSyncedCid() {
+// Bumped by every write of the in-memory sync view (_adoptSyncView, and the
+// synced cid of _refreshSyncView). An adoption driven by a store event without
+// the sync lock (rulings R-DC1 direction 2, R-DC2) reads the view first and
+// gives up when anything else wrote memory meanwhile: its read may be older.
+let _syncViewSeq = 0;
+
+// Re-reads the sync view and its synced cid into memory (after a store write
+// that set it, or a sync event). Resolves the fresh view, or null when
+// unreadable. A failed read keeps this page's last known copy: nulling it
+// would make every later scheduling check dirty until the next sync event.
+async function _refreshSyncView() {
   const epoch = _authEpoch;
   const view = await _readSyncView();
   if (!view) return null;
-  if (epoch === _authEpoch) _syncedCid = view.syncedCid || null;
-  return view.syncedCid || null;
+  if (epoch === _authEpoch) {
+    _syncedCid = view.syncedCid || null;
+    _syncViewSeq += 1;
+  }
+  return view;
+}
+
+// The fresh synced cid (see _refreshSyncView); null when unreadable, which the
+// caller judges dirty.
+async function _refreshSyncedCid() {
+  const view = await _refreshSyncView();
+  return view ? view.syncedCid || null : null;
+}
+
+// Rulings R-DC1 / R-DC2: the stored sync view names, for the signed-in
+// account, the cloud version whose content is the record syncedCid — every
+// write of a Known baseline (upload success, landing, adoption) writes the
+// synced cid in the same store write. `raw`, when given, must be that very
+// version (a GET's updateTime, string-equal).
+function _viewDescribesCloud(view, raw) {
+  if (!view || !view.baseline || view.baseline.kind !== 'known') return false;
+  if (!_uid || view.baseUid !== _uid) return false;
+  if (typeof view.syncedCid !== 'string' || !view.syncedCid) return false;
+  if (!_knownBaseline(view.baseline.raw)) return false;
+  return raw === undefined || view.baseline.raw === raw;
+}
+
+// The record is the stored synced one or a descendant of it.
+function _isOrDescends(record, syncedCid) {
+  return !!record && typeof record.cid === 'string'
+    && (record.cid === syncedCid || LithiumRecords.descends(record.anc, syncedCid));
 }
 
 // Read-only view of the in-memory baseline (tests and diagnostics).
@@ -1678,6 +1714,7 @@ async function _uploadTask(ctx, { manual }) {
     ctx.budget.baselineGet -= 1;
     const pull = await _pullCore(ctx, {
       mode: 'forced', trigger: 'baseline', compareWhenClean: manual || compareFirst, reuseStorageRead: true,
+      fastForward: true,
     });
     _noteJudged(ctx, pull);
     const stop = _uploadStopAfterPull(pull);
@@ -1688,6 +1725,7 @@ async function _uploadTask(ctx, { manual }) {
     ctx.budget.recoveryGet -= 1;
     const pull = await _pullCore(ctx, {
       mode: 'forced', trigger: 'upload-precondition', compareWhenClean: manual || compareFirst, reuseStorageRead: true,
+      fastForward: true,
     });
     _noteJudged(ctx, pull);
     const stop = _uploadStopAfterPull(pull);
@@ -1822,8 +1860,10 @@ async function _pushWithRecovery(ctx, {
     // A whole PATCH round trip separates this pull from the body's §8 re-read
     // (another tab may have signed out meanwhile), so it re-reads storage
     // itself before landing or writing keys back.
+    // R-DC1: fast-forward allowed; compareWhenClean (manual upload,
+    // choose-local) and a pending conflict exclude it inside _pullCore.
     const pull = await _pullCore(ctx, {
-      mode: 'forced', trigger: 'upload-precondition', compareWhenClean,
+      mode: 'forced', trigger: 'upload-precondition', compareWhenClean, fastForward: true,
     });
     _noteJudged(ctx, pull);
     const next = afterRecoveryPull(pull);
@@ -2028,10 +2068,16 @@ function syncToCloud(options = {}) {
 // expectedLocal: choose-cloud's store snapshot captured at click time (D10);
 // otherwise the pull takes the current one. relanded: this is the one re-pull
 // after a local-changed landing (_afterLocalChanged).
+// fastForward (ruling R-DC1): the caller allows the descendant fast-forward
+// below — an automatic pull, and an automatic upload's baseline / recovery
+// pulls and its pull after a rejected precondition. Never for choose-cloud,
+// the manual pull or a comparing pull (compareWhenClean: manual upload,
+// choose-local, the D7 / D29 upload-compare), whose purpose is the compare.
 // The landing goes through LithiumStore.replace (stage 2 Task 11), so a store
 // is required; the page re-renders from the store's data event.
 async function _pullCore(ctx, {
   mode, trigger, compareWhenClean = false, reuseStorageRead = false, expectedLocal = null, relanded = false,
+  fastForward = false,
 }) {
   // ctx.emptyCloudCid (ruling R-T13e): the record this pull saw an empty cloud
   // for (cloudEmpty); null otherwise. The upload task's import candidate.
@@ -2155,8 +2201,9 @@ async function _pullCore(ctx, {
   const store = globalThis.LithiumStore;
   if (!expectedLocal) await store.refresh();
   if (!ctx.alive()) return sessionChanged();
-  const syncedCidNow = expectedLocal ? null : await _refreshSyncedCid();
+  const viewNow = expectedLocal ? null : await _refreshSyncView();
   if (!ctx.alive()) return sessionChanged();
+  const syncedCidNow = viewNow ? viewNow.syncedCid || null : null;
   const local = expectedLocal || store.snapshot();
   // A fork seen after this snapshot is not covered by the compare below (R-T13e).
   const forkSeqAtSnapshot = _forkSeq;
@@ -2177,6 +2224,33 @@ async function _pullCore(ctx, {
     // re-queue them here instead of waiting for the next user edit.
     if (_isDirty()) scheduleSyncToCloud();
     return { applied: true, outcome: 'unchanged' };
+  }
+
+  // Ruling R-DC1 (descendant fast-forward; a narrow D5c ahead of stage 3b):
+  // another page of this profile uploaded (or landed) since this page last
+  // adopted the sync view, so the in-memory baseline is stale while the stored
+  // view is current. When the GET returned exactly the stored version and the
+  // local record is that synced record or a descendant of it (D7: a dirty
+  // descendant uploads normally), the cloud holds our own ancestor: adopt the
+  // stored view into memory and skip the compare, which would turn the other
+  // page's upload plus this page's edit into a false conflict. The caller then
+  // PATCHes with the adopted precondition (a clean record needs no PATCH). A
+  // third device's write (GET time != stored baseline) still goes to the
+  // compare below, as does anything not fully covered here: a pending
+  // conflict, an uncompared fork (D29), a quarantined store, or a caller whose
+  // purpose is the compare (see fastForward above). Taken synchronously after
+  // the R-T11g reads, so the view and the snapshot are the ones just read.
+  // After the auto "unchanged" path above, which keeps its own behaviour when
+  // memory is current.
+  if (fastForward && mode !== 'resolve-cloud' && !expectedLocal && !pendingRules && !compareWhenClean
+      && !_forkUncompared() && !_storeQuarantined() && local.fields !== null
+      && _viewDescribesCloud(viewNow, cloudUpdateTime) && _isOrDescends(local, viewNow.syncedCid)) {
+    _adoptSyncView(viewNow);
+    _syncState = 'idle';
+    _updateSyncUI(cloudTsMs);
+    // A standalone automatic pull has no upload of its own to follow.
+    if (mode === 'auto' && _isDirty()) scheduleSyncToCloud();
+    return { applied: true, outcome: 'unchanged', fastForward: true };
   }
 
   const f = doc.fields;
@@ -2272,7 +2346,7 @@ async function _pullCore(ctx, {
       store, cloudSnap, cloudChanged: cloudNorm.changed, cloudTsMs, syncedView, adoptWritten, recordDifferent, sessionChanged,
       repull: () => (relanded
         ? null
-        : _pullCore(ctx, { mode, trigger, compareWhenClean, relanded: true })),
+        : _pullCore(ctx, { mode, trigger, compareWhenClean, relanded: true, fastForward })),
     });
   }
   if (result.status !== 'ok') return _landingNotWritten(result.status, sessionChanged);
@@ -2406,7 +2480,9 @@ function _runPullTask(options = {}) {
       _syncState = 'downloading';
       _lastSyncError = null;
       _updateSyncUI();
-      return _pullCore(ctx, { mode, trigger }).catch(_markSyncErrorAndThrow);
+      // R-DC1: only an automatic pull may fast-forward; a forced one (manual
+      // pull, account-switch pull) compares as before.
+      return _pullCore(ctx, { mode, trigger, fastForward: mode === 'auto' }).catch(_markSyncErrorAndThrow);
     },
   });
 }
@@ -2448,7 +2524,10 @@ function scheduleSyncToCloud() {
 //  - data from this page's own edit or rebuild: an upload when dirty. A
 //    landing schedules its own re-upload (_pullCore); another page's edit is
 //    that page's to upload, so it schedules nothing here in stage 2;
-//  - sync: another page uploaded or landed: re-read the synced cid;
+//  - sync: another page uploaded or landed: re-read the sync view
+//    (_afterSyncEvent: the synced cid; R-DC1 direction 2 and R-DC2);
+//  - data while a conflict is pending: R-DC2 (the record may have caught up
+//    with a sync view that arrived first);
 //  - quarantine: this page's consent lifted the pause (a quarantined -> not
 //    quarantined transition, source 'self'): the upload it was holding back
 //    (_afterQuarantineLifted); other pages leave it to that page;
@@ -2470,9 +2549,10 @@ function _onStoreEvent(event) {
       if (event.source === 'self' && (event.kind === 'edit' || event.kind === 'rebuild') && _isDirty()) {
         scheduleSyncToCloud();
       }
+      if (_conflictPending) _afterSyncEvent().catch((err) => console.error('[firebase] sync view handling failed', err));
       break;
     case 'sync':
-      _refreshSyncedCid();
+      _afterSyncEvent().catch((err) => console.error('[firebase] sync view handling failed', err));
       break;
     case 'quarantine': {
       // Ruling R-T13e: only the page that wrote the consent (its own event) uploads. The store
@@ -2488,6 +2568,47 @@ function _onStoreEvent(event) {
     default:
       break;
   }
+}
+
+// A sync event (or, while a conflict is pending, a data event): re-read the
+// stored sync view. The synced cid follows it as before. Then, only when
+// nothing else wrote the in-memory view during the read (_syncViewSeq) and
+// the stored view names this account's cloud version (_viewDescribesCloud):
+//  - R-DC2: a pending conflict whose local record is exactly the stored
+//    synced one is stale — another page has since uploaded this very record
+//    (or landed the cloud onto it), so local == cloud. It is dropped, the view
+//    adopted, and auto-sync resumes; _updateSyncUI closes the dialog and the
+//    hint. Not for an account-switch conflict (the user must pick a side for
+//    the new account) nor while the store is initializing, read-only or
+//    quarantined.
+//  - R-DC1 direction 2: with no conflict pending and the local record the
+//    synced one or a descendant, the stored baseline is adopted into memory
+//    with the synced cid, so this page's next upload proceeds instead of a
+//    recovery pull. Without the sync lock this may race another write; the
+//    cloud side is still guarded by the PATCH precondition, and a 412 goes
+//    through the recovery pull's fast-forward (R-DC1).
+async function _afterSyncEvent() {
+  const epoch = _authEpoch;
+  const seq = _syncViewSeq;
+  const view = await _readSyncView();
+  if (!view || epoch !== _authEpoch) return;
+  const untouched = seq === _syncViewSeq;
+  _syncedCid = view.syncedCid || null;
+  _syncViewSeq += 1;
+  if (!untouched || !_viewDescribesCloud(view)) return;
+  const record = _storeSnapshot();
+  if (!record || record.fields === null) return;
+  if (_conflictPending) {
+    if (_conflictPending.isAccountSwitch) return;
+    if (_storeInitializing() || _storeReadOnly() || _storeQuarantined()) return;
+    if (record.cid !== view.syncedCid) return;
+    _adoptSyncView(view, epoch);
+    _clearConflictPending();
+    _updateSyncUI(_updateTimeToMs(view.baseline.raw));
+    if (_isDirty()) scheduleSyncToCloud();
+    return;
+  }
+  if (_isOrDescends(record, view.syncedCid)) _adoptSyncView(view, epoch);
 }
 
 let _storeSubscribed = false;
