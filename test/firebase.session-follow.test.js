@@ -383,6 +383,150 @@ describe('the switch decision after a missed baseline account (final review I1, 
   });
 });
 
+// Final fix 2 (smoke test): page B follows page A's sign-in (D9). B shows the time of the sync it
+// adopted, as a reload would, never "Syncing..." forever; its sync view read fails closed (it waits
+// for a read before pulling); A's sign-in stops when another page changes the session during its
+// view read.
+describe('a followed sign-in settles the follower (final fix 2, world)', () => {
+  afterEach(() => S.assertWorldsClean());
+
+  const syncing = (page) => tr(page, 'sidebar.sync.status.syncing');
+  const status = (page) => $(page, 'sync-status-text').textContent;
+  const settledShowsSynced = (page) => {
+    expect(page.run('_syncState')).toBe('idle');
+    expect(status(page)).not.toBe(syncing(page));
+    expect(page.run('_lastSyncDisplayTs')).toBeGreaterThan(0);
+    expect(page.run('_lastSyncDisplayTs')).toBe(page.run('_lastCloudTs'));
+  };
+
+  it('a hidden follower shows the synced time once it is shown, not "Syncing..."', async () => {
+    const world = S.newWorld();
+    world.cloud.setDoc(S.UID, S.docFields([L1]));
+    world.storage.seed(seedStoreRecords(S.docFields([L1]), { syncedCid: true }));
+    const a = await world.openPage();
+    const b = await world.openPage();
+    b.hide();
+
+    await S.signInThroughForm(world, a, 'user@example.com');
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    b.show();
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+
+    expect(b.run('fbIsSignedIn()')).toBe(true);
+    settledShowsSynced(a);
+    settledShowsSynced(b);
+  });
+
+  it('a visible follower whose own pull found the cloud empty shows the time of the other page\'s import', async () => {
+    const world = S.newWorld();
+    world.storage.seed(seedStoreRecords(S.docFields(S.LOCAL_ITEMS), { dirty: true }));
+    const a = await world.openPage();
+    const b = await world.openPage();
+
+    await S.signInThroughForm(world, a, 'user@example.com');
+    await world.clock.advance(S.DEBOUNCE_MS * 5);
+
+    expect(patches(world)).toHaveLength(1);
+    expect(world.cloud.getDoc(S.UID).fields.items).toEqual(S.docFields(S.LOCAL_ITEMS).items);
+    settledShowsSynced(a);
+    settledShowsSynced(b);
+  });
+
+  // The not-ready wait ends with the time of the view it read, not "Syncing...": the other page's
+  // sync happened while this page was not ready (its sync events only noted).
+  it('a follower whose view read failed shows the synced time once the retry read succeeds', async () => {
+    const world = S.newWorld();
+    world.cloud.setDoc(S.UID, S.docFields([L1]));
+    world.storage.seed(seedStoreRecords(S.docFields([L1]), { syncedCid: true }));
+    const a = await world.openPage();
+    const b = await world.openPage();
+    b.run(`globalThis.__failRead = false;
+      _readSyncViewResult = ((real) => () => (__failRead
+        ? Promise.resolve({ ok: false, err: new Error('read failed') }) : real()))(_readSyncViewResult);
+      _followAuth = ((real) => (...args) => {
+        __failRead = true;
+        try { return real(...args); } finally { __failRead = false; }
+      })(_followAuth);`);
+
+    await S.signInThroughForm(world, a, 'user@example.com');
+    expect(b.run('__failRead')).toBe(false);
+    await world.clock.advance(S.DEBOUNCE_MS * 3); // the retry read: A's sync event, or the 2 s timer
+
+    expect(b.run('fbIsSignedIn()')).toBe(true);
+    expect(b.run('_syncViewReady')).toBe(true);
+    settledShowsSynced(a);
+    settledShowsSynced(b);
+  });
+
+  // Re-review (out of scope, fixed here): the follower's view read failed and it pulled on a stale
+  // memory of the baseline account; uid-y's empty cloud then took this device's uid-x data without
+  // the switch dialog. Now it waits not-ready for a read, then decides from the stored account.
+  it('a follower whose sync view read fails does not pull until a read succeeds (fail-closed)', async () => {
+    const accounts = { 'y@example.com': { password: 'pw', uid: 'uid-y' } };
+    const world = S.newWorld({ accounts });
+    world.storage.seed(seedStoreRecords(S.docFields(S.LOCAL_ITEMS), { dirty: true, baseUid: 'uid-x' }));
+    const p = await world.openPage();
+    const q = await world.openPage();
+    expect(p.run('_baselineUid')).toBe('uid-x');
+    // P's memory missed the stored baseline account (as in I1), and the view read its follow of a
+    // sign-in starts fails.
+    p.run(`_baselineUid = null;
+      globalThis.__failRead = false;
+      _readSyncViewResult = ((real) => () => (__failRead
+        ? Promise.resolve({ ok: false, err: new Error('read failed') }) : real()))(_readSyncViewResult);
+      _followAuth = ((real) => (...args) => {
+        __failRead = true;
+        try { return real(...args); } finally { __failRead = false; }
+      })(_followAuth);`);
+
+    await S.signInThroughForm(world, q, 'y@example.com');
+    await world.clock.advance(50);
+    expect(p.run('fbGetEmail()')).toBe('y@example.com');
+    expect(p.run('_syncViewReady')).toBe(false);
+    expect(status(p)).toBe(syncing(p));
+    await world.clock.advance(S.DEBOUNCE_MS * 5); // the retry read (2 s) succeeds
+
+    expect(p.run('_syncViewReady')).toBe(true);
+    expect(p.run('_baselineUid')).toBe('uid-x');
+    expect(json(p, 'fbGetSyncConflict()')).toMatchObject({ isAccountSwitch: true, cloudState: 'not-found' });
+    expect(p.run('_syncState')).toBe('idle');
+    expect(world.cloud.getDoc('uid-y')).toBeFalsy();
+    expect(patches(world)).toHaveLength(0);
+  });
+
+  // Re-review minor: another page signs out while this page's sign-in reads its sync view. The
+  // sign-in reports the session change instead of showing the verify pane on a signed-out page.
+  it('a sign-in whose view read is overtaken by another page\'s sign-out reports the session change', async () => {
+    const accounts = { 'n@example.com': { password: 'pw', uid: 'uid-n', emailVerified: false } };
+    const world = S.newWorld({ accounts });
+    world.storage.seed(seedStoreRecords(S.docFields([L1]), { syncedCid: true }));
+    const a = await world.openPage();
+    const b = await world.openPage();
+    watchToasts(a);
+    // A's sign-in holds its sync view read (the not-ready read _adoptSignIn starts) until __open().
+    a.run(`(() => {
+      globalThis.__gate = new Promise((resolve) => { globalThis.__open = resolve; });
+      globalThis.__held = false;
+      _readSyncViewResult = ((real) => async () => {
+        if (!_syncViewReady && !__held) { __held = true; await __gate; }
+        return real();
+      })(_readSyncViewResult);
+    })()`);
+
+    await S.signInThroughForm(world, a, 'n@example.com');
+    expect(a.run('__held')).toBe(true);
+    expect(b.run('fbGetEmail()')).toBe('n@example.com');
+    await logout(world, b);
+    expect(a.run('fbIsSignedIn()')).toBe(false);
+    a.run('__open()');
+    await world.clock.advance(S.DEBOUNCE_MS);
+
+    expect(a.run('fbIsSignedIn()')).toBe(false);
+    expect($(a, 'auth-pane-verify').classList.contains('hidden')).toBe(true);
+    expect(toasts(a)).toEqual([tr(a, 'store.toast.sessionChanged')]);
+  });
+});
+
 // R4-7 (addendum B 0.9, A2-6): the resolved-switch rule needs the view read under this page's
 // stored session; a view written under another session (this page has not followed it yet) is
 // not adopted and does not clear the switch conflict.

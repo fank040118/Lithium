@@ -190,8 +190,12 @@ async function _adoptSignIn(d, email, emailVerified) {
     // the switch decision (_needsSwitchPull) holds the stored baseline account, not a memory a
     // follower may have missed (a skipped sync event: Absent baseline, quarantine). An unread
     // view leaves the page not ready: the pull waits for the retry's read (m16).
+    // Another page's sign-in or sign-out during that read was followed (final fix 2): this
+    // sign-in is over, and the caller must not go on as if it held the session.
+    const epoch = _authEpoch;
     _syncViewReady = false;
     await _ensureSyncViewReady();
+    if (epoch !== _authEpoch) throw new Error('session-changed');
     return;
   }
   if (r.status === 'session-changed') {
@@ -391,11 +395,14 @@ function _followAuth(view, { force = false } = {}) {
   }
 }
 
+// The followed session's sync view, read as _adoptSignIn does (final fix 2): the page is not
+// ready until a read succeeds (m16), so a failed read never leaves a pull deciding the switch
+// from this page's memory; the pull then waits as a pending pull for the retry's read. The
+// read shows the adopted baseline's time (_loadCloudBaseline).
 async function _afterFollowedSignIn(epoch) {
-  const view = await _readSyncView();
+  _syncViewReady = false;
+  await _ensureSyncViewReady();
   if (epoch !== _authEpoch) return;
-  if (view) _adoptSyncView(view, epoch);
-  _updateSyncUI();
   if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
   if (!fbIsEmailVerified()) return;
   await _pullAfterSignIn({ trigger: 'follow' });
@@ -833,11 +840,22 @@ async function _loadCloudBaseline() {
   if (r.view) _adoptSyncView(r.view);
   _syncViewReady = true;
   _clearSyncViewRetry();
+  _showAdoptedSyncTime();
   if (_rejudgeAfterReady) {
     _rejudgeAfterReady = false;
     if (_isDirty()) scheduleSyncToCloud();
   }
   return _cloudBaseline;
+}
+
+// The time a page shows for a sync view it adopted without a sync of its own (startup, a
+// followed sign-in, another page's upload or landing): the adopted Known baseline's, as a
+// reload shows (fbInit). The display only moves to a Known time: an Unknown baseline keeps
+// what is shown, and a page that followed a new session shows "syncing" until one is adopted
+// (final fix 2: a follower whose pull was skipped, deferred or found nothing to do otherwise
+// showed "syncing" until reloaded).
+function _showAdoptedSyncTime() {
+  _updateSyncUI(_lastCloudTs > 0 ? _lastCloudTs : undefined);
 }
 
 // Single-flight retry of a failed sync view read (rulings R-T13f): resolves
@@ -3096,7 +3114,7 @@ async function _afterSyncEvent() {
       && view.baseUid === _uid && view.baseUid !== _baselineUid) {
     _adoptSyncView(view, epoch);
     _clearConflictPending();
-    _updateSyncUI();
+    _showAdoptedSyncTime();
     return;
   }
   _syncedCid = view.syncedCid || null;
@@ -3121,7 +3139,10 @@ async function _afterSyncEvent() {
     return;
   }
   if (_storeQuarantined()) return;
-  if (_isOrDescends(record, view.syncedCid)) _adoptSyncView(view, epoch);
+  if (_isOrDescends(record, view.syncedCid)) {
+    _adoptSyncView(view, epoch);
+    _showAdoptedSyncTime();
+  }
 }
 
 let _storeSubscribed = false;
