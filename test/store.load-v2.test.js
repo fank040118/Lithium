@@ -10,6 +10,8 @@ import { createWorld } from './helpers/world.js';
 
 const link = (over = {}) => ({ id: 'l1', type: 'link', name: 'L', url: 'https://a.test', icon: '', size: '1x1', ...over });
 const NOW = 1_800_000_000_000;
+// A store at the current migration level (stage 3a: 2), so a valid record loads on the 'ok' row.
+const LEVEL = Object.freeze({ from: 'v1', to: 2, at: 1 });
 
 let cs;
 let store;
@@ -93,13 +95,13 @@ describe('load state matrix (spec §4.3)', () => {
     const rec = cs._data.lithium_data;
     expect(R().isValidDataRecord(rec)).toBe(true);
     expect(rec).toMatchObject({ rev: 1, base: null, pristine: true, fields: defaults() });
-    expect(cs._data.lithium_migration).toMatchObject({ to: 1 });
+    expect(cs._data.lithium_migration).toMatchObject({ to: R().MIGRATION_LEVEL });
     expect(store.snapshot().fields).toEqual(defaults());
     expect(client.grants()).toEqual([]); // released
   });
 
   it('a valid record with schema 1 is ok with zero writes, even when normalization would change it', async () => {
-    boot({ lithium_data: record({ fields: { ...defaults(), items: [link()], grid_columns: '9' } }) });
+    boot({ lithium_data: record({ fields: { ...defaults(), items: [link()], grid_columns: '9' } }), lithium_migration: LEVEL });
     const status = await store.load();
     expect(status).toMatchObject({ load: 'ok', readOnly: false, canWrite: true });
     expect(writes()).toBe(0);
@@ -118,7 +120,7 @@ describe('load state matrix (spec §4.3)', () => {
   it('lossy record fields: backup, quarantine and rebuild land in one set', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(NOW);
     const lossy = record({ fields: { ...defaults(), items: [link(), { type: 'bogus' }] } });
-    boot({ lithium_data: lossy });
+    boot({ lithium_data: lossy, lithium_migration: LEVEL });
     const status = await store.load();
     expect(status).toMatchObject({ load: 'ok', quarantined: true, canWrite: true });
     expect(setSpy).toHaveBeenCalledTimes(1);
@@ -161,7 +163,7 @@ describe('load state matrix (spec §4.3)', () => {
     boot(legacy);
     expect(await store.load()).toMatchObject({ load: 'ok', canWrite: true, quarantined: false });
     expect(setSpy).toHaveBeenCalledTimes(1);
-    expect(setKeys()).toEqual(['lithium_data', 'lithium_migration', 'lithium_sync_transit']);
+    expect(setKeys()).toEqual(['lithium_auth', 'lithium_data', 'lithium_migration', 'lithium_sync_transit']);
     expect(removeSpy).not.toHaveBeenCalled();
     expect(cs._data).toMatchObject(legacy);
     expect(cs._data.lithium_data).toMatchObject({ rev: 3, editTs: 99, fields: { items: [link()], grid_columns: 7 } });
@@ -194,7 +196,7 @@ describe('load state matrix (spec §4.3)', () => {
     boot({ lithium_sync_transit: transit });
     expect((await store.load()).load).toBe('ok');
     expect(cs._data.lithium_data).toMatchObject({ pristine: true, fields: defaults() });
-    expect(cs._data.lithium_migration).toMatchObject({ from: 'v1', to: 1 });
+    expect(cs._data.lithium_migration).toMatchObject({ from: 'v1', to: R().MIGRATION_LEVEL });
     expect(cs._data.lithium_sync_transit).toEqual(transit);
   });
 
@@ -218,7 +220,7 @@ describe('load state matrix (spec §4.3)', () => {
     boot({ startpage_items: null, startpage_engines: [{ id: 'e', name: 'E', url: 'https://e.test/?q=%s' }] });
     await store.load();
     expect(cs._data.startpage_items).toBeNull();
-    expect(setKeys()).toEqual(['lithium_data', 'lithium_migration', 'lithium_sync_transit']);
+    expect(setKeys()).toEqual(['lithium_auth', 'lithium_data', 'lithium_migration', 'lithium_sync_transit']);
     expect(cs._data.lithium_data.fields.items).toEqual(defaults().items);
     expect(store.status().quarantined).toBe(false);
   });
@@ -268,7 +270,7 @@ describe('load state matrix (spec §4.3)', () => {
       if (first) {
         first = false;
         cs._data.lithium_data = record();
-        cs._data.lithium_migration = { from: 'v1', to: 1, at: 1 };
+        cs._data.lithium_migration = LEVEL;
       }
       return out;
     }, set: setSpy, remove: removeSpy };
@@ -364,7 +366,7 @@ describe('sp_ localStorage and the baseline uid seed', () => {
     boot({ startpage_engines: [] });
     await store.load();
     expect(setSpy).toHaveBeenCalledTimes(1);
-    expect(setKeys()).toEqual(['lithium_data', 'lithium_migration', 'lithium_sync_transit', 'startpage_grid_columns', 'startpage_items']);
+    expect(setKeys()).toEqual(['lithium_auth', 'lithium_data', 'lithium_migration', 'lithium_sync_transit', 'startpage_grid_columns', 'startpage_items']);
     expect(cs._data.lithium_data.fields).toMatchObject({ items: [link({ id: 'sp' })], grid_columns: 7 });
     expect(localStorage.getItem('sp_startpage_items')).toBeNull();
     expect(localStorage.getItem('sp_startpage_grid_columns')).toBeNull();
@@ -435,7 +437,7 @@ describe('lock outcomes', () => {
   });
 
   it('a valid record needs no lock: ok even while the broker is unavailable', async () => {
-    boot({ lithium_data: record() });
+    boot({ lithium_data: record(), lithium_migration: LEVEL });
     client.setUnavailable(true);
     expect((await store.load()).load).toBe('ok');
   });
@@ -474,7 +476,9 @@ describe('lock outcomes', () => {
       expect(store.status()).toMatchObject({ load: 'ok', pendingInit: null, canWrite: true });
       expect(setSpy).toHaveBeenCalledTimes(1);
       expect(cs._data.lithium_data.fields.items).toEqual([link()]);
-      expect(events).toEqual(['status', 'status']); // same view: no refresh
+      // Same view: no refresh. The planned auth shell is shown while pending and written with the
+      // same sessionId (A1-4), so it is reported once.
+      expect(events).toEqual(['status', 'auth:load', 'status']);
     });
 
     it.each([
@@ -533,13 +537,15 @@ describe('lock outcomes', () => {
       await bootBusy({ startpage_items: [link()] });
       // Another page initializes first, with different content.
       cs._data.lithium_data = record({ fields: { ...defaults(), items: [link({ id: 'x', name: 'Other' })] } });
-      cs._data.lithium_migration = { from: 'v1', to: 1, at: 1 };
+      cs._data.lithium_migration = LEVEL;
       await releaseOther();
       await afterBackoff(1000);
       expect(store.status()).toMatchObject({ load: 'ok', pendingInit: null });
       expect(setSpy).not.toHaveBeenCalled();
       expect(store.snapshot().fields.items).toEqual([link({ id: 'x', name: 'Other' })]);
-      expect(events).toEqual(['status', 'status', 'data:refresh']);
+      // auth:load: the pending plan showed the auth shell the migration would have written (A1-4);
+      // the other page's initialization wrote none.
+      expect(events).toEqual(['status', 'auth:load', 'status', 'data:refresh', 'auth:load']);
     });
 
     it('ids generated for the pending migration view are reused by the locked migration', async () => {
@@ -643,7 +649,7 @@ describe('fail-closed (addendum A; rulings F17)', () => {
   });
 
   it('failClosed on a loaded store clears the quarantine view, and a later load cannot lift page-failed', async () => {
-    boot({ lithium_data: record(), lithium_quarantine: { origin: 'local', droppedCount: 1, backupKey: 'k', consent: null, at: 1 } });
+    boot({ lithium_data: record(), lithium_migration: LEVEL, lithium_quarantine: { origin: 'local', droppedCount: 1, backupKey: 'k', consent: null, at: 1 } });
     expect((await store.load()).quarantined).toBe(true);
     events.length = 0;
     expect(store.failClosed()).toMatchObject({ load: 'read-failed', readOnlyReason: 'page-failed', quarantined: false });

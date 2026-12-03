@@ -7,6 +7,7 @@ import { canonLink } from './helpers/canonicalItems.js';
 import { bootRealStore } from './helpers/firebaseRealStore.js';
 import { installGlobalsStore } from './helpers/globalsStore.js';
 import { unloadStoreModule } from './helpers/loadStoreModule.js';
+import { authRecord } from './helpers/seedStoreRecords.js';
 
 // Since stage 2 Task 11 the landing goes through LithiumStore.replace. The landing tests below run
 // against the real store (bootRealStore: a seeded lithium_data record, the snapshot mirrored onto
@@ -460,10 +461,7 @@ describe('_pullAfterSignIn', () => {
       // 1.0.2 upgrade: signed in as A with dirty leftovers (no synced cid: the globals store double
       // below has none) and no baseline key before the migration, which seeded it from _fb_uid.
       const storage = createMockChromeStorage({
-        _fb_refresh: 'a-refresh',
-        _fb_uid: 'account-a',
-        _fb_email_verified: true,
-        _fb_email: 'a@example.com',
+        lithium_auth: authRecord({ refresh: 'a-refresh', uid: 'account-a', emailVerified: true, email: 'a@example.com' }),
         _fb_cloud_sync_ts: new Date('2024-06-01T00:00:00.000Z').getTime(),
         _fb_sync_baseline_uid: 'account-a',
       });
@@ -701,8 +699,8 @@ describe('cloud lossy landing through replace', () => {
 
     await expect(fb.syncFromCloud({ mode: 'forced' })).rejects.toMatchObject({ code: 'storage-unavailable' });
 
-    // Only the auth token refresh of the GET wrote anything.
-    const withoutAuth = ({ _fb_refresh: _token, ...rest }) => rest;
+    // Only the auth token refresh of the GET wrote anything (the rotated token, lithium_auth).
+    const withoutAuth = ({ lithium_auth: _auth, ...rest }) => rest;
     expect(withoutAuth(storage._data)).toEqual(withoutAuth(before));
     expect(Object.keys(storage._data).filter((k) => k.startsWith('lithium_backup_'))).toEqual([]);
     expect(globalThis.items).toEqual([canonLink('local')]);

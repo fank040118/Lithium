@@ -54,6 +54,7 @@
         logout: 'Sign out',
         deleteAccount: 'Delete account',
         deleteAccountTitle: 'Permanently delete your account and all cloud data',
+        signingOut: 'Signing out…',
         status: {
           notSignedIn: 'Not signed in',
           signedIn: 'Synced',
@@ -64,6 +65,7 @@
           error: 'Sync failed — retry',
           syncedAt: 'Synced at {time}',
           conflict: 'Unresolved conflict',
+          cloudEmpty: 'Nothing in the cloud yet',
         },
         conflictHint: 'Local and cloud data differ, so auto-sync is paused. Click Upload to choose again.',
       },
@@ -87,6 +89,9 @@
         lockUnavailable: 'The extension background is unavailable right now. This page is read-only and changes are not saved; reload the page later.',
         reloadRequired: 'The extension was updated or reloaded, so this page can no longer save. Reload the page.',
         updateRequired: 'Your local data comes from a newer version of Lithium. This page is read-only; update the extension.',
+        sessionChanged: 'Another tab just signed in or out; this page now follows it.',
+        signOutFailed: 'Could not sign out; you are still signed in. Please try again.',
+        sessionExpired: 'Your session expired and you were signed out. Please sign in again.',
       },
 
       dialog: {
@@ -192,6 +197,13 @@
         cloudAbsent: 'The cloud data has been deleted or cleared. You can upload the local data again.',
         payloadTooLarge: 'Local data exceeds the 100 KB upload limit, so it can\'t be kept. Choose "Decide later", trim custom icons, then reopen this dialog and choose "Use local", or choose "Use cloud".',
         cloudAbsentTooLarge: 'The cloud data has been deleted or cleared, but the local data exceeds the upload limit. Choose "Decide later", trim custom icons, then reopen this dialog and choose "Use local".',
+        switchEmpty: {
+          text: 'This is a new account with no data in the cloud yet. Bring the shortcuts on this device into it, or start blank (the shortcuts currently on this device will be cleared). Nothing syncs until you choose.',
+          textTooLarge: 'This is a new account with no data in the cloud yet, but the local data exceeds the upload limit and can\'t be brought along for now. Choose "Decide later", trim custom icons, then reopen this dialog, or start blank (the shortcuts currently on this device will be cleared).',
+          keepLocal: 'Bring current shortcuts',
+          startBlank: 'Start blank',
+          localChanged: 'The local data has changed. The details above have been updated; please review and choose again.',
+        },
       },
       deleteAccount: {
         title: 'Permanently delete account',
@@ -294,6 +306,7 @@
       syncBaselineCleared: 'Sync state was changed in another tab. Please reopen the page.',
       syncRetryExhausted: 'Cloud data is changing frequently. Please try again later.',
       syncConflictCloudGone: 'The cloud has no data anymore, so local data was kept and is being uploaded.',
+      syncStartedBlank: 'Started blank for this account',
       iconCacheUnavailable: 'Icon cache unavailable',
       iconRefreshing: 'Refreshing…',
       iconRefreshedCount: 'Refreshed {count} icons',

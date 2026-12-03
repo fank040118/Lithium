@@ -5,6 +5,7 @@ import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { createRoutedFetch, jsonResponse } from './helpers/mockFetch.js';
 import { installGlobalsStore } from './helpers/globalsStore.js';
 import { TEST_UID, setupSignedInFirebase, firestoreGetRoute, markSynced } from './helpers/setupSignedInFirebase.js';
+import { authRecord } from './helpers/seedStoreRecords.js';
 
 // Re-derived locally: setupSignedInFirebase.js keeps this as a private const,
 // not exported. Same shape as the Firestore doc URL fragment _docUrl() builds
@@ -63,14 +64,12 @@ describe('fbRefreshEmailVerifiedStatus', () => {
   it('returns the cached emailVerified value and skips a state-change save when accounts:lookup is non-200', async () => {
     const fb = loadFirebaseModule();
     const storage = createMockChromeStorage({
-      _fb_refresh: 'seed-refresh',
-      _fb_uid: 'uid-1',
-      _fb_email_verified: true,
-      _fb_email: 'user@example.com',
+      lithium_auth: authRecord({ refresh: 'seed-refresh', uid: 'uid-1', emailVerified: true, email: 'user@example.com' }),
       // Pre-existing baseline: _loadAuth() must not seed another write here.
       _fb_sync_baseline_uid: 'uid-1',
     });
     globalThis.chrome = storage;
+    installGlobalsStore();
     const setSpy = vi.spyOn(storage.storage.local, 'set');
     let secureCalls = 0;
     let lookupCalls = 0;
@@ -91,21 +90,19 @@ describe('fbRefreshEmailVerifiedStatus', () => {
     expect(result).toBe(true);
     expect(lookupCalls).toBe(1);
     expect(secureCalls).toBe(1);
-    // Only the initial _getToken() call persists auth (it always saves the
-    // refreshed token); the lookup branch itself must not trigger another save.
+    // Only the initial _getToken() call persists auth (its response rotated the
+    // refresh token); the lookup branch itself must not trigger another save.
     expect(setSpy).toHaveBeenCalledTimes(1);
-    expect(storage._data._fb_email_verified).toBe(true);
+    expect(storage._data.lithium_auth.emailVerified).toBe(true);
   });
 
   it('flips emailVerified to true, persists it, and forces a second token refresh', async () => {
     const fb = loadFirebaseModule();
     const storage = createMockChromeStorage({
-      _fb_refresh: 'seed-refresh',
-      _fb_uid: 'uid-1',
-      _fb_email_verified: false,
-      _fb_email: 'user@example.com',
+      lithium_auth: authRecord({ refresh: 'seed-refresh', uid: 'uid-1', emailVerified: false, email: 'user@example.com' }),
     });
     globalThis.chrome = storage;
+    installGlobalsStore();
     let secureCalls = 0;
     let lookupCalls = 0;
     globalThis.fetch = createRoutedFetch([
@@ -126,21 +123,22 @@ describe('fbRefreshEmailVerifiedStatus', () => {
     expect(lookupCalls).toBe(1);
     // Initial _getToken() + the forced re-fetch after the verified branch.
     expect(secureCalls).toBe(2);
-    expect(storage._data._fb_email_verified).toBe(true);
+    // A2-9: stored through updateAuth in the same session.
+    expect(storage._data.lithium_auth).toMatchObject({ emailVerified: true, sessionId: 'seed-session', uid: 'uid-1' });
+    expect(globalThis.LithiumStore.calls.updateAuth.some((c) => c.next.emailVerified === true
+      && c.expectSessionId === 'seed-session' && c.newSession === false)).toBe(true);
     expect(fb.fbIsEmailVerified()).toBe(true);
   });
 
   it('leaves emailVerified false unchanged and does not force a second token refresh', async () => {
     const fb = loadFirebaseModule();
     const storage = createMockChromeStorage({
-      _fb_refresh: 'seed-refresh',
-      _fb_uid: 'uid-1',
-      _fb_email_verified: false,
-      _fb_email: 'user@example.com',
+      lithium_auth: authRecord({ refresh: 'seed-refresh', uid: 'uid-1', emailVerified: false, email: 'user@example.com' }),
       // Pre-existing baseline: _loadAuth() must not seed another write here.
       _fb_sync_baseline_uid: 'uid-1',
     });
     globalThis.chrome = storage;
+    installGlobalsStore();
     const setSpy = vi.spyOn(storage.storage.local, 'set');
     let secureCalls = 0;
     let lookupCalls = 0;
@@ -162,7 +160,7 @@ describe('fbRefreshEmailVerifiedStatus', () => {
     expect(lookupCalls).toBe(1);
     expect(secureCalls).toBe(1);
     expect(setSpy).toHaveBeenCalledTimes(1);
-    expect(storage._data._fb_email_verified).toBe(false);
+    expect(storage._data.lithium_auth.emailVerified).toBe(false);
   });
 });
 
@@ -170,10 +168,7 @@ describe('fbSignOut', () => {
   it('clears auth state and removes storage keys without throwing when signed in', async () => {
     const fb = loadFirebaseModule();
     const storage = createMockChromeStorage({
-      _fb_refresh: 'refresh-token',
-      _fb_uid: 'user-uid',
-      _fb_email_verified: true,
-      _fb_email: 'user@example.com',
+      lithium_auth: authRecord({ refresh: 'refresh-token', uid: 'user-uid', emailVerified: true, email: 'user@example.com' }),
       _fb_cloud_sync_ts: 123456789,
       _fb_cloud_update_time: '1970-01-02T10:17:36.789Z',
     });
@@ -187,18 +182,11 @@ describe('fbSignOut', () => {
     await expect(fb.fbSignOut()).resolves.toBeUndefined();
 
     expect(fb.fbIsSignedIn()).toBe(false);
+    // Stage 3a Task 2: the store writes the signed-out record, then removes the legacy keys.
+    expect(storage._data.lithium_auth).toMatchObject({ signedOut: true });
     expect(removeSpy).toHaveBeenCalledTimes(1);
-    expect(removeSpy.mock.calls[0][0]).toEqual([
-      '_fb_refresh',
-      '_fb_uid',
-      '_fb_email_verified',
-      '_fb_email',
-    ]);
-    expect(storage._data).not.toHaveProperty('_fb_refresh');
-    expect(storage._data).not.toHaveProperty('_fb_uid');
-    expect(storage._data).not.toHaveProperty('_fb_email_verified');
-    expect(storage._data).not.toHaveProperty('_fb_email');
-    // Stage 2 Task 14 (spec §17 row 10): the baseline goes Unknown through the store's sync view.
+    expect(removeSpy.mock.calls[0][0]).toEqual(['_fb_refresh', '_fb_uid', '_fb_email_verified', '_fb_email']);
+    // The baseline goes Unknown in the same write (spec §17 row 10).
     expect(storage._data.lithium_sync_transit).toMatchObject({ baselineInvalid: true });
   });
 
@@ -207,11 +195,9 @@ describe('fbSignOut', () => {
     try {
       const fb = loadFirebaseModule();
       globalThis.chrome = createMockChromeStorage({
-        _fb_refresh: 'refresh-token',
-        _fb_uid: 'user-uid',
-        _fb_email_verified: true,
-        _fb_email: 'user@example.com',
+        lithium_auth: authRecord({ refresh: 'refresh-token', uid: 'user-uid', emailVerified: true, email: 'user@example.com' }),
       });
+      installGlobalsStore();
       await fb._loadAuth();
 
       fb.scheduleSyncToCloud();
@@ -228,13 +214,11 @@ describe('fbSignOut', () => {
   it('keeps _fb_sync_baseline_uid after sign out so the next sign-in can detect an account switch', async () => {
     const fb = loadFirebaseModule();
     const storage = createMockChromeStorage({
-      _fb_refresh: 'refresh-token',
-      _fb_uid: 'user-uid',
+      lithium_auth: authRecord({ refresh: 'refresh-token', uid: 'user-uid' }),
       _fb_sync_baseline_uid: 'user-uid',
-      _fb_email_verified: true,
-      _fb_email: 'user@example.com',
     });
     globalThis.chrome = storage;
+    installGlobalsStore();
     await fb._loadAuth();
 
     await fb.fbSignOut();
@@ -258,11 +242,8 @@ describe('fbSignOut', () => {
 
     await fb.fbSignOut();
 
-    // 同一页面重新登录（storage 里的 auth 键由登录流程重新写入）
-    storage._data._fb_refresh = 'next-refresh-token';
-    storage._data._fb_uid = TEST_UID;
-    storage._data._fb_email_verified = true;
-    storage._data._fb_email = 'user@example.com';
+    // 同一页面重新登录（认证记录由登录流程重新写入）
+    storage._data.lithium_auth = authRecord({ refresh: 'next-refresh-token', uid: TEST_UID, sessionId: 'next-session' });
     globalThis.items = [{ id: 'leftover-from-account-a' }];
     await markSynced(fb); // clean leftovers: the landing replaces them silently
     await fb._loadAuth();

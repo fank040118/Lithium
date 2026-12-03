@@ -10,6 +10,7 @@ import {
 import { loadAppModule } from './helpers/loadAppModule.js';
 import { installAppDomFixture } from './helpers/appDomFixture.js';
 import { cleanupFbInitIntercepts, installFbInitEventTracking } from './helpers/fbInitIntercepts.js';
+import { authRecord } from './helpers/seedStoreRecords.js';
 
 const INFO = {
   isAccountSwitch: false,
@@ -135,10 +136,34 @@ describe('_renderSyncConflictDialog', () => {
     expect($('sync-conflict-text').textContent).toBe('dialog.syncConflict.cloudAbsent');
   });
 
-  it('cloud-absent replaces the account-switch text too', () => {
+  // Addendum B 0.9 (user ruling 2026-12-03, review 2 N1): an account switch to an empty cloud is a
+  // new account, not a cloud "deleted or cleared": its own text and two choices, "bring the current
+  // shortcuts" (use-local) and "start blank" (use-cloud, not disabled for the empty cloud). The
+  // decide-later and sign-out links stay. A non-switch cloud-absent conflict keeps its wording.
+  it.each(['not-found', 'empty'])('the switch-empty dialog shows its own wording and two choices (%s)', (cloudState) => {
     const { fb } = setup();
-    fb._renderSyncConflictDialog({ ...INFO, isAccountSwitch: true, cloudState: 'not-found' });
+    fb._openSyncConflictDialog({ ...INFO, isAccountSwitch: true, cloudState, cloudShortcutCount: 0, cloudFolderCount: 0 });
+    expect($('sync-conflict-text').textContent).toBe('dialog.syncConflict.switchEmpty.text');
+    expect($('sync-conflict-use-local').textContent).toBe('dialog.syncConflict.switchEmpty.keepLocal');
+    expect($('sync-conflict-use-cloud').textContent).toBe('dialog.syncConflict.switchEmpty.startBlank');
+    expect($('sync-conflict-use-local').dataset.i18n).toBe('dialog.syncConflict.switchEmpty.keepLocal');
+    expect($('sync-conflict-use-cloud').dataset.i18n).toBe('dialog.syncConflict.switchEmpty.startBlank');
+    for (const id of ['sync-conflict-use-local', 'sync-conflict-use-cloud', 'sync-conflict-defer', 'sync-conflict-signout']) {
+      expect($(id).disabled).toBe(false);
+    }
+    expect($('sync-conflict-use-cloud').hasAttribute('aria-disabled')).toBe(false);
+    expect($('sync-conflict-signout-row').classList.contains('hidden')).toBe(false);
+    expect($('sync-conflict-cloud-empty').classList.contains('hidden')).toBe(false);
+
+    // The ordinary variants get their own labels back.
+    fb._openSyncConflictDialog({ ...INFO, isAccountSwitch: false, cloudState });
     expect($('sync-conflict-text').textContent).toBe('dialog.syncConflict.cloudAbsent');
+    expect($('sync-conflict-use-local').textContent).toBe('dialog.syncConflict.useLocal');
+    expect($('sync-conflict-use-cloud').textContent).toBe('dialog.syncConflict.useCloud');
+    expect($('sync-conflict-use-cloud').disabled).toBe(true);
+    fb._renderSyncConflictDialog({ ...INFO, isAccountSwitch: true, cloudState: 'doc' });
+    expect($('sync-conflict-text').textContent).toBe('dialog.syncConflict.textSwitch');
+    expect($('sync-conflict-use-cloud').textContent).toBe('dialog.syncConflict.useCloud');
   });
 
   it('does not show the cloud-absent hint for a document cloud, nor after the cloud comes back', () => {
@@ -425,7 +450,7 @@ describe('_handleConflictChoice', () => {
   it('local success closes and toasts uploaded', async () => {
     const { fb, showToast, updateSpy } = arrange({ ok: true });
     await fb._handleConflictChoice('local');
-    expect(globalThis.fbResolveSyncConflict).toHaveBeenCalledWith('local');
+    expect(globalThis.fbResolveSyncConflict).toHaveBeenCalledWith('local', {});
     expect(hidden()).toBe(true);
     expect(showToast).toHaveBeenCalledWith('toast.syncUploaded', 'default');
     expect(updateSpy).toHaveBeenCalled();
@@ -631,11 +656,38 @@ describe('conflict dialog button wiring (real fbInit)', () => {
     globalThis.fbResolveSyncConflict = vi.fn(async () => ({ ok: false, code: 'no-conflict' }));
     $('sync-conflict-use-local').click();
     await Promise.resolve();
-    expect(globalThis.fbResolveSyncConflict).toHaveBeenLastCalledWith('local');
+    expect(globalThis.fbResolveSyncConflict).toHaveBeenLastCalledWith('local', {});
     await vi.waitFor(() => expect($('sync-conflict-overlay').classList.contains('hidden')).toBe(true));
     fb._openSyncConflictDialog({ ...INFO });
     $('sync-conflict-use-cloud').click();
-    expect(globalThis.fbResolveSyncConflict).toHaveBeenLastCalledWith('cloud');
+    expect(globalThis.fbResolveSyncConflict).toHaveBeenLastCalledWith('cloud', {});
+  });
+
+  // Addendum B 0.9 (R3-5, R4-3): what a button sends is fixed by the variant the dialog rendered.
+  // The switch-empty variant sends keep-local with the local cid it showed, and 'blank'; an
+  // ordinary conflict's use-local captures no cid.
+  it('the switch-empty buttons send keep-local with the rendered cid and start blank; an ordinary conflict\'s use-local captures no cid', async () => {
+    const { fb } = setup();
+    await init(fb);
+    globalThis.fbResolveSyncConflict = vi.fn(async () => ({ ok: false, code: 'firestore' }));
+    globalThis.fbGetSyncConflict = vi.fn(() => ({ ...INFO, isAccountSwitch: true, cloudState: 'not-found' }));
+    fb._openSyncConflictDialog({ ...INFO, isAccountSwitch: true, cloudState: 'not-found' });
+    const shown = globalThis.LithiumStore.snapshot().cid;
+    globalThis.items = localItems(1, 0); // edited after the render
+    $('sync-conflict-use-local').click();
+    await vi.waitFor(() => expect(globalThis.fbResolveSyncConflict).toHaveBeenCalledTimes(1));
+    expect(globalThis.fbResolveSyncConflict).toHaveBeenLastCalledWith('local', { keepLocalCid: shown });
+    await vi.waitFor(() => expect($('sync-conflict-use-cloud').disabled).toBe(false));
+    $('sync-conflict-use-cloud').click();
+    await vi.waitFor(() => expect(globalThis.fbResolveSyncConflict).toHaveBeenCalledTimes(2));
+    expect(globalThis.fbResolveSyncConflict).toHaveBeenLastCalledWith('blank', {});
+
+    globalThis.fbGetSyncConflict = vi.fn(() => ({ ...INFO }));
+    fb._openSyncConflictDialog({ ...INFO });
+    await vi.waitFor(() => expect($('sync-conflict-use-local').disabled).toBe(false));
+    $('sync-conflict-use-local').click();
+    await vi.waitFor(() => expect(globalThis.fbResolveSyncConflict).toHaveBeenCalledTimes(3));
+    expect(globalThis.fbResolveSyncConflict).toHaveBeenLastCalledWith('local', {});
   });
 
   it('sign-out link calls fbSignOut once', async () => {
@@ -737,8 +789,8 @@ describe('real sign-out from the conflict dialog', () => {
     $('sync-conflict-signout-row').classList.remove('hidden');
     $('sync-conflict-signout').click();
     await vi.waitFor(() => expect($('sync-conflict-overlay').classList.contains('hidden')).toBe(true));
-    // The dialog closes before the sign-out's baseline write (ruling R-FIN5); the auth keys go last.
-    await vi.waitFor(() => expect(storage._data).not.toHaveProperty('_fb_refresh'));
+    // The dialog closes before the sign-out's auth write (ruling R-FIN5, A2-8), which lands last.
+    await vi.waitFor(() => expect(storage._data.lithium_auth).toMatchObject({ signedOut: true }));
 
     expect(fb.fbGetSyncConflict()).toBeNull();
     expect(globalThis.items).toBe(localItems);
@@ -1159,10 +1211,7 @@ describe('ways out after a defer', () => {
     expect(isHidden('sync-conflict-overlay')).toBe(true);
 
     Object.assign(storage._data, {
-      _fb_refresh: 'seed-refresh-token',
-      _fb_uid: TEST_UID,
-      _fb_email_verified: true,
-      _fb_email: 'user@example.com',
+      lithium_auth: authRecord({ refresh: 'seed-refresh-token', uid: TEST_UID, emailVerified: true, email: 'user@example.com' }),
     });
     await fb._loadAuth();
     await fb._pullAfterSignIn({ trigger: 'sign-in' });
@@ -1477,7 +1526,10 @@ describe('disabled states: cloud absent and too large together (D6, Q2)', () => 
   it('(9) both choices disabled, body text explains, limit note hidden, focus on defer; defer and sign-out stay usable', () => {
     const { fb } = setup();
     globalThis.items = HUGE_ITEMS();
-    fb._openSyncConflictDialog({ ...INFO, isAccountSwitch: true, cloudState: 'not-found' });
+    // An ordinary conflict whose cloud was deleted (the account switch's empty cloud is its own
+    // variant since addendum B 0.9, below); the sign-out row is shown as on a switch.
+    fb._openSyncConflictDialog({ ...INFO, cloudState: 'not-found' });
+    $('sync-conflict-signout-row').classList.remove('hidden');
     expectStateDisabled('sync-conflict-use-cloud', 'sync-conflict-cloud-empty');
     expectStateDisabled('sync-conflict-use-local', 'sync-conflict-text');
     expect($('sync-conflict-text').textContent).toBe('dialog.syncConflict.cloudAbsentTooLarge');
@@ -1489,6 +1541,19 @@ describe('disabled states: cloud absent and too large together (D6, Q2)', () => 
     // (回) regression guard: no title tooltip (Q2); never set by the code.
     expect($('sync-conflict-use-local').hasAttribute('title')).toBe(false);
     expect($('sync-conflict-use-cloud').hasAttribute('title')).toBe(false);
+  });
+
+  // Addendum B 0.9 (R3-9): the switch-empty variant has its own too-large text; "bring the current
+  // shortcuts" is disabled and described by it, "start blank" stays usable.
+  it('the switch-empty dialog keeps the too-large explanation', () => {
+    const { fb } = setup();
+    globalThis.items = HUGE_ITEMS();
+    fb._openSyncConflictDialog({ ...INFO, isAccountSwitch: true, cloudState: 'not-found' });
+    expect($('sync-conflict-text').textContent).toBe('dialog.syncConflict.switchEmpty.textTooLarge');
+    expectStateDisabled('sync-conflict-use-local', 'sync-conflict-text');
+    expectUsable('sync-conflict-use-cloud');
+    expect(isHidden('sync-conflict-limit')).toBe(true);
+    expect(document.activeElement.id).toBe('sync-conflict-use-cloud');
   });
 
   it('(9) the defer link still closes the dialog in that state', () => {

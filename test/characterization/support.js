@@ -1,5 +1,6 @@
 import { createWorld } from '../helpers/world.js';
 import { createCloudDouble } from '../helpers/cloudDouble.js';
+import { authRecord } from '../helpers/seedStoreRecords.js';
 
 // Since stage 2 Task 11 the page loads and writes lithium_data (the startpage_* seeds below are
 // migrated on load and then only read, D20): the synced fields a storage dump holds.
@@ -42,8 +43,15 @@ export function baselineKeys(updateTime) {
   return { _fb_cloud_update_time: updateTime, _fb_cloud_sync_ts: ms };
 }
 
+// A signed-in device: the legacy auth keys (what a v1 migration reads for its trust check) and the
+// lithium_auth record the auth migration made from them (stage 3a; the migration keeps the keys,
+// D20, so a migrated device holds both). A store seeded at the current level (seedStoreRecords)
+// reads only lithium_auth.
 export function authKeys({ uid = UID, refresh = REFRESH } = {}) {
-  return { _fb_refresh: refresh, _fb_uid: uid, _fb_email_verified: true, _fb_email: 'user@example.com' };
+  return {
+    _fb_refresh: refresh, _fb_uid: uid, _fb_email_verified: true, _fb_email: 'user@example.com',
+    lithium_auth: authRecord({ uid, refresh }),
+  };
 }
 
 // Every world made by newWorld() in the current test; assertWorldsClean() (afterEach) checks and forgets them.

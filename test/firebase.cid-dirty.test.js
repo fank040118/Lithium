@@ -30,12 +30,18 @@ function firestoreDoc(fb, docFields, updateTime = CLOUD_TIME) {
 
 // The cloud double: `doc` is what a GET returns (null: 404); a PATCH whose updateTime precondition
 // is not the doc's time is rejected (400 FAILED_PRECONDITION), else it becomes the doc. `log`
-// records 'GET' / 'PATCH' in order.
+// records 'GET' / 'PATCH' in order. `beforeGet`: runs (awaited, once) inside the next GET, before
+// it answers.
 function cloud(fb) {
-  const net = { doc: null, log: [], patches: [], failPatch: null };
+  const net = { doc: null, log: [], patches: [], failPatch: null, beforeGet: null };
   net.routes = [
     firestoreGetRoute(async () => {
       net.log.push('GET');
+      if (net.beforeGet) {
+        const run = net.beforeGet;
+        net.beforeGet = null;
+        await run();
+      }
       return net.doc ? jsonResponse(200, net.doc) : jsonResponse(404, {});
     }),
     firestorePatchRoute(async (url, options) => {
@@ -100,6 +106,7 @@ async function boot({ seed, baseline = SEED_UPDATE_TIME, onToken = null, lockOpt
   const lockClient = createInProcessLockClient({ setTimeout: realSetTimeout, clearTimeout: realClearTimeout, ...lockOptions });
   const store = loadStoreModule({ storage: storage.storage, lockClient });
   await store.load();
+  await fb._loadAuth();
   await fb._loadCloudBaseline();
   fb._subscribeStore();
   return { fb, net, storage, store, lockClient, armToken };
@@ -140,7 +147,8 @@ afterEach(() => {
   vi.restoreAllMocks();
   unloadStoreModule();
   for (const name of ['LithiumStore', 'chrome', 'fetch', 'items', 'customEngines', 'selectedEngineId', 'clocks',
-    'mainGridColumns', 'applyWallpaper', 'applyMainGridColumns', 'render', 'getSelectedEngine', 'onSyncConflict']) {
+    'mainGridColumns', 'applyWallpaper', 'applyMainGridColumns', 'render', 'getSelectedEngine', 'onSyncConflict',
+    'showQuarantinePrompt', 'showToast', 't']) {
     delete globalThis[name];
   }
   document.body.innerHTML = '';
@@ -602,6 +610,29 @@ describe('store state re-checked at the payload (R-FIN4)', () => {
 
     expect(net.patches).toEqual([]);
   });
+
+  // The store state is judged before the record's shape: a pending initialization whose view has
+  // no fields is reported as initializing (its toast), not as read-only.
+  it('a pending-init snapshot without fields is refused as store-initializing', async () => {
+    let booted;
+    booted = await boot({
+      seed: seedStoreRecords(fields(LOCAL_ITEMS), { dirty: true }),
+      onToken: () => {
+        const real = globalThis.LithiumStore;
+        globalThis.LithiumStore = {
+          ...real,
+          snapshot: () => ({ ...real.snapshot(), fields: null, cid: null }),
+          status: () => ({ ...real.status(), pendingInit: 'migration' }),
+        };
+      },
+    });
+    const { fb, net } = booted;
+    net.doc = firestoreDoc(fb, fields(CLOUD_ITEMS), SEED_UPDATE_TIME);
+
+    await expect(fb.syncToCloud({ force: true })).resolves.toEqual({ ok: true, skipped: true, reason: 'store-initializing' });
+
+    expect(net.patches).toEqual([]);
+  });
 });
 
 // Task (f) of the stage-2 final fixes: choose-local and choose-cloud's import check the store state
@@ -696,6 +727,71 @@ describe('store state re-checked at the payload for choose-local and the import 
     await expect(fb.syncToCloud({ force: true })).resolves.toMatchObject({ ok: true, skipped: false });
     expect(net.patches).toHaveLength(1);
     expect(fb._isDirty()).toBe(false);
+  });
+
+  // The cloud document was deleted since the conflict: choose-local's PATCH (on the captured
+  // version) is rejected, and its recovery pull's GET (the window of up to its fetch timeout) is
+  // where the reload finishes. The pull marks the pending cloud-absent and the retry (the import,
+  // exists=false) is refused on its payload snapshot.
+  it.each(Object.keys(reloads))('choose-local reload during the precondition recovery pull window (%s)', async (kind) => {
+    const booted = await bootConflict({ lockOptions: { waitTimeout: 20 } });
+    const { fb, net, store } = booted;
+    net.doc = null;
+    let recover;
+    net.beforeGet = async () => {
+      recover = await reloads[kind](booted);
+      net.patches.length = 0; // the rejected first PATCH came before the reload
+    };
+
+    await expect(fb.fbResolveSyncConflict('local')).resolves.toEqual({ ok: false, code: reasons[kind] });
+
+    expect(net.log).toEqual(['PATCH', 'GET']);
+    expect(net.patches).toEqual([]);
+    expect(fb.fbGetSyncConflict()).toMatchObject({ cloudState: 'not-found' });
+    expect(fb._getSyncDebugState().syncBusy).toBe(false);
+
+    await recover();
+    await until(() => settled(store), 'the store to recover');
+    await expect(fb.fbResolveSyncConflict('local')).resolves.toEqual({ ok: true });
+    expect(net.patches).toHaveLength(1);
+    expect(fb.fbGetSyncConflict()).toBeNull();
+  });
+
+  // Addendum A row 14: the payload re-check reports quarantined, and the dialog's handler asks the
+  // quarantine question again; the conflict stays pending for after the answer.
+  it('choose-local reload into quarantine re-asks the quarantine prompt', async () => {
+    const booted = await bootConflict();
+    const { fb, net, store } = booted;
+    globalThis.t = (key) => key;
+    globalThis.showToast = vi.fn();
+    globalThis.showQuarantinePrompt = vi.fn();
+    booted.armToken(async () => {
+      booted.storage._data.lithium_data = seedStoreRecords(fields([...LOCAL_ITEMS, { id: 'x', type: 'mystery', name: 'Future' }])).lithium_data;
+      await store.load();
+    });
+
+    await fb._handleConflictChoice('local');
+
+    expect(store.status().quarantined).toBe(true);
+    expect(net.patches).toEqual([]);
+    expect(globalThis.showQuarantinePrompt).toHaveBeenCalledTimes(1);
+    expect(globalThis.showQuarantinePrompt.mock.calls[0][0]).toMatchObject({ origin: 'local' });
+    expect(globalThis.showToast).not.toHaveBeenCalled();
+    expect(fb.fbGetSyncConflict()).not.toBeNull();
+  });
+
+  it('a non-string cid is refused', async () => {
+    const booted = await bootConflict();
+    const { fb, net } = booted;
+    const real = globalThis.LithiumStore;
+    booted.armToken(() => {
+      globalThis.LithiumStore = { ...real, snapshot: () => ({ ...real.snapshot(), cid: 42 }) };
+    });
+
+    await expect(fb.fbResolveSyncConflict('local')).resolves.toEqual({ ok: false, code: 'storage-read-only' });
+
+    expect(net.patches).toEqual([]);
+    expect(fb.fbGetSyncConflict()).not.toBeNull();
   });
 });
 

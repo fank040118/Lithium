@@ -54,6 +54,7 @@
         logout: '退出',
         deleteAccount: '删除账户',
         deleteAccountTitle: '永久删除账户与全部云端数据',
+        signingOut: '正在退出…',
         status: {
           notSignedIn: '未登录',
           signedIn: '已同步',
@@ -64,6 +65,7 @@
           error: '同步失败，点击重试',
           syncedAt: '{time} 已同步',
           conflict: '有冲突未解决',
+          cloudEmpty: '云端暂无数据',
         },
         conflictHint: '本地与云端不一致，自动同步已暂停。点「上传」重新打开选择窗口。',
       },
@@ -87,6 +89,9 @@
         lockUnavailable: '扩展的后台暂时不可用，本页为只读，修改不会保存；请稍后刷新页面。',
         reloadRequired: '扩展已更新或重新加载，本页无法再保存；请刷新页面。',
         updateRequired: '本地数据来自更新版本的 Lithium，本页为只读；请更新扩展。',
+        sessionChanged: '其他标签页刚刚登录或退出了账号，本页已跟随其状态。',
+        signOutFailed: '退出失败，仍保持登录；请稍后重试。',
+        sessionExpired: '登录已过期，已退出账号；请重新登录。',
       },
 
       dialog: {
@@ -192,6 +197,13 @@
         cloudAbsent: '云端数据已被删除或清空，可使用本地数据重新上传。',
         payloadTooLarge: '本地数据超出 100KB 上传上限，无法使用本地。可先「稍后处理」精简自定义图标，再重新打开本窗口并选「使用本地」，或改选「使用云端」。',
         cloudAbsentTooLarge: '云端数据已被删除或清空，但本地数据超出上传上限。可先「稍后处理」精简自定义图标，再重新打开并选「使用本地」。',
+        switchEmpty: {
+          text: '这是一个新账号，云端还没有数据。可以把此设备上当前的快捷方式带进这个账号，或从空白开始（此设备上当前的快捷方式将被清空）。选择前不会自动同步。',
+          textTooLarge: '这是一个新账号，云端还没有数据，但本地数据超出上传上限，暂时无法带上。可先「稍后处理」精简自定义图标再重新打开本窗口，或从空白开始（此设备上当前的快捷方式将被清空）。',
+          keepLocal: '带上当前的快捷方式',
+          startBlank: '从空白开始',
+          localChanged: '本地数据已变化，上方信息已更新，请重新确认。',
+        },
       },
       deleteAccount: {
         title: '永久删除账户',
@@ -294,6 +306,7 @@
       syncBaselineCleared: '同步状态已在其他页面变更，请重新打开页面',
       syncRetryExhausted: '云端正在频繁变化，请稍后重试',
       syncConflictCloudGone: '云端已没有数据，已保留本地并开始上传。',
+      syncStartedBlank: '已为此账号从空白开始',
       iconCacheUnavailable: '图标缓存不可用',
       iconRefreshing: '刷新中…',
       iconRefreshedCount: '已刷新 {count} 个图标',

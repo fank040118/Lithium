@@ -28,9 +28,6 @@ const FB_PAYLOAD_MAX_BYTES = 90000;
 // been read. A hung request would otherwise block every later sync step.
 const FB_FETCH_TIMEOUT_MS = 20000;
 
-const _fbStore = () =>
-  globalThis.browser?.storage?.local || globalThis.chrome?.storage?.local || null;
-
 // ── Auth state ──────────────────────────────────────────────
 
 let _idToken = null;
@@ -39,10 +36,16 @@ let _refreshToken = null;
 let _uid = null;
 let _emailVerified = false;
 let _email = null;
+// The stored session this page's auth memory belongs to (lithium_auth.sessionId, D8), taken only
+// from LithiumStore.readAuth() or an updateAuth result: the CAS value of every auth write and of
+// the §8 re-read (addendum A2-2). null: no usable auth record.
+let _sessionId = null;
 let _baselineUid = null; // baseline account, from the store's sync view (baseUid)
 // Monotonic identity counter. Bumped on every sign-out and sign-in so late
 // responses (token refresh, queued upload) from a previous session can be
-// detected and dropped instead of touching the new session's state.
+// detected and dropped instead of touching the new session's state. The page's
+// own liveness mark, next to the stored _sessionId (A2-2): it changes on every
+// reset of this page, the sessionId only with the stored session.
 let _authEpoch = 0;
 
 // Categorized sync error so callers can show different feedback per error type.
@@ -88,38 +91,173 @@ async function _timedFetch(url, options = {}) {
   }
 }
 
+// ── Auth record (stage 3a Task 2; spec §4.5, §6.5, D8, D9) ──
+// The auth state lives in the store's lithium_auth: memory mirrors
+// LithiumStore.readAuth() and every write goes through LithiumStore.updateAuth
+// (under the data lock, CAS on the sessionId). This file never touches the
+// storage area itself.
+
+function _authStore() {
+  const store = globalThis.LithiumStore;
+  return store && typeof store.readAuth === 'function' && typeof store.updateAuth === 'function' ? store : null;
+}
+
+// Mirrors an AuthView into memory. The id token survives only an unchanged
+// session and account (another page's token refresh).
+function _adoptAuthView(view) {
+  const signedIn = !!view && view.state === 'signed-in';
+  if (!signedIn || view.sessionId !== _sessionId || view.uid !== _uid) {
+    _idToken = null;
+    _tokenExpiry = 0;
+  }
+  _sessionId = view ? view.sessionId : null;
+  _refreshToken = signedIn ? view.refresh : null;
+  _uid = signedIn ? view.uid : null;
+  _email = signedIn ? view.email : null;
+  _emailVerified = signedIn && view.emailVerified === true;
+}
+
 async function _loadAuth() {
-  const s = _fbStore();
-  if (!s) return;
-  const d = await s.get(['_fb_refresh', '_fb_uid', '_fb_email_verified', '_fb_email']);
-  _refreshToken = d._fb_refresh || null;
-  _uid = d._fb_uid || null;
-  _emailVerified = !!d._fb_email_verified;
-  _email = d._fb_email || null;
-  // The baseline account comes with the sync view (_loadCloudBaseline). Its
-  // upgrade seed (a persisted uid without a baseline account) is part of the
-  // stage-2 migration's write (review I7).
+  const store = _authStore();
+  if (store) _adoptAuthView(store.readAuth());
+  // The baseline account comes with the sync view (_loadCloudBaseline).
 }
 
-async function _saveAuth() {
-  const s = _fbStore();
-  if (!s) return;
-  await s.set({
-    _fb_refresh: _refreshToken,
-    _fb_uid: _uid,
-    _fb_email_verified: _emailVerified,
-    _fb_email: _email,
-  });
+// The lock statuses an auth write redoes, at most COMMIT_REDO_MAX more times (§4.4).
+const _AUTH_REDO_STATUSES = new Set(['lock-timeout', 'lock-lost']);
+
+function _authRedoMax() {
+  const max = globalThis.LITHIUM_LOCK_PARAMS?.COMMIT_REDO_MAX;
+  return Number.isInteger(max) ? max : 2;
 }
 
-async function _clearAuth() {
-  // Any in-flight token refresh or sync task was started for the session being
-  // torn down; the reset bumps the epoch (making their late responses no-ops),
-  // drops queued tasks, the debounce timer and the pending conflict. Must stay
-  // the first, synchronous step: _clearAuth also runs inside a sync task.
-  // The refresh token being signed out: the stored auth keys are removed at the
-  // end only while they still hold it (ruling R-FIN5).
-  const signingOut = _refreshToken;
+// LithiumStore.updateAuth with the lock redo. A missing store is
+// lock-unavailable; a throwing call is logged and write-failed.
+async function _writeAuth(next, options) {
+  const store = _authStore();
+  if (!store) return { status: 'lock-unavailable' };
+  for (let attempt = 0; ; attempt += 1) {
+    let r;
+    try {
+      r = await store.updateAuth(next, options);
+    } catch (err) {
+      console.warn('[firebase] auth write failed', err);
+      return { status: 'write-failed' };
+    }
+    if (!_AUTH_REDO_STATUSES.has(r.status) || attempt >= _authRedoMax()) return r;
+  }
+}
+
+// The store's unlocked re-read (A1-8: it re-reads lithium_auth whatever the
+// data's state). A failure keeps the cached view.
+async function _refreshStoreAuth() {
+  const store = globalThis.LithiumStore;
+  if (!store || typeof store.refresh !== 'function') return;
+  try {
+    await store.refresh();
+  } catch (err) {
+    console.warn('[firebase] store refresh failed', err);
+  }
+}
+
+// Sign-in and sign-up after the network call succeeded (addendum A2-3). The
+// previous session is reset first, so its queued work is dropped during the
+// lock wait; the new auth is written with a CAS on the session this page had,
+// and adopted only once the write is confirmed, as a new session: the epoch is
+// bumped once more (A2-2), so a task queued during the wait (it carries the old
+// sessionId) never runs against the new account.
+// Throws 'session-changed' (another page signed in or out meanwhile: its
+// session is followed), 'storage-read-only', or SIGN_IN_NOT_SAVED (lock or
+// write failure); the page then keeps the session it had.
+async function _adoptSignIn(d, email, emailVerified) {
+  if (_signOutPending) throw new Error('SIGN_OUT_PENDING');
+  const expect = _sessionId;
+  _resetSession();
+  const r = await _writeAuth(
+    { uid: d.localId, refresh: d.refreshToken, email, emailVerified },
+    { expectSessionId: expect, newSession: true },
+  );
+  if (r.status === 'ok') {
+    _resetSession();
+    _sessionId = r.sessionId;
+    _idToken = d.idToken;
+    _tokenExpiry = Date.now() + Number(d.expiresIn) * 1000;
+    _refreshToken = d.refreshToken;
+    _uid = d.localId;
+    _email = email;
+    _emailVerified = emailVerified;
+    // Final review I1: the sync view as the auth write left it (same set, under the lock), so
+    // the switch decision (_needsSwitchPull) holds the stored baseline account, not a memory a
+    // follower may have missed (a skipped sync event: Absent baseline, quarantine). An unread
+    // view leaves the page not ready: the pull waits for the retry's read (m16).
+    // Another page's sign-in or sign-out during that read was followed (final fix 2): this
+    // sign-in is over, and the caller must not go on as if it held the session.
+    const epoch = _authEpoch;
+    _syncViewReady = false;
+    await _ensureSyncViewReady();
+    if (epoch !== _authEpoch) throw new Error('session-changed');
+    return;
+  }
+  if (r.status === 'session-changed') {
+    await _refreshStoreAuth();
+    _followAuth(_authStore()?.readAuth());
+    throw new Error('session-changed');
+  }
+  await _restoreAuthFromStore();
+  if (r.status === 'read-only') throw new Error('storage-read-only');
+  throw new Error('SIGN_IN_NOT_SAVED');
+}
+
+// Memory back to what the store holds after an auth write that did not land
+// (a failed sign-in or sign-out): the auth, then the sync view (the reset
+// dropped the in-memory baseline). Dirty edits are scheduled by the caller.
+async function _restoreAuthFromStore() {
+  const store = _authStore();
+  if (store) _adoptAuthView(store.readAuth());
+  const epoch = _authEpoch;
+  const view = await _readSyncView();
+  if (view) _adoptSyncView(view, epoch);
+  _updateSyncUI();
+}
+
+// This page's sign-out while its auth write is pending (a Promise resolving
+// whether the page ended signed out), else null. Meanwhile the page shows
+// "signing out", guards closing (beforeunload), refuses sign-in and skips auth
+// events (addendum A2-8, A2-7).
+let _signOutPending = null;
+
+function _guardUnloadDuringSignOut(event) {
+  event.preventDefault();
+  event.returnValue = '';
+}
+
+// Sign-out and the end of an account deletion (addendum A2-8). The session
+// reset stays the first, synchronous step (_clearAuth also runs inside a sync
+// task, ruling R-FIN5 (i)): late responses of the old session become no-ops,
+// queued tasks, the debounce and the pending conflict are dropped. Memory holds
+// no credentials from then on, but the page shows "signing out" until the
+// store confirms the write: ONE updateAuth writes the signed-out record and
+// the Unknown baseline under the data lock (CAS on expectSessionId), then
+// removes the legacy auth keys. Results:
+//  - ok: signed out;
+//  - session-changed: another page signed in or out first; its state is
+//    followed;
+//  - read-only / lock-unavailable (nothing was written): restored;
+//  - write-failed, write-unknown, the lock redo exhausted: the store re-reads
+//    the auth record (review I3): signed out there counts as done, otherwise
+//    restored;
+//  - in either failure row, a stored signed-in session other than
+//    expectSessionId (another page signed in meanwhile) is followed like
+//    session-changed, never restored.
+// A restore re-adopts the stored session (storage still says signed in, so a
+// reload revives nothing that memory had not) and re-schedules dirty edits
+// (review m10). What the user is told: _signOutToast.
+// reason 'expired': the automatic sign-out of a fatal token refresh (A2-5),
+// which the user never asked for (final review m3).
+// Resolves whether the page ended signed out. A second call while one is
+// pending joins it.
+function _clearAuth({ expectSessionId = _sessionId, reason = 'user' } = {}) {
+  if (_signOutPending) return _signOutPending;
   _resetSession();
   _idToken = null;
   _tokenExpiry = 0;
@@ -127,56 +265,147 @@ async function _clearAuth() {
   _uid = null;
   _emailVerified = false;
   _email = null;
-  // The pending verification address belongs to the session being torn down:
-  // drop it and blank the pane so a later language re-render cannot revive it.
+  _clearVerifyPane();
+  // The sync baseline account and the synced cid are kept across sign-out
+  // (_needsSwitchPull tells the next sign-in that the local data belongs to
+  // this account); the store flags the stored baseline Unknown with the auth.
+  _lastSyncDisplayTs = 0;
+  let restored = false;
+  const pending = (async () => {
+    const out = await _signOutWrite(expectSessionId);
+    _signOutToast(out, { expired: reason === 'expired' });
+    restored = out.restored;
+    return out.signedOut;
+  })();
+  _signOutPending = pending.finally(() => {
+    _signOutPending = null;
+    globalThis.removeEventListener?.('beforeunload', _guardUnloadDuringSignOut);
+    // Auth events were skipped while pending: one that landed between this
+    // page's write and now (another page's sign-in after an ok sign-out) is
+    // followed here; the same session is a no-op.
+    _followAuth(_authStore()?.readAuth());
+    _updateSyncUI();
+    // Only edits of the restored session (never another page's new one).
+    if (restored && fbIsSignedIn() && _sessionId === expectSessionId && _isDirty()) scheduleSyncToCloud();
+  });
+  globalThis.addEventListener?.('beforeunload', _guardUnloadDuringSignOut);
+  // R-FIN5 (i), revised by A2-8: refreshed before the lock wait, as "signing out".
+  _updateSyncUI();
+  return _signOutPending;
+}
+
+// The pending verification address belongs to the session being torn down:
+// drop it and blank the pane so a later language re-render cannot revive it.
+function _clearVerifyPane() {
   _pendingVerifyEmail = '';
   const verifyTargetEl = document.getElementById('verify-email-target');
   if (verifyTargetEl) verifyTargetEl.textContent = '';
-  // The sync baseline is intentionally kept across sign-out: it belongs to the
-  // account that just signed out, and keeping it is what tells the next
-  // sign-in that the local state still contains that account's data (see
-  // _needsSwitchPull). So does the synced cid (lithium_sync_transit): it names
-  // the local record, not the session.
-  // The in-memory cloud baseline was reset to Unknown by _resetSession; the
-  // persisted one becomes Unknown through the store's sync view (spec §17 row
-  // 10: the store flags it invalid), before the auth keys go, so another page
-  // never sees this page's auth gone with the old baseline still valid.
-  _lastSyncDisplayTs = 0;
-  // Ruling R-FIN5: the page shows the signed-out state now, not after the data
-  // lock wait below (the in-memory session is already gone).
-  _updateSyncUI();
-  await _invalidateStoredBaseline();
-  await _removeStoredAuth(signingOut);
 }
 
-// Removes the stored auth keys unless they now belong to another session: a
-// sign-in on another page during the baseline write's lock wait stored its own
-// refresh token, which must survive this late removal (ruling R-FIN5). Keys
-// already gone (another page signed out too) are removed again, harmlessly.
-// Not atomic: the read and the remove are two storage operations (closed in 3a
-// by an auth record written under the data lock).
-async function _removeStoredAuth(signingOut) {
-  const s = _fbStore();
-  if (!s) return;
-  const stored = (await s.get(['_fb_refresh']))._fb_refresh || null;
-  if (stored !== null && stored !== signingOut) return;
-  await s.remove(['_fb_refresh', '_fb_uid', '_fb_email_verified', '_fb_email']);
-}
-
-// The persisted baseline becomes Unknown in one store write; the baseline
-// account and the synced cid stay. A refused write (read-only page, lock or
-// write failure) leaves it as it was: sign-out goes on, and every page still
-// sees the auth keys gone (§8 baseline-cleared).
-async function _invalidateStoredBaseline() {
-  const store = globalThis.LithiumStore;
-  if (!store || typeof store.updateSync !== 'function') return;
-  let status;
-  try {
-    status = (await store.updateSync((view) => ({ ...view, baseline: { kind: 'unknown' } }))).status;
-  } catch (err) {
-    status = err;
+// Resolves { signedOut, restored, followed } (followed: another page's state
+// was followed, see _clearAuth's rows). Tells the user nothing (_signOutToast).
+async function _signOutWrite(expectSessionId) {
+  const r = await _writeAuth({ signedOut: true }, { expectSessionId, newSession: true });
+  if (r.status === 'ok') {
+    _sessionId = r.sessionId;
+    return { signedOut: true, restored: false, followed: false };
   }
-  if (status !== 'ok') console.warn('[firebase] sign-out could not mark the stored baseline Unknown:', status);
+  const store = _authStore();
+  if (r.status === 'session-changed') return _signOutFollowOther(store);
+  if (r.status !== 'read-only' && r.status !== 'lock-unavailable') {
+    await _refreshStoreAuth();
+    const view = store?.readAuth();
+    if (view && view.state === 'signed-out') {
+      _adoptAuthView(view);
+      return { signedOut: true, restored: false, followed: false };
+    }
+  }
+  // Another page signed in meanwhile (its event was skipped while pending):
+  // never "restore" into its session; follow it as session-changed.
+  const stored = store?.readAuth();
+  if (stored && stored.state === 'signed-in' && stored.sessionId !== expectSessionId) {
+    return _signOutFollowOther(store, { refreshed: true });
+  }
+  console.warn('[firebase] sign-out was not written:', r.status);
+  await _restoreAuthFromStore();
+  // The restore re-adopts what storage holds, which may already be signed out
+  // (another page's sign-out, its event skipped while pending): not restored.
+  return { signedOut: !fbIsSignedIn(), restored: fbIsSignedIn(), followed: false };
+}
+
+// The sign-out met another page's session: follow it (not a restore).
+async function _signOutFollowOther(store, { refreshed = false } = {}) {
+  if (!refreshed) await _refreshStoreAuth();
+  _followAuth(store?.readAuth(), { force: true });
+  return { signedOut: !fbIsSignedIn(), restored: false, followed: true };
+}
+
+// What a settled sign-out tells the user (final review m2, m3), by how it
+// ended:
+//  - the user's sign-out: another page's state followed -> sessionChanged;
+//    restored (still signed in) -> signOutFailed; signed out -> nothing;
+//  - an expired session (fatal refresh, never asked for): signed out, however
+//    -> sessionExpired; restored -> syncAuthFailed (the session is dead, sign
+//    in again); another page's signed-in session followed -> nothing (an
+//    ordinary D9 follow).
+function _signOutToast({ signedOut, restored, followed }, { expired }) {
+  if (expired) {
+    if (signedOut) _toast('store.toast.sessionExpired', 'error');
+    else if (restored) _toast('toast.syncAuthFailed', 'error');
+    return;
+  }
+  if (followed) _toast('store.toast.sessionChanged', 'error');
+  else if (restored) _toast('store.toast.signOutFailed', 'error');
+}
+
+function _toast(key, kind) {
+  if (typeof showToast === 'function') showToast(t(key), kind);
+}
+
+// D9 (addendum A2-7): follows the stored auth after another page's write (or
+// the store's re-read after a load or recovery), synchronously:
+//  - the same session: only the cached credentials and the display (another
+//    page's token refresh or verification);
+//  - signed out or another session: this page's session ends first
+//    (_resetSession, as _clearAuth), the conflict dialog closes, the verify
+//    pane is cleared, then the stored state is adopted; a new session pulls
+//    once the page is visible (the full first-pull rules are stage 3b's).
+// Skipped while this page's own sign-out is pending: _signOutWrite settles it
+// (`force` is that settling call).
+function _followAuth(view, { force = false } = {}) {
+  if (!view || (_signOutPending && !force)) return;
+  const signedIn = view.state === 'signed-in';
+  if (signedIn && fbIsSignedIn() && view.sessionId === _sessionId && view.uid === _uid) {
+    const verifiedChanged = (view.emailVerified === true) !== _emailVerified;
+    _adoptAuthView(view);
+    if (verifiedChanged) _updateSyncUI();
+    return;
+  }
+  if (!signedIn && !fbIsSignedIn()) {
+    _sessionId = view.sessionId;
+    return;
+  }
+  _resetSession();
+  _adoptAuthView(view);
+  _clearVerifyPane();
+  _lastSyncDisplayTs = 0;
+  _updateSyncUI();
+  if (signedIn) {
+    _afterFollowedSignIn(_authEpoch).catch((err) => console.error('[firebase] following a sign-in failed', err));
+  }
+}
+
+// The followed session's sync view, read as _adoptSignIn does (final fix 2): the page is not
+// ready until a read succeeds (m16), so a failed read never leaves a pull deciding the switch
+// from this page's memory; the pull then waits as a pending pull for the retry's read. The
+// read shows the adopted baseline's time (_loadCloudBaseline).
+async function _afterFollowedSignIn(epoch) {
+  _syncViewReady = false;
+  await _ensureSyncViewReady();
+  if (epoch !== _authEpoch) return;
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+  if (!fbIsEmailVerified()) return;
+  await _pullAfterSignIn({ trigger: 'follow' });
 }
 
 // ── Token management ─────────────────────────────────────────
@@ -187,13 +416,30 @@ async function _invalidateStoredBaseline() {
 // newer token with a stale one.
 let _tokenInFlight = null;
 
+// The refresh failures that end the session (addendum A2-5; Firebase Auth REST
+// "Exchange a refresh token for an ID token" error codes, checked 2026-12-03,
+// plus INVALID_GRANT). Matched exactly against the code that leads the error
+// message: INVALID_GRANT_TYPE (a malformed request) does not sign out.
+const FB_REFRESH_FATAL_CODES = new Set([
+  'TOKEN_EXPIRED', 'USER_DISABLED', 'USER_NOT_FOUND', 'INVALID_REFRESH_TOKEN', 'INVALID_GRANT',
+]);
+
+function _refreshErrorCode(msg) {
+  const m = /^[A-Z_]+/.exec(typeof msg === 'string' ? msg : '');
+  return m ? m[0] : '';
+}
+
 // Runs the actual refresh request. Callers must go through _getToken(), which
 // deduplicates concurrent calls.
 async function _doRefreshToken() {
   // Capture the identity this refresh belongs to. A response that lands after
   // a sign-out/sign-in must never touch the new session's state — otherwise a
-  // late refresh would revive the signed-out account (and its uid).
+  // late refresh would revive the signed-out account (and its uid). Both the
+  // page's epoch and the stored session it was started under (A2-2, A2-4).
   const epoch = _authEpoch;
+  const sessionId = _sessionId;
+  const sent = _refreshToken;
+  const current = () => epoch === _authEpoch && sessionId === _sessionId;
 
   // A timeout rejects with `network` before any auth state is touched, so a
   // hung refresh never signs the user out.
@@ -210,12 +456,12 @@ async function _doRefreshToken() {
 
   if (!res.ok) {
     const msg = data.error?.message || '';
-    const fatal = res.status === 400 && /INVALID_GRANT|USER_DISABLED|TOKEN_EXPIRED/.test(msg);
+    const fatal = res.status === 400 && FB_REFRESH_FATAL_CODES.has(_refreshErrorCode(msg));
     if (fatal || res.status === 401 || res.status === 403) {
       // The identity already changed: this failure belongs to the previous
       // session, so leave the new session's auth state untouched.
-      if (epoch !== _authEpoch) return null;
-      await _clearAuth();
+      if (!current()) return null;
+      await _clearAuth({ expectSessionId: sessionId, reason: 'expired' });
       throw new CloudSyncError('auth', res.status, new Error(msg));
     }
     if (res.status === 429) {
@@ -227,14 +473,36 @@ async function _doRefreshToken() {
     throw new CloudSyncError('auth', res.status, new Error(msg));
   }
 
-  if (epoch !== _authEpoch) return null;
-
-  _idToken = data.id_token;
-  _tokenExpiry = Date.now() + (Number(data.expires_in) || 3600) * 1000;
-  _refreshToken = data.refresh_token;
-  _uid = data.user_id;
-  await _saveAuth();
-  return _idToken;
+  if (!current()) return null;
+  const uid = data.user_id || _uid;
+  const adopt = () => {
+    _idToken = data.id_token;
+    _tokenExpiry = Date.now() + (Number(data.expires_in) || 3600) * 1000;
+    _refreshToken = data.refresh_token;
+    _uid = uid;
+    return _idToken;
+  };
+  // A2-4: the usual response keeps the refresh token (an in-memory equality,
+  // nothing is logged or stored): no store write, so no data lock that would
+  // hold every sync for up to a lock wait. The id token is taken only while
+  // the stored session is still the one this refresh started under.
+  if (data.refresh_token === sent && uid === _uid) {
+    if (_authStore()?.readAuth().sessionId !== sessionId) return null;
+    return adopt();
+  }
+  // A rotated token is written with a CAS on that session (D8): another page's
+  // sign-out or sign-in meanwhile discards it (the cross-tab revival, K4).
+  const r = await _writeAuth(
+    // emailVerified omitted: the stored flag is kept (a verification another page stored that
+    // this page has not followed yet is not reset; final review m5).
+    { uid, refresh: data.refresh_token, email: _email },
+    { expectSessionId: sessionId, newSession: false },
+  );
+  if (!current() || r.status === 'session-changed') return null;
+  // ok / unchanged: stored. read-only or a lock / write failure: memory only
+  // (the next refresh, or this page's next auth write, stores it).
+  if (r.status !== 'ok' && r.status !== 'unchanged') console.warn('[firebase] refreshed token kept in memory only:', r.status);
+  return adopt();
 }
 
 async function _getToken() {
@@ -270,15 +538,8 @@ async function fbSignIn(email, password) {
   const d = await res.json();
   if (!res.ok) throw new Error(d.error?.message || 'LOGIN_FAILED');
   // A new identity invalidates in-flight and queued work from the previous
-  // session.
-  _resetSession();
-  _idToken = d.idToken;
-  _tokenExpiry = Date.now() + Number(d.expiresIn) * 1000;
-  _refreshToken = d.refreshToken;
-  _uid = d.localId;
-  _email = email;
-  _emailVerified = _parseEmailVerifiedFromToken(d.idToken);
-  await _saveAuth();
+  // session (_adoptSignIn).
+  await _adoptSignIn(d, email, _parseEmailVerifiedFromToken(d.idToken));
 }
 
 async function fbSignUp(email, password) {
@@ -292,16 +553,7 @@ async function fbSignUp(email, password) {
   );
   const d = await res.json();
   if (!res.ok) throw new Error(d.error?.message || 'SIGNUP_FAILED');
-  // A new identity invalidates in-flight and queued work from the previous
-  // session.
-  _resetSession();
-  _idToken = d.idToken;
-  _tokenExpiry = Date.now() + Number(d.expiresIn) * 1000;
-  _refreshToken = d.refreshToken;
-  _uid = d.localId;
-  _email = email;
-  _emailVerified = false;
-  await _saveAuth();
+  await _adoptSignIn(d, email, false);
   await fbSendEmailVerification();
 }
 
@@ -354,8 +606,17 @@ async function fbRefreshEmailVerifiedStatus() {
   const d = await res.json();
   const verified = !!d.users?.[0]?.emailVerified;
   if (verified !== _emailVerified) {
+    // Stored in the same session (A2-9); another page's sign-out or sign-in
+    // meanwhile drops the answer.
+    const epoch = _authEpoch;
+    const sessionId = _sessionId;
+    const r = await _writeAuth(
+      { uid: _uid, refresh: _refreshToken, email: _email, emailVerified: verified },
+      { expectSessionId: sessionId, newSession: false },
+    );
+    if (epoch !== _authEpoch || sessionId !== _sessionId || r.status === 'session-changed') return false;
+    if (r.status !== 'ok' && r.status !== 'unchanged') console.warn('[firebase] email verification kept in memory only:', r.status);
     _emailVerified = verified;
-    await _saveAuth();
   }
   if (verified) {
     // Refresh token so the JWT carries email_verified=true for Firestore rules
@@ -443,7 +704,7 @@ async function _deleteAccountTask(ctx) {
 
   // 3. Clear local auth state, unless the session already ended meanwhile
   // (a sign-out, or a sign-in this must not tear down).
-  if (ctx.alive()) await _clearAuth();
+  if (ctx.alive()) await _clearAuth({ expectSessionId: ctx.sessionId });
   return {};
 }
 
@@ -525,14 +786,16 @@ function _adoptSyncView(view, epoch = _authEpoch) {
 }
 
 // The store's sync view (stage 2 ruling F8): the baseline, the baseline
-// account and the synced cid, read fresh. Resolves { ok: true, view },
+// account and the synced cid, read fresh, with the sessionId of the auth
+// record in the same read (A2-6). Resolves { ok: true, view, authSessionId },
 // { ok: false } when the read failed, or { ok: true, view: null } without a
 // store (unit tests of firebase.js alone).
 async function _readSyncViewResult() {
   const store = globalThis.LithiumStore;
-  if (!store || typeof store.readSyncView !== 'function') return { ok: true, view: null };
+  if (!store || typeof store.readSyncView !== 'function') return { ok: true, view: null, authSessionId: null };
   try {
-    return { ok: true, view: (await store.readSyncView()).view };
+    const read = await store.readSyncView();
+    return { ok: true, view: read.view, authSessionId: read.authSessionId ?? null };
   } catch (err) {
     return { ok: false, err };
   }
@@ -542,6 +805,13 @@ async function _readSyncViewResult() {
 async function _readSyncView() {
   const r = await _readSyncViewResult();
   return r.ok ? r.view : null;
+}
+
+// A2-6: a view read under the session this page holds (an R-DC adoption
+// without the lock never takes a view another page wrote for a session this
+// page has not followed yet).
+function _readUnderOwnSession(r) {
+  return !!r && r.ok && !!r.view && r.authSessionId === _sessionId;
 }
 
 // fbInit's baseline load, through the store's sync view (ruling F8).
@@ -570,11 +840,22 @@ async function _loadCloudBaseline() {
   if (r.view) _adoptSyncView(r.view);
   _syncViewReady = true;
   _clearSyncViewRetry();
+  _showAdoptedSyncTime();
   if (_rejudgeAfterReady) {
     _rejudgeAfterReady = false;
     if (_isDirty()) scheduleSyncToCloud();
   }
   return _cloudBaseline;
+}
+
+// The time a page shows for a sync view it adopted without a sync of its own (startup, a
+// followed sign-in, another page's upload or landing): the adopted Known baseline's, as a
+// reload shows (fbInit). The display only moves to a Known time: an Unknown baseline keeps
+// what is shown, and a page that followed a new session shows "syncing" until one is adopted
+// (final fix 2: a follower whose pull was skipped, deferred or found nothing to do otherwise
+// showed "syncing" until reloaded).
+function _showAdoptedSyncTime() {
+  _updateSyncUI(_lastCloudTs > 0 ? _lastCloudTs : undefined);
 }
 
 // Single-flight retry of a failed sync view read (rulings R-T13f): resolves
@@ -587,6 +868,10 @@ function _ensureSyncViewReady() {
     _syncViewReading = _loadCloudBaseline()
       .then(() => {
         if (_syncViewReady) _afterSyncReady();
+        // Not ready although this read succeeded: readiness was dropped (a followed sign-in, a
+        // sign-in's re-read) after the read resolved but before this hop ran, and the success
+        // cleared the retry timer. Re-arm it so the page never waits without one (final fix 3, N2).
+        else _armSyncViewRetry();
         return _syncViewReady;
       })
       .catch((err) => {
@@ -629,22 +914,23 @@ let _syncViewSeq = 0;
 // that set it, or a sync event). Resolves the fresh view, or null when
 // unreadable. A failed read keeps this page's last known copy: nulling it
 // would make every later scheduling check dirty until the next sync event.
-async function _refreshSyncView() {
+// _refreshSyncViewRead resolves the whole read (_readSyncViewResult) or null.
+async function _refreshSyncViewRead() {
   const epoch = _authEpoch;
-  const view = await _readSyncView();
-  if (!view) return null;
+  const r = await _readSyncViewResult();
+  if (!r.ok || !r.view) return null;
   if (epoch === _authEpoch) {
-    _syncedCid = view.syncedCid || null;
+    _syncedCid = r.view.syncedCid || null;
     _syncViewSeq += 1;
   }
-  return view;
+  return r;
 }
 
-// The fresh synced cid (see _refreshSyncView); null when unreadable, which the
-// caller judges dirty.
+// The fresh synced cid (see _refreshSyncViewRead); null when unreadable, which
+// the caller judges dirty.
 async function _refreshSyncedCid() {
-  const view = await _refreshSyncView();
-  return view ? view.syncedCid || null : null;
+  const r = await _refreshSyncViewRead();
+  return r ? r.view.syncedCid || null : null;
 }
 
 // Rulings R-DC1 / R-DC2: the stored sync view is a Known baseline of the
@@ -687,20 +973,23 @@ function _getCloudBaseline() {
 }
 
 // ── Storage re-read (spec §8) ──
-// Another tab of this extension shares chrome.storage.local: it may have
-// signed out (auth keys removed, stored baseline Unknown) or uploaded (new
+// Another tab of this extension shares the extension's local storage: it may have
+// signed out or switched account (lithium_auth, stored baseline Unknown) or uploaded (new
 // baseline written) since this page loaded its baseline into memory.
 
 // StorageRead = { ok: false }
-//             | { ok: true, authCleared, baselinePresent, stored, storedValid }
-// One fresh LithiumStore.readSyncView (one storage get, no cache): authCleared
-// from its authPresent; stored is the view's baseline. The store reads a
+//             | { ok: true, view, authCleared, sessionChanged, baselinePresent, stored, storedValid }
+// One fresh LithiumStore.readSyncView (one storage get, no cache; never
+// readAuth()'s cache, review I6): authCleared from its authPresent,
+// sessionChanged when its authSessionId is not the session of `ctx` (the task
+// reading it; this page's _sessionId outside a task, A2-6); stored is the
+// view's baseline. The store reads a
 // missing, flagged or I1-failing baseline as Unknown (ruling F9), so
 // baselinePresent is "stored is not Unknown": another page's sign-out while
 // memory still holds a baseline is baseline-cleared. Deliberate merge (spec
 // §17 row 10, ruling F15): the old "keys present but invalid → recovery-pull"
 // row reads as Unknown too and joins baseline-cleared (stop, the safer side).
-async function _readSyncStorage() {
+async function _readSyncStorage(ctx = null) {
   const store = globalThis.LithiumStore;
   if (!store || typeof store.readSyncView !== 'function') return { ok: false };
   let read;
@@ -712,7 +1001,9 @@ async function _readSyncStorage() {
   const stored = _baselineFromView(read.view.baseline);
   return {
     ok: true,
+    view: read.view,
     authCleared: !read.authPresent,
+    sessionChanged: (read.authSessionId ?? null) !== (ctx ? ctx.sessionId : _sessionId),
     baselinePresent: stored.kind !== 'unknown',
     stored,
     storedValid: stored.kind !== 'unknown',
@@ -725,11 +1016,12 @@ function _sameBaseline(a, b) {
   return a.kind === 'known' && b.kind === 'known' && a.ns === b.ns;
 }
 
-// The first two rows of the §8 table, which every task checks before it
-// lands or writes keys back. Returns the skip reason, or null to go on.
+// The first rows of the §8 table, which every task checks before it lands or
+// writes keys back, in this order (A2-6). Returns the skip reason, or null.
 function _checkStorageForWrite(read) {
   if (!read.ok) return 'storage-unavailable';
   if (read.authCleared) return 'baseline-cleared';
+  if (read.sessionChanged) return 'session-changed';
   return null;
 }
 
@@ -921,10 +1213,9 @@ async function _parseFirestoreError(res, body, { op } = {}) {
     try {
       const token = await _getToken();
       if (!token) {
-        // _getToken returns null both when there is no refresh token at all
-        // and when the refresh lost its identity race; only clear auth in the
-        // former case — the latter means a new session has already taken over.
-        if (!_refreshToken) await _clearAuth();
+        // _getToken returns null when there is no refresh token at all (signed
+        // out already: nothing to clear) or when the refresh lost its identity
+        // race (a new session has taken over).
         return { code: 'auth', status };
       }
       return { code: 'firestore', status };
@@ -1289,6 +1580,12 @@ function _clearConflictPending() {
   _conflictPending = null;
 }
 
+// Addendum B 0.9: the account switch's empty-cloud conflict (its own dialog
+// variant, "bring the current shortcuts" / "start blank").
+function _isSwitchEmptyConflict(info) {
+  return !!info && !!info.isAccountSwitch && _isConflictCloudAbsent(info);
+}
+
 // Shallow copy so callers can read the pending conflict without mutating it.
 // Returns null when no conflict is pending.
 function fbGetSyncConflict() {
@@ -1313,11 +1610,17 @@ function _notifySyncConflict(info) {
 // Resolve a pending sync conflict by explicit user choice:
 //   'cloud' — apply the cloud snapshot unconditionally (drops local edits).
 //   'local' — upload the local state over the cloud version the user saw.
-// Both are executor tasks (spec §5.1); this entry point only validates and
+//   'blank' — only for the account switch's empty-cloud conflict (addendum B
+//     0.9): back up the local record and start the new account from the
+//     default data, uploading nothing until the first edit.
+// All are executor tasks (spec §5.1); this entry point only validates and
 // queues. Returns { ok: boolean, code?: string } so the host can react to each
-// failure mode. Both branches are fail-safe: a failure never silently picks a
+// failure mode. Every branch is fail-safe: a failure never silently picks a
 // winner.
-async function fbResolveSyncConflict(choice) {
+// options.keepLocalCid: the local cid the switch-empty dialog showed when it
+// offered "bring the current shortcuts" (R4-3); that choice then uploads only
+// that very record (_keepLocalRefusal). Ordinary conflicts pass none.
+async function fbResolveSyncConflict(choice, { keepLocalCid = null } = {}) {
   // From here to _enqueueSync is one synchronous block (no await): the pending
   // conflict choose-local captures is the one these checks saw.
   if (!fbIsSignedIn() || !fbIsEmailVerified()) {
@@ -1326,7 +1629,13 @@ async function fbResolveSyncConflict(choice) {
   if (!_conflictPending) {
     return { ok: false, code: 'no-conflict' };
   }
-  if (choice !== 'cloud' && choice !== 'local') {
+  if (choice !== 'cloud' && choice !== 'local' && choice !== 'blank') {
+    return { ok: false, code: 'invalid-choice' };
+  }
+  // R3-5: "start blank" answers only the switch-empty conflict; a pending one
+  // re-recorded since the dialog rendered (e.g. the cloud filled meanwhile) is
+  // not turned into another choice.
+  if (choice === 'blank' && !_isSwitchEmptyConflict(_conflictPending)) {
     return { ok: false, code: 'invalid-choice' };
   }
 
@@ -1336,7 +1645,19 @@ async function fbResolveSyncConflict(choice) {
     const captured = { cloudState: _conflictPending.cloudState, cloudRaw: _conflictPending.cloudRaw };
     task = _enqueueSync({
       kind: 'resolve-local', auto: false, captured,
-      run: (ctx) => _resolveLocalTask(ctx, captured).catch(_markSyncErrorAndThrow),
+      run: (ctx) => {
+        ctx.keepLocalCid = typeof keepLocalCid === 'string' ? keepLocalCid : null;
+        return _resolveLocalTask(ctx, captured).catch(_markSyncErrorAndThrow);
+      },
+    });
+  } else if (choice === 'blank') {
+    // As choose-local, the empty-cloud mark the user saw is checked at dequeue;
+    // the record replaced is the one on display now (D10, as choose-cloud).
+    const captured = { cloudState: _conflictPending.cloudState, cloudRaw: _conflictPending.cloudRaw };
+    const expectedCid = globalThis.LithiumStore.snapshot().cid;
+    task = _enqueueSync({
+      kind: 'resolve-blank', auto: false, captured,
+      run: (ctx) => _resolveBlankTask(ctx, expectedCid).catch(_markSyncErrorAndThrow),
     });
   } else {
     // D10: the landing replaces the local state the user saw when choosing,
@@ -1376,7 +1697,7 @@ async function _resolveLocalTask(ctx, captured) {
   // §6.7: never PATCH over a lossy cloud whose raw is not backed up.
   if (_lossyCloudUnbacked()) return stop('cloud-backup-missing');
   // §8 re-read right before the request; only the cleared rows apply.
-  const read = await _readSyncStorage();
+  const read = await _readSyncStorage(ctx);
   if (!ctx.alive()) return stop('session-changed');
   ctx.storageRead = read;
   const decision = _decideUploadStorage(read, _cloudBaseline, { exemptValueDiff: true });
@@ -1415,11 +1736,17 @@ function _resolveLocalAfterPull(pull) {
 // Resolves { resolved: true, code? } | { resolved: false, reason }; a failed
 // GET or import rejects.
 async function _resolveCloudTask(ctx, expectedLocal = null) {
+  // Taken before the pull, whose empty-cloud adoption moves the baseline account.
+  const switching = _needsSwitchPull();
   _syncState = 'downloading';
   _lastSyncError = null;
   _updateSyncUI();
   const pull = await _pullCore(ctx, { mode: 'resolve-cloud', trigger: 'resolve-cloud', expectedLocal });
-  if (pull.outcome === 'cloud-empty') return _resolveCloudImport(ctx);
+  // Addendum B 0.9 (N2): on an account switch an empty cloud never imports the
+  // local data: a pristine record adopted it (resolved), anything else was
+  // recorded as the switch-empty conflict and is asked again (its dialog).
+  if (pull.outcome === 'switch-adopted-empty') return { resolved: true };
+  if (pull.outcome === 'cloud-empty') return _resolveCloudImport(ctx, { switching });
   if (!pull.applied) return { resolved: false, reason: pull.outcome };
   return { resolved: true };
 }
@@ -1427,16 +1754,26 @@ async function _resolveCloudTask(ctx, expectedLocal = null) {
 // The import of choose-cloud when the cloud has no data. The pull has cleared
 // the pending conflict and set the baseline (I2). The import is guarded like
 // choose-local (firewall, deletion, §8 cleared rows) and sent once with the
-// precondition of that baseline; a failure is reported, not recovered.
-async function _resolveCloudImport(ctx) {
-  const stop = (reason) => ({ resolved: false, reason });
+// precondition of that baseline; a failure is reported, not recovered —
+// except a refusal while the store initializes or is read-only (addendum B
+// 0.5): the cloud would stay empty, unseen, until the next edit, so the upload
+// is re-armed once the store is writable (_afterSyncReady), as for a skipped
+// automatic upload. Not when the task began on an account switch (D18: the
+// user picks a side; `switching`, taken before the pull moved the baseline).
+async function _resolveCloudImport(ctx, { switching = false } = {}) {
+  const stop = (reason) => {
+    if (!switching && (reason === 'store-initializing' || reason === 'storage-read-only') && ctx.alive()) {
+      _uploadDeferredForInit = true;
+    }
+    return { resolved: false, reason };
+  };
   // The firewall: a read-only page holds no real data to import (D11).
   if (_storeInitializing()) return stop('store-initializing');
   if (_storeReadOnly()) return stop('storage-read-only');
   // A quarantined local state is not uploaded before consent (D12, §6.7).
   if (_storeQuarantined()) return stop('quarantined');
   if (_accountDeleting) return stop('account-deleting');
-  const read = await _readSyncStorage();
+  const read = await _readSyncStorage(ctx);
   if (!ctx.alive()) return stop('session-changed');
   ctx.storageRead = read;
   const decision = _decideUploadStorage(read, _cloudBaseline, { exemptValueDiff: true });
@@ -1446,6 +1783,61 @@ async function _resolveCloudImport(ctx) {
   const r = await _pushCore(ctx);
   if (!r.uploaded) return stop(r.reason);
   return { resolved: true, code: 'no-cloud-data' };
+}
+
+// "Start blank" task body (addendum B 0.9, R3-1 .. R3-5, R4-2, R4-5), after
+// the dequeue guards (the switch-empty mark captured at click time is still
+// the pending one). The cloud is judged again (mode 'blank'): data there now
+// re-asks as an ordinary switch conflict (a lossy cloud backed up first), the
+// same content lands as usual, still empty is blank-ready. Then
+// LithiumStore.resetToDefaults replaces the record the user saw (expectedCid)
+// under the sync view that pull read: the local record is backed up, a
+// pristine default record and the new account's empty baseline (no synced
+// cid) are written, and nothing is uploaded until the first edit (D7).
+// local-changed / view-changed (and write-unknown, after a refresh): while the
+// switch-empty conflict is still pending the cloud is judged once more and the
+// dialog re-rendered for another click (nothing written automatically);
+// otherwise another page resolved it and this ends silently.
+// Resolves { resolved: true } | { resolved: false, reason }; a failed GET rejects.
+async function _resolveBlankTask(ctx, expectedCid) {
+  const stop = (reason) => {
+    _syncState = 'idle';
+    _updateSyncUI();
+    return { resolved: false, reason };
+  };
+  const uid = _uid;
+  _syncState = 'downloading';
+  _lastSyncError = null;
+  _updateSyncUI();
+  const pull = await _pullCore(ctx, { mode: 'blank', trigger: 'resolve-blank' });
+  // The cloud held this very content after all: it landed as usual (a
+  // download, not a blank start; Task 0 Minor 1).
+  if (pull.applied) return { resolved: true, code: 'landed' };
+  if (pull.outcome !== 'blank-ready') return stop(pull.outcome);
+  const r = await LithiumStore.resetToDefaults({
+    expectedCid, expectedView: pull.view, sessionId: ctx.sessionId, uid, baseline: _baselineToView(pull.baseline),
+  });
+  if (!ctx.alive() || r.status === 'session-changed') return stop('session-changed');
+  if (r.status === 'ok') {
+    _adoptSyncView(r.view, ctx.epoch);
+    _clearConflictPending();
+    _inflightUpload = null;
+    _syncState = 'idle';
+    _updateSyncUI();
+    return { resolved: true };
+  }
+  if (r.status === 'write-unknown') await LithiumStore.refresh();
+  if (r.status === 'local-changed' || r.status === 'view-changed' || r.status === 'write-unknown') {
+    if (!ctx.alive()) return stop('session-changed');
+    if (!_isSwitchEmptyConflict(_conflictPending)) return stop('no-conflict');
+    const again = await _pullCore(ctx, { mode: 'blank', trigger: 'resolve-blank' });
+    if (again.applied) return { resolved: true, code: 'landed' };
+    return stop(again.outcome === 'blank-ready' ? 'local-changed' : again.outcome);
+  }
+  if (r.status === 'read-only') return stop('storage-read-only');
+  if (r.status === 'aborted') return stop('write-failed');
+  // lock-unavailable, lock-timeout, lock-lost, write-failed: the dialog stays.
+  return stop(r.status);
 }
 
 // Sets the sync error state for a failing task body before it settles, so the
@@ -1478,10 +1870,12 @@ function _markSyncErrorAndThrow(err) {
 function _enqueueSync(spec) {
   if (spec.auto === true) {
     const queued = _syncQueue.find((t) =>
-      t.auto === true && t.kind === spec.kind && t.epoch === _authEpoch);
+      t.auto === true && t.kind === spec.kind && t.epoch === _authEpoch && t.sessionId === _sessionId);
     if (queued) return queued.promise;
   }
-  const task = { ...spec, epoch: _authEpoch };
+  // The stored session it was queued under (A2-2): a task queued during a
+  // sign-in's lock wait dies once the new session is adopted.
+  const task = { ...spec, epoch: _authEpoch, sessionId: _sessionId };
   task.promise = new Promise((resolve, reject) => {
     task.resolve = resolve;
     task.reject = reject;
@@ -1499,13 +1893,15 @@ async function _drainSyncQueue() {
   while (_syncQueue.length > 0) {
     const task = _syncQueue.shift();
     _syncCurrent = task;
-    if (task.epoch !== _authEpoch) {
+    if (task.epoch !== _authEpoch || task.sessionId !== _sessionId) {
       task.resolve(_skipResult(task.kind, 'session-changed'));
       continue;
     }
     const ctx = {
       epoch: task.epoch,
-      alive: () => task.epoch === _authEpoch,
+      // The CAS value of the task's store writes and §8 re-reads (A2-2, A2-6).
+      sessionId: task.sessionId,
+      alive: () => task.epoch === _authEpoch && task.sessionId === _sessionId,
       budget: { baselineGet: 1, recoveryGet: 1, patch: 2 },
       // Set by a task (or its guard) that recorded or re-surfaces the pending
       // conflict; notifyTrigger optionally relabels the hook call only.
@@ -1537,7 +1933,7 @@ async function _drainSyncQueue() {
 // `reason`).
 function _skipResult(kind, reason) {
   if (kind === 'pull') return { applied: false, outcome: reason };
-  if (kind === 'resolve-local' || kind === 'resolve-cloud') return { resolved: false, reason };
+  if (kind === 'resolve-local' || kind === 'resolve-cloud' || kind === 'resolve-blank') return { resolved: false, reason };
   return { uploaded: false, reason };
 }
 
@@ -1579,7 +1975,7 @@ async function _dequeueGuard(task, ctx) {
     return skip('storage-unavailable');
   }
   // 3. Storage and auth, for every task: each one ends up writing keys back.
-  const read = await _readSyncStorage();
+  const read = await _readSyncStorage(ctx);
   if (!ctx.alive()) return skip('session-changed');
   const cleared = _checkStorageForWrite(read);
   if (cleared) return skip(cleared);
@@ -1611,12 +2007,15 @@ async function _dequeueGuard(task, ctx) {
     }
     return skip('conflict-pending');
   }
-  // The conflict choices need the conflict still pending; choose-local also
-  // needs the cloud version it captured at enqueue (a pull queued ahead may
-  // have updated it — the dialog was refreshed by that pull).
-  if (task.kind === 'resolve-local' || task.kind === 'resolve-cloud') {
+  // The conflict choices need the conflict still pending; choose-local and
+  // start-blank also need the cloud version they captured at enqueue (a pull
+  // queued ahead may have updated it — the dialog was refreshed by that pull).
+  // Start-blank is no upload: a pending quarantine does not skip it (it
+  // clears the quarantine, R3-7); an account deletion drops it as
+  // session-changed, as choose-cloud.
+  if (task.kind === 'resolve-local' || task.kind === 'resolve-cloud' || task.kind === 'resolve-blank') {
     if (!_conflictPending) return skip('no-conflict');
-    if (task.kind === 'resolve-local'
+    if ((task.kind === 'resolve-local' || task.kind === 'resolve-blank')
         && (_conflictPending.cloudState !== task.captured.cloudState
           || _conflictPending.cloudRaw !== task.captured.cloudRaw)) {
       return skip('conflict');
@@ -1661,18 +2060,21 @@ function _resetSession() {
 // cid, in ONE store write (LithiumStore.updateSync, stage 2 ruling F8). Shared
 // by every adoption and upload success. syncedCid must have been captured by
 // the caller in the same synchronous block as the payload or adopt decision it
-// describes (spec §6.5, D16); omitted, the synced cid stays as it is.
+// describes (spec §6.5, D16); omitted, the synced cid stays as it is — unless
+// the view read in the lock names another account (or none, a first sign-in):
+// that synced cid describes no version of this account's cloud, so it is
+// cleared (D6; addendum B 0.9).
 // Returns false when the session changed (stop, no more writes); a write the
 // store did not make throws storage-unavailable.
 async function _adoptCloudVersion(ctx, baseline, { syncedCid } = {}) {
   const epoch = _authEpoch;
   const uid = _uid;
-  const r = await LithiumStore.updateSync((view) => ({
-    ...view,
-    baseline: _baselineToView(baseline),
-    baseUid: uid,
-    ...(syncedCid !== undefined ? { syncedCid } : {}),
-  }));
+  const r = await LithiumStore.updateSync((view) => {
+    let synced = {};
+    if (syncedCid !== undefined) synced = { syncedCid };
+    else if (view.baseUid !== uid) synced = { syncedCid: null };
+    return { ...view, baseline: _baselineToView(baseline), baseUid: uid, ...synced };
+  }, { sessionId: ctx.sessionId });
   if (!ctx.alive() || r.status === 'session-changed') return false;
   if (r.status !== 'ok') {
     throw new CloudSyncError('storage-unavailable', 0, new Error(`Sync view not written: ${r.status}`));
@@ -1722,7 +2124,7 @@ async function _uploadTask(ctx, { manual }) {
   // §8: re-read storage right before any request. The dequeue read cannot be
   // reused — other awaits may separate it from the PATCH. Internal pulls of
   // this task reuse this read (ctx.storageRead).
-  const read = await _readSyncStorage();
+  const read = await _readSyncStorage(ctx);
   if (!ctx.alive()) return { uploaded: false, reason: 'session-changed' };
   ctx.storageRead = read;
   const decision = _decideUploadStorage(read, _cloudBaseline);
@@ -1812,11 +2214,16 @@ function _needsCompare(record, syncedCid) {
 // Returns a PushResult skip to stop with, or null to go on and PATCH.
 //   cloud-empty: the pull set the Absent / empty-document baseline; the PATCH
 //     that follows is the import, whether or not the local state is dirty
-//     (spec §5.3, §6.2).
+//     (spec §5.3, §6.2). Never on an account switch (addendum B 0.9): there
+//     the pull asks (a conflict) or, over a pristine record, adopts the empty
+//     cloud (switch-adopted-empty: up-to-date).
 //   conflict / any non-landing outcome: stop with that reason.
 //   landed or adopted: only edits the pull did not cover are left to upload.
 function _uploadStopAfterPull(pull) {
   if (pull.outcome === 'cloud-empty') return null;
+  // Addendum B 0.9 (R3-8): a pristine record adopted an account switch's empty
+  // cloud; there is nothing to upload until the first edit.
+  if (pull.outcome === 'switch-adopted-empty') return { uploaded: false, reason: 'up-to-date' };
   if (pull.outcome === 'conflict') return { uploaded: false, reason: 'conflict' };
   if (pull.outcome !== 'applied' && pull.outcome !== 'unchanged' && pull.outcome !== 'adopted') {
     return { uploaded: false, reason: pull.outcome };
@@ -1910,6 +2317,17 @@ function _storeStateRefusal(record) {
   return null;
 }
 
+// Addendum B 0.9 (R4-4): "bring the current shortcuts" from the switch-empty
+// dialog (ctx.keepLocalCid, set by that choice only) uploads the very record
+// the dialog showed: a record changed since (another page's edit, or its
+// "start blank" landing a pristine record) is refused as local-changed and
+// the dialog asks again. Not part of _storeStateRefusal: a first sign-in's
+// pristine empty-cloud import (§17 row 47) is not affected.
+function _keepLocalRefusal(ctx, record) {
+  if (!ctx.keepLocalCid) return null;
+  return record.cid !== ctx.keepLocalCid || record.pristine === true ? 'local-changed' : null;
+}
+
 // Ruling R-T13d / R-T13e: why an upload task's (requireDescent) payload snapshot
 // `record` must not be PATCHed (a skip reason), or null to send it: the record
 // itself, after _storeStateRefusal. An internal pull's empty-cloud import
@@ -1967,12 +2385,11 @@ async function _pushCore(ctx, { precondition, requireDescent = false, manual = f
   // cid, stay dirty and are picked up by a follow-up upload. The body (from
   // snap) and cidAtStart are also the in-flight snapshot of spec §6.3 (D16).
   const record = LithiumStore.snapshot();
-  if (record.fields === null) {
-    _syncState = 'idle';
-    _updateSyncUI();
-    return { uploaded: false, reason: 'storage-read-only' };
-  }
+  // The store state first: a pending initialization without fields is
+  // reported as initializing, not read-only (its own toast).
   const refusal = _storeStateRefusal(record)
+    ?? (record.fields === null ? 'storage-read-only' : null)
+    ?? _keepLocalRefusal(ctx, record)
     ?? (requireDescent ? _descentRefusal(ctx, record, manual) : null);
   if (refusal) {
     _syncState = 'idle';
@@ -2108,6 +2525,9 @@ async function _pullCore(ctx, {
     _updateSyncUI();
     return { applied: false, outcome: 'session-changed' };
   };
+  // Addendum B 0.9: a real account switch (a previous baseline account other
+  // than this one), taken before the GET; see switchEmpty below.
+  const switching = _needsSwitchPull();
 
   const doc = await _fsGet();
 
@@ -2118,13 +2538,22 @@ async function _pullCore(ctx, {
   // §8 / §7.3 step 3 before any landing or key write: storage must be
   // readable and the auth key still present (another tab may have signed out
   // during the GET). Only these two rows; the baseline value is not compared.
-  const read = reuseStorageRead && ctx.storageRead ? ctx.storageRead : await _readSyncStorage();
+  const read = reuseStorageRead && ctx.storageRead ? ctx.storageRead : await _readSyncStorage(ctx);
   if (!ctx.alive()) return sessionChanged();
   const cleared = _checkStorageForWrite(read);
   if (cleared) {
     _syncState = 'idle';
     _updateSyncUI();
     return { applied: false, outcome: cleared };
+  }
+
+  // Addendum B 0.9 (R4-5): "start blank" answers only its switch-empty
+  // conflict; resolved meanwhile (another page's choice, the resolved-switch
+  // rule), this pull ends without touching anything.
+  if (mode === 'blank' && !_isSwitchEmptyConflict(_conflictPending)) {
+    _syncState = 'idle';
+    _updateSyncUI();
+    return { applied: false, outcome: 'no-conflict' };
   }
 
   // While a conflict is pending, every pull but choose-cloud's follows the
@@ -2162,6 +2591,37 @@ async function _pullCore(ctx, {
     return { applied: false, outcome: 'cloud-empty', cloud };
   };
 
+  // Addendum B 0.9 (D18, review C1): on an account switch an empty cloud is
+  // never cloudEmpty's "adopt, upload, importable" in any mode: the local data
+  // may only go into the new account through the user's choice.
+  //  - "start blank" re-judging its own switch-empty conflict (mode 'blank',
+  //    R4-2): blank-ready with this baseline and the sync view this pull read
+  //    (the resetToDefaults CAS), whatever the local record;
+  //  - a pristine local record: nothing to bring along; the empty baseline is
+  //    adopted with no synced cid and nothing is uploaded until the first edit
+  //    (switch-adopted-empty, R3-8);
+  //  - otherwise the switch-empty conflict (markCloudAbsent's shape; the
+  //    baseline still names the previous account, so it is an account switch)
+  //    and its dialog.
+  // ctx.emptyCloudCid stays null: no internal pull makes an import candidate.
+  const switchEmpty = async (baseline, cloudState, cloudRaw, cloudUpdateTime) => {
+    if (mode === 'blank' && _isSwitchEmptyConflict(_conflictPending)) {
+      _syncState = 'idle';
+      _updateSyncUI();
+      return { applied: false, outcome: 'blank-ready', baseline, view: read.view };
+    }
+    const local = _storeSnapshot();
+    if (local && local.pristine === true && local.fields !== null && typeof local.cid === 'string') {
+      _syncState = 'idle';
+      _updateSyncUI();
+      if (!(await _adoptCloudVersion(ctx, baseline, { syncedCid: null }))) return sessionChanged();
+      _clearConflictPending();
+      _updateSyncUI();
+      return { applied: false, outcome: 'switch-adopted-empty', cloud: cloudState };
+    }
+    return markCloudAbsent(cloudState, cloudRaw, cloudUpdateTime);
+  };
+
   // An in-flight snapshot hit: adopt the GET's raw string as the baseline
   // without landing anything (the cloud content is our own payload). The
   // cloud holds the record cidAtStart, which becomes the synced cid (D16): the
@@ -2183,6 +2643,7 @@ async function _pullCore(ctx, {
   };
 
   if (!doc) {
+    if (switching) return switchEmpty({ kind: 'absent' }, 'not-found', null, 0);
     return pendingRules ? markCloudAbsent('not-found', null, 0) : cloudEmpty({ kind: 'absent' }, 'not-found');
   }
 
@@ -2197,6 +2658,7 @@ async function _pullCore(ctx, {
   const cloudTsMs = _updateTimeToMs(cloudUpdateTime);
 
   if (!doc.fields) {
+    if (switching) return switchEmpty(cloudBaseline, 'empty', cloudUpdateTime, cloudTsMs);
     return pendingRules
       ? markCloudAbsent('empty', cloudUpdateTime, cloudTsMs)
       : cloudEmpty(cloudBaseline, 'empty');
@@ -2222,8 +2684,9 @@ async function _pullCore(ctx, {
   const store = globalThis.LithiumStore;
   if (!expectedLocal) await store.refresh();
   if (!ctx.alive()) return sessionChanged();
-  const viewNow = expectedLocal ? null : await _refreshSyncView();
+  const readNow = expectedLocal ? null : await _refreshSyncViewRead();
   if (!ctx.alive()) return sessionChanged();
+  const viewNow = readNow ? readNow.view : null;
   const syncedCidNow = viewNow ? viewNow.syncedCid || null : null;
   const local = expectedLocal || store.snapshot();
   // A fork seen after this snapshot is not covered by the compare below (R-T13e).
@@ -2265,6 +2728,7 @@ async function _pullCore(ctx, {
   // memory is current.
   if (fastForward && mode !== 'resolve-cloud' && !expectedLocal && !pendingRules && !compareWhenClean
       && !_forkUncompared() && !_storeQuarantined() && local.fields !== null
+      && _readUnderOwnSession(readNow)
       && _viewDescribesCloud(viewNow, cloudUpdateTime) && _isOrDescends(local, viewNow.syncedCid)) {
     _adoptSyncView(viewNow);
     _syncState = 'idle';
@@ -2357,6 +2821,7 @@ async function _pullCore(ctx, {
   // store's data event.
   const result = await store.replace(fields, {
     expectedCid: local.cid,
+    sessionId: ctx.sessionId,
     sync: syncedView,
     syntheticCloud: shouldResyncCloud,
     quarantine: cloudNorm.lossy ? { droppedCount: cloudNorm.droppedCount, raw: _cloudRawOf(cloudSnap) } : null,
@@ -2445,8 +2910,8 @@ async function _afterLocalChanged(ctx, {
     // again as a dirty descendant of this cloud version (syntheticCloud, D5a), as after a landing.
     const exact = skippedFields.length === 0 && !cloudChanged;
     const r = exact
-      ? await store.updateSync((view) => ({ ...syncedView(view), syncedCid: now.cid }))
-      : await store.replace(now.fields, { expectedCid: now.cid, sync: syncedView, syntheticCloud: true });
+      ? await store.updateSync((view) => ({ ...syncedView(view), syncedCid: now.cid }), { sessionId: ctx.sessionId })
+      : await store.replace(now.fields, { expectedCid: now.cid, sessionId: ctx.sessionId, sync: syncedView, syntheticCloud: true });
     if (!ctx.alive()) return sessionChanged();
     if (r.status === 'local-changed') {
       // Yet another write: nothing adopted, the next pull re-judges it.
@@ -2564,7 +3029,14 @@ function _onStoreEvent(event) {
   }
   switch (type) {
     case 'status':
+      // The sign-out button follows the lock broker's availability (A1-6).
+      _updateSyncUI();
       _afterStoreStatus().catch((err) => console.error('[firebase] status handling failed', err));
+      break;
+    case 'auth':
+      // D9 (A2-7): another page's auth write, or the store's re-read ('load',
+      // 'refresh'); this page's own writes are adopted by their writers.
+      if (event.source !== 'self') _followAuth(_authStore()?.readAuth());
       break;
     case 'data':
       if (event.source === 'self' && (event.kind === 'edit' || event.kind === 'rebuild') && _isDirty()) {
@@ -2592,7 +3064,8 @@ function _onStoreEvent(event) {
 }
 
 // A sync event (or, while a conflict is pending, a data event): re-read the
-// stored sync view. Only a read that nothing else's write of the in-memory
+// stored sync view. First, a pending account-switch conflict another page has
+// resolved is dropped (addendum B 0.9, see below). Only a read that nothing else's write of the in-memory
 // view overlapped (_syncViewSeq) is used: the synced cid follows it as
 // before. Then, when the stored view names this account's cloud version
 // (_viewDescribesCloud):
@@ -2621,19 +3094,36 @@ async function _afterSyncEvent() {
   // than what that write put there: read once more; if it is overlapped again
   // leave memory to those writers (each wrote from its own fresh read).
   let epoch;
-  let view;
+  let read;
   let untouched = false;
   for (let attempt = 0; attempt < 2 && !untouched; attempt += 1) {
     epoch = _authEpoch;
     const seq = _syncViewSeq;
-    view = await _readSyncView();
-    if (!view || epoch !== _authEpoch) return;
+    read = await _readSyncViewResult();
+    if (!read.ok || !read.view || epoch !== _authEpoch) return;
     untouched = seq === _syncViewSeq;
   }
   if (!untouched) return;
+  const view = read.view;
+  // A2-6, R4-7: neither rule below adopts a view read under another stored
+  // session (another page switched or signed out; this page follows its auth
+  // event first).
+  const ownSession = _readUnderOwnSession(read);
+  // Addendum B 0.9 (R3-2): another page resolved this page's account switch
+  // (its keep-local import, its "start blank", or a landing for this account):
+  // the stored view now names this account, which this page's memory does not
+  // yet. Adopt it and drop the switch conflict and its dialog. Before the
+  // _viewDescribesCloud return: "start blank" writes no synced cid.
+  if (ownSession && _conflictPending && _conflictPending.isAccountSwitch && _uid
+      && view.baseUid === _uid && view.baseUid !== _baselineUid) {
+    _adoptSyncView(view, epoch);
+    _clearConflictPending();
+    _showAdoptedSyncTime();
+    return;
+  }
   _syncedCid = view.syncedCid || null;
   _syncViewSeq += 1;
-  if (!_viewDescribesCloud(view)) return;
+  if (!ownSession || !_viewDescribesCloud(view)) return;
   const record = _storeSnapshot();
   if (!record || record.fields === null) return;
   if (_conflictPending) {
@@ -2653,7 +3143,10 @@ async function _afterSyncEvent() {
     return;
   }
   if (_storeQuarantined()) return;
-  if (_isOrDescends(record, view.syncedCid)) _adoptSyncView(view, epoch);
+  if (_isOrDescends(record, view.syncedCid)) {
+    _adoptSyncView(view, epoch);
+    _showAdoptedSyncTime();
+  }
 }
 
 let _storeSubscribed = false;
@@ -2675,15 +3168,19 @@ function _subscribeStore() {
 // it reads clean: ruling R-T13c re-lands it as a dirty descendant of that cloud
 // version (syntheticCloud), which uploads the normalized form and so removes
 // the unreadable entries from the cloud, as the consent prompt says. Only the
-// consenting page runs this (R-T13e); the replace's expectedCid still guards it.
+// consenting page runs this (R-T13e); the replace's expectedCid still guards it,
+// and its sessionId (addendum A3-2): not a task, so the page's session when
+// called; another session in between stops it silently.
 async function _afterQuarantineLifted() {
   const store = globalThis.LithiumStore;
+  const sessionId = _sessionId;
   const record = store.quarantine && typeof store.quarantine.get === 'function' ? store.quarantine.get() : null;
   const syncedCid = await _refreshSyncedCid();
   const snap = _storeSnapshot();
   if (record && record.origin === 'cloud' && record.consent && snap && snap.fields !== null
       && typeof snap.cid === 'string' && !_isDirtyAgainst(snap, syncedCid)) {
-    const r = await store.replace(snap.fields, { expectedCid: snap.cid, sync: (view) => view, syntheticCloud: true });
+    const r = await store.replace(snap.fields, { expectedCid: snap.cid, sessionId, sync: (view) => view, syntheticCloud: true });
+    if (r.status === 'session-changed') return;
     if (r.status === 'ok') await _refreshSyncedCid();
     else if (r.status !== 'local-changed') console.warn('[firebase] re-landing after consent not written:', r.status);
   }
@@ -2755,7 +3252,9 @@ function _maybeRunPendingPull() {
   _pullAfterSignIn({ trigger: pending.trigger, force: pending.force });
 }
 
-// An automatic upload skipped while the store initialized (_dequeueGuard).
+// An automatic upload skipped while the store initialized (_dequeueGuard), or
+// choose-cloud's import refused while it initialized or was read-only
+// (_resolveCloudImport). Cleared by _resetSession.
 let _uploadDeferredForInit = false;
 
 // The store's status changed (load, initialization, read-only, recovery): retry
@@ -2769,13 +3268,14 @@ async function _afterStoreStatus() {
 }
 
 // What the gates held back, once the page is ready and the store writable: the
-// pending pull, and an automatic upload skipped meanwhile.
+// pending pull, and an automatic upload skipped meanwhile. Not over an account
+// switch or a pending conflict (the user decides those; D18).
 function _afterSyncReady() {
   _maybeRunPendingPull();
   const st = _storeStatus();
   if (_uploadDeferredForInit && !st.initializing && !st.readOnly) {
     _uploadDeferredForInit = false;
-    if (_isDirty()) scheduleSyncToCloud();
+    if (!_needsSwitchPull() && !_conflictPending && _isDirty()) scheduleSyncToCloud();
   }
 }
 
@@ -2829,7 +3329,9 @@ function _manualUploadToast(r) {
 function _manualPullToast(pull) {
   if (pull?.applied) return { key: 'toast.syncDownloaded', kind: 'default' };
   switch (pull?.outcome) {
-    case 'cloud-empty': return { key: 'toast.syncNoCloudData', kind: 'default' };
+    case 'cloud-empty':
+    case 'switch-adopted-empty':
+      return { key: 'toast.syncNoCloudData', kind: 'default' };
     case 'conflict':
     case 'session-changed':
     case 'not-signed-in':
@@ -2916,6 +3418,7 @@ function _getSyncDebugState() {
     accountDeleting: _accountDeleting,
     inflightUpload: _inflightUpload,
     uploadScheduled: _syncTimer !== null,
+    uploadDeferredForInit: _uploadDeferredForInit,
     syncBusy: _syncCurrent !== null || _syncQueue.length > 0,
   };
 }
@@ -2933,7 +3436,18 @@ function _updateSyncUI(ts) {
     && !document.getElementById('sync-conflict-overlay')?.classList.contains('hidden')) {
     _closeSyncConflictDialog();
   }
+  _applySignOutLocks();
   if (!statusEl) return;
+  if (_signOutPending) {
+    // A2-8 (review I2): until the store confirms the sign-out, neither the
+    // final signed-out state nor the old account (or its verify hint).
+    statusEl.classList.remove('is-conflict');
+    document.getElementById('sync-conflict-hint')?.classList.add('hidden');
+    loginSection?.classList.add('hidden');
+    loggedSection?.classList.add('hidden');
+    statusEl.textContent = t('sidebar.sync.signingOut');
+    return;
+  }
   const signedIn = fbIsSignedIn();
   const conflict = signedIn && fbIsEmailVerified() && !!fbGetSyncConflict();
   statusEl.classList.toggle('is-conflict', conflict);
@@ -2951,6 +3465,11 @@ function _updateSyncUI(ts) {
       statusEl.textContent = t('sidebar.sync.status.downloading');
     } else if (_syncState === 'error') {
       statusEl.textContent = t('sidebar.sync.status.error');
+    } else if (_cloudBaseline.kind === 'absent' && _baselineUid === _uid) {
+      // This account's cloud holds no document (start blank, a pristine switch, an import not yet
+      // made): no cloud version, so no time to show; not "syncing" either (final fix 3). Ahead of
+      // the time, which could only be stale here; the first upload makes the baseline Known.
+      statusEl.textContent = t('sidebar.sync.status.cloudEmpty');
     } else if (ts) {
       const d = new Date(ts);
       const hh = String(d.getHours()).padStart(2, '0');
@@ -2963,6 +3482,56 @@ function _updateSyncUI(ts) {
     loginSection?.classList.remove('hidden');
     loggedSection?.classList.add('hidden');
     statusEl.textContent = '';
+  }
+}
+
+// Whether the store would refuse a sign-out outright (A1-6, m7): the lock
+// broker is unavailable, or the auth record is of a newer version. The button
+// is disabled then; the store's read-only notice says why.
+function _signOutBlocked() {
+  const store = globalThis.LithiumStore;
+  if (!store) return false;
+  const st = typeof store.status === 'function' ? store.status() : null;
+  if (st && st.readOnlyReason === 'lock-unavailable') return true;
+  const broker = typeof store.lockState === 'function' ? store.lockState() : null;
+  if (broker === 'unavailable' || broker === 'terminal') return true;
+  return !!(typeof store.readAuth === 'function' && store.readAuth().unsupported);
+}
+
+// The controls a pending sign-out locks (A2-3, review 2 N7: a sign-in would
+// capture the session the sign-out is about to replace), and the sign-out
+// button's own gate. The login / sign-up buttons are only unlocked here when
+// this lock set them, so a sign-in in progress keeps its own disabled state.
+function _applySignOutLocks() {
+  for (const id of ['login-submit-btn', 'signup-submit-btn']) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    if (_signOutPending) {
+      el.disabled = true;
+      el.dataset.signOutLock = 'true';
+    } else if (el.dataset.signOutLock === 'true') {
+      el.disabled = false;
+      delete el.dataset.signOutLock;
+    }
+  }
+  const logoutBtn = document.getElementById('sync-logout-btn');
+  if (logoutBtn) logoutBtn.disabled = !!_signOutPending || _signOutBlocked();
+}
+
+// What a failed sign-in / sign-up tells the user (A2-3): the store's outcomes
+// as toasts, everything else on the form's error line.
+function _showSignInError(e, errEl) {
+  const msg = e?.message;
+  if (msg === 'session-changed') {
+    _toast('store.toast.sessionChanged', 'error');
+  } else if (msg === 'storage-read-only') {
+    _toast('store.toast.readOnlyAction', 'error');
+  } else if (msg === 'SIGN_IN_NOT_SAVED') {
+    errEl.textContent = t('store.toast.writeFailed');
+  } else if (msg === 'SIGN_OUT_PENDING') {
+    errEl.textContent = t('sidebar.sync.signingOut');
+  } else {
+    errEl.textContent = _friendlyAuthError(msg);
   }
 }
 
@@ -3056,6 +3625,7 @@ async function _handleLogin() {
   const email = emailEl?.value?.trim();
   const password = passwordEl?.value;
   if (!email || !password) return;
+  if (_signOutPending) return;
 
   btn.disabled = true;
   btn.textContent = t('auth.loginPending');
@@ -3075,7 +3645,7 @@ async function _handleLogin() {
     // from the persisted sync baseline, so no uid needs to be captured here.
     await _pullAfterSignIn({ trigger: 'sign-in' });
   } catch (e) {
-    errEl.textContent = _friendlyAuthError(e.message);
+    _showSignInError(e, errEl);
   } finally {
     btn.disabled = false;
     btn.textContent = t('dialog.login.submitLogin');
@@ -3134,6 +3704,7 @@ async function _handleSignUp() {
     return;
   }
 
+  if (_signOutPending) return;
   btn.disabled = true;
   btn.textContent = t('auth.signupPending');
   errEl.textContent = '';
@@ -3144,7 +3715,7 @@ async function _handleSignUp() {
     _showAuthMode('verify');
     _updateSyncUI();
   } catch (e) {
-    errEl.textContent = _friendlyAuthError(e.message);
+    _showSignInError(e, errEl);
   } finally {
     btn.disabled = false;
     btn.textContent = t('dialog.login.submitSignup');
@@ -3269,6 +3840,11 @@ function _showDeleteAccountConfirm() {
 // `_conflictLocalTooLarge` (the local data cannot be uploaded; recomputed by
 // every render, display only — choose-local still checks for itself).
 let _conflictInfo = null;
+// What the dialog's two choice buttons send, fixed when it renders (addendum B
+// 0.9, R3-5 / R4-3): the switch-empty variant sends "bring the current
+// shortcuts" with the local cid it showed and "start blank"; every other
+// conflict sends plain 'local' / 'cloud' and captures no cid.
+let _conflictChoices = { local: { choice: 'local', options: {} }, cloud: { choice: 'cloud', options: {} } };
 let _conflictResolving = false;
 let _conflictSigningOut = false;
 let _conflictLocalTooLarge = false;
@@ -3338,10 +3914,22 @@ function _localPayloadTooLarge() {
   }
 }
 
+// The dialog's choice button `id` reads `key` (its data-i18n too, so a page
+// re-translation keeps the variant's label).
+function _setConflictChoiceLabel(id, key) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.dataset.i18n = key;
+  el.textContent = t(key);
+}
+
 function _renderSyncConflictDialog(info) {
   if (!info) return;
   const isSwitch = !!info.isAccountSwitch;
   const cloudAbsent = _isConflictCloudAbsent(info);
+  // Addendum B 0.9: an account switch to an empty cloud is a new account with
+  // nothing in it yet, not a cloud "deleted or cleared".
+  const switchEmpty = _isSwitchEmptyConflict(info);
   _conflictLocalTooLarge = _localPayloadTooLarge();
   const textEl = document.getElementById('sync-conflict-text');
   if (textEl) {
@@ -3350,12 +3938,27 @@ function _renderSyncConflictDialog(info) {
     // With the local data too large as well, one text explains both (the
     // separate limit note stays hidden).
     let key = isSwitch ? 'dialog.syncConflict.textSwitch' : 'dialog.syncConflict.text';
-    if (cloudAbsent) {
+    if (switchEmpty) {
+      key = _conflictLocalTooLarge
+        ? 'dialog.syncConflict.switchEmpty.textTooLarge'
+        : 'dialog.syncConflict.switchEmpty.text';
+    } else if (cloudAbsent) {
       key = _conflictLocalTooLarge
         ? 'dialog.syncConflict.cloudAbsentTooLarge'
         : 'dialog.syncConflict.cloudAbsent';
     }
     textEl.textContent = t(key);
+  }
+  _setConflictChoiceLabel('sync-conflict-use-local',
+    switchEmpty ? 'dialog.syncConflict.switchEmpty.keepLocal' : 'dialog.syncConflict.useLocal');
+  _setConflictChoiceLabel('sync-conflict-use-cloud',
+    switchEmpty ? 'dialog.syncConflict.switchEmpty.startBlank' : 'dialog.syncConflict.useCloud');
+  if (switchEmpty) {
+    const snap = _storeSnapshot();
+    const localCid = snap && typeof snap.cid === 'string' ? snap.cid : null;
+    _conflictChoices = { local: { choice: 'local', options: { keepLocalCid: localCid } }, cloud: { choice: 'blank', options: {} } };
+  } else {
+    _conflictChoices = { local: { choice: 'local', options: {} }, cloud: { choice: 'cloud', options: {} } };
   }
 
   const warnEl = document.getElementById('sync-conflict-account-warn');
@@ -3407,6 +4010,8 @@ function _renderSyncConflictDialog(info) {
 function _applyConflictControls() {
   const busy = _conflictResolving || _conflictSigningOut;
   const cloudAbsent = _isConflictCloudAbsent(_conflictInfo);
+  // The switch-empty variant's "start blank" needs nothing from the cloud.
+  const switchEmpty = _isSwitchEmptyConflict(_conflictInfo);
   const tooLarge = !!_conflictInfo && _conflictLocalTooLarge;
   const set = (id, disabled) => {
     const el = document.getElementById(id);
@@ -3427,7 +4032,7 @@ function _applyConflictControls() {
   // With both states the limit note is hidden and the body text explains.
   setChoice('sync-conflict-use-local',
     tooLarge ? (cloudAbsent ? 'sync-conflict-text' : 'sync-conflict-limit') : null);
-  setChoice('sync-conflict-use-cloud', cloudAbsent ? 'sync-conflict-cloud-empty' : null);
+  setChoice('sync-conflict-use-cloud', cloudAbsent && !switchEmpty ? 'sync-conflict-cloud-empty' : null);
   set('sync-conflict-signout', busy);
   set('sync-conflict-defer', _conflictResolving);
 }
@@ -3507,6 +4112,14 @@ function _conflictErrorKey(code) {
   switch (code) {
     case 'cloud-changed': return 'dialog.syncConflict.cloudChanged';
     case 'payload-too-large': return 'dialog.syncConflict.payloadTooLarge';
+    // Addendum B 0.9: the switch-empty choices found the local record changed
+    // since the dialog showed it (re-rendered with the current one).
+    case 'local-changed': return 'dialog.syncConflict.switchEmpty.localChanged';
+    // "Start blank" could not take the data lock, or its write failed.
+    case 'lock-timeout':
+    case 'lock-lost':
+      return 'store.toast.busy';
+    case 'write-failed': return 'store.toast.writeFailed';
     default: return _syncErrorToastKey(code);
   }
 }
@@ -3527,7 +4140,12 @@ function _setConflictError(code) {
 // failed import after "cloud is empty" leaves that state) -> close + error
 // toast; otherwise keep the dialog open with an inline error — a failed
 // choose-local always lands here, since it keeps the conflict pending (§6.4).
-async function _handleConflictChoice(choice) {
+// The toast of a choice that resolved the conflict.
+const _CONFLICT_CHOICE_TOAST = Object.freeze({
+  local: 'toast.syncUploaded', cloud: 'toast.syncDownloaded', blank: 'toast.syncStartedBlank',
+});
+
+async function _handleConflictChoice(choice, options = {}) {
   if (_conflictResolving) return;
   // Second line of defence behind the disabled buttons: no choice while the
   // dialog's sign-out is running.
@@ -3537,18 +4155,24 @@ async function _handleConflictChoice(choice) {
     _applyConflictControls();
     let r;
     try {
-      r = await fbResolveSyncConflict(choice);
+      r = await fbResolveSyncConflict(choice, options);
     } catch (e) {
       console.error('[firebase] resolve conflict failed', e);
       r = { ok: false, code: 'firestore' };
     }
     if (r?.ok && !r.code) {
       _closeSyncConflictDialog();
-      showToast(t(choice === 'local' ? 'toast.syncUploaded' : 'toast.syncDownloaded'), 'default');
+      showToast(t(_CONFLICT_CHOICE_TOAST[choice] || 'toast.syncUploaded'), 'default');
+    } else if (r?.ok && r.code === 'landed') {
+      _closeSyncConflictDialog();
+      showToast(t('toast.syncDownloaded'), 'default');
     } else if (r?.ok && r.code === 'no-cloud-data') {
       _closeSyncConflictDialog();
       showToast(t('toast.syncConflictCloudGone'), 'default');
-    } else if (r?.code === 'no-conflict' || r?.code === 'session-changed' || !fbIsSignedIn()) {
+    } else if (r?.code === 'no-conflict' || r?.code === 'session-changed' || !fbIsSignedIn()
+      // Addendum B 0.9: a switch-empty choice whose local record changed because
+      // another page resolved the switch (its conflict is gone): nothing failed.
+      || (r?.code === 'local-changed' && !fbGetSyncConflict())) {
       _closeSyncConflictDialog();
     } else if (r?.code === 'quarantined' && _reaskQuarantine()) {
       // Addendum A row 14 (§17 row 22): a pending quarantine stops choose-local and
@@ -3558,6 +4182,12 @@ async function _handleConflictChoice(choice) {
     } else if (!fbGetSyncConflict()) {
       _closeSyncConflictDialog();
       showToast(t(_syncErrorToastKey(r?.code)), 'error');
+    } else if (r?.code === 'local-changed' && _conflictInfo) {
+      // Addendum B 0.9 (R4-3): re-render from the pending conflict and the
+      // current local record (its counts, and the cid the next click sends).
+      _conflictInfo = fbGetSyncConflict() || _conflictInfo;
+      _renderSyncConflictDialog(_conflictInfo);
+      _setConflictError(r.code);
     } else if (r?.code === 'payload-too-large' && _conflictInfo) {
       // The local data grew past the limit after the dialog opened (D6
       // fallback). Re-render so the size is rechecked: when it now reads too
@@ -3597,8 +4227,9 @@ function _bindSyncConflictButtons() {
     el.dataset.bound = 'true';
     el.addEventListener('click', handler);
   };
-  bind('sync-conflict-use-local', () => _handleConflictChoice('local'));
-  bind('sync-conflict-use-cloud', () => _handleConflictChoice('cloud'));
+  // What each button sends was fixed when the dialog rendered (_conflictChoices).
+  bind('sync-conflict-use-local', () => _handleConflictChoice(_conflictChoices.local.choice, _conflictChoices.local.options));
+  bind('sync-conflict-use-cloud', () => _handleConflictChoice(_conflictChoices.cloud.choice, _conflictChoices.cloud.options));
   bind('sync-conflict-signout', async () => {
     if (_conflictResolving || _conflictSigningOut) return;
     try {

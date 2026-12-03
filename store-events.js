@@ -2,10 +2,11 @@
 // stage 2 Task 9). Split out of store.js (ruling R-T8a / R-T11b, Task 11c).
 //
 // One storage listener, local area only (R5-m5): the background's storage.session writes never
-// reach subscribers. Per batch, in this order: lithium_data (fork first, then the ordering step),
-// lithium_quarantine, the sync keys, the wallpaper keys. A batch arriving while this page holds the
-// data lock in a write frame waits for the frame's own events (D17): the frame brackets itself with
-// hold() / release(). Also owns refresh() (the unlocked re-read that read-only recovery, visibility
+// reach subscribers. Per batch, in this order: lithium_auth (stage 3a A1-8: the session first, so
+// a page follows it before it looks at the sync view), lithium_data (fork first, then the ordering
+// step), lithium_quarantine, the sync keys, the wallpaper keys. A batch arriving while this page
+// holds the data lock in a write frame waits for the frame's own events (D17): the frame brackets
+// itself with hold() / release(). Also owns refresh() (the unlocked re-read that read-only recovery, visibility
 // and the write verdict use) and the own-sync-write bookkeeping.
 //
 // Classic script, mounted as globalThis.LithiumStoreEvents. Creates nothing by itself: store.js
@@ -27,6 +28,7 @@
     let framesHeld = 0;
     const heldBatches = [];
     let resyncAfterLoad = false;
+    let authAfterLoad = false;
     // The last value this page wrote to each sync key, to tell its own sync events from others'.
     const ownSyncValues = new Map();
 
@@ -103,6 +105,7 @@
       // Spec §17 rows 7, 28: read-failed (never page-failed) recovers on any local event; the
       // recovery load keeps the read-only state until its result is in.
       if (state.readOnlyReason === 'read-failed') resync();
+      if (KEYS.auth in changes) events.push(...authEvents(changes[KEYS.auth]));
       if (KEYS.data in changes) events.push(...dataEvents(changes[KEYS.data]));
       if (KEYS.quarantine in changes) events.push(...quarantineEvents(changes[KEYS.quarantine]));
       const syncKeys = SYNC_EVENT_KEYS.filter((key) => key in changes);
@@ -151,6 +154,34 @@
       return events;
     }
 
+    // A1-8: auth changes are followed whatever the data's read-only state (D9). Ordered by inc /
+    // seq (LithiumRecords.classifyAuthEvent): a later seq of the cached inc is taken in, anything
+    // else re-reads the key. Own writes are reported by updateAuth (D17). While an initialization
+    // is pending, another page's auth write may mean it can complete now (as a data event, F5);
+    // during a load, the key is re-read once the load is done.
+    function authEvents({ oldValue, newValue }) {
+      const auth = ctx.auth;
+      const c = LithiumRecords.classifyAuthEvent(oldValue, newValue, { cache: auth.cachedRecord(), ownKeys: auth.ownKeys });
+      if (c.drop || c.source === 'self') return [];
+      if (state.pendingInit !== null) {
+        ctx.load.retryPendingInit().catch((err) => console.error('[Lithium] Pending initialization retry failed:', err));
+        return [];
+      }
+      if (ctx.load.inFlight()) {
+        authAfterLoad = true;
+        return [];
+      }
+      if (c.action === 'accept') return auth.adopt(newValue, 'other-page');
+      refreshAuthQuietly();
+      return [];
+    }
+
+    function refreshAuthQuietly() {
+      ctx.auth.refreshAuth()
+        .then(emitAll)
+        .catch((err) => console.warn('[Lithium] Auth re-read failed, keeping the cached auth:', err));
+    }
+
     // D29: the overwritten value had a cid and the new write did not chain on it. Logged; an own
     // overwritten cid is remembered for the verdict of a write whose grant was lost (§4.4).
     function forkEvent(oldValue, newValue) {
@@ -170,6 +201,10 @@
 
     // After a load: follow what happened while it ran (a read-failed result recovers again).
     function afterLoad() {
+      if (authAfterLoad) {
+        authAfterLoad = false;
+        refreshAuthQuietly();
+      }
       if (!resyncAfterLoad) return;
       resyncAfterLoad = false;
       resync();
@@ -207,13 +242,19 @@
     // Re-reads lithium_data and lithium_quarantine and accepts the result (D9, D21); a data event
     // with source 'refresh' when the fields on display changed. read-failed: a new load instead
     // (recovery, spec §17 row 7); page-failed, unsupported-schema, lock-unavailable and a pending
-    // initialization: nothing (§17 row 28). Never rejects.
+    // initialization: nothing (§17 row 28). Before that gate, lithium_auth is re-read whatever the
+    // data's state (A1-8; not while an initialization is pending, A1-4). Never rejects.
     async function refresh() {
       const inFlight = ctx.load.inFlight();
       if (inFlight) await inFlight;
       if (state.readOnlyReason === 'read-failed') {
         await ctx.load.reload();
         return;
+      }
+      try {
+        emitAll(await ctx.auth.refreshAuth());
+      } catch (err) {
+        console.warn('[Lithium] Auth re-read failed, keeping the cached auth:', err);
       }
       if (!status().canWrite || state.pendingInit !== null) return;
       try {

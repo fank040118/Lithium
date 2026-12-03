@@ -9,6 +9,7 @@ import {
   SEED_UPDATE_MS,
   TEST_UID,
 } from './helpers/setupSignedInFirebase.js';
+import { authRecord } from './helpers/seedStoreRecords.js';
 
 // Stage 2 Task 14: firebase.js writes the baseline and the sync metadata ONLY through
 // LithiumStore.updateSync and reads them ONLY through LithiumStore.readSyncView (the store owns the
@@ -64,6 +65,36 @@ describe('adoption through updateSync', () => {
     });
   });
 
+  // Addendum B 0.9 (D6): an adoption without a synced cid keeps the stored one only while the view
+  // already names this account; a view of another account (or none: a first sign-in) has a synced
+  // cid that describes no version of this account's cloud, so it is cleared.
+  it('adopting a cloud version for another account clears syncedCid', async () => {
+    const fb = loadFirebaseModule();
+    const { storage } = await setupSignedInFirebase(fb);
+    const store = globalThis.LithiumStore;
+    const sessionId = store.readAuth().sessionId;
+    const ctx = { alive: () => true, sessionId };
+    // _adoptCloudVersion is not in the loader's export list: called as the classic-script global.
+    const transit = () => storage._data.lithium_sync_transit;
+    expect(transit().syncedCid).toEqual(expect.any(String));
+    const synced = transit().syncedCid;
+
+    // Same account: kept.
+    expect(await globalThis._adoptCloudVersion(ctx, { kind: 'absent' })).toBe(true);
+    expect(transit().syncedCid).toBe(synced);
+
+    for (const before of ['other-uid', null]) {
+      await store.updateSync((view) => ({ ...view, baseUid: before, syncedCid: synced }), { sessionId });
+      expect(await globalThis._adoptCloudVersion(ctx, { kind: 'absent' })).toBe(true);
+      expect(transit().syncedCid).toBeNull();
+      expect(storage._data[UID_KEY]).toBe(TEST_UID);
+    }
+    // An explicit synced cid is written as given.
+    await store.updateSync((view) => ({ ...view, baseUid: 'other-uid' }), { sessionId });
+    expect(await globalThis._adoptCloudVersion(ctx, { kind: 'absent' }, { syncedCid: 'given' })).toBe(true);
+    expect(transit().syncedCid).toBe('given');
+  });
+
   it('updateSync failure ends the task as storage-unavailable without a PATCH', async () => {
     const fb = loadFirebaseModule();
     const { log, routes } = recording(); // cloud 404: the baseline pull adopts Absent, then PATCHes
@@ -92,8 +123,14 @@ describe('§8 re-read through readSyncView', () => {
 
   // [case, storage patch (undefined deletes a key), mem, expected, expected with exemptValueDiff]
   const rows = [
-    ['auth cleared', { _fb_refresh: undefined }, 'known', 'baseline-cleared', 'baseline-cleared'],
-    ['auth cleared', { _fb_refresh: undefined }, 'unknown', 'baseline-cleared', 'baseline-cleared'],
+    // Stage 3a Task 2: another page signed out (lithium_auth signed out, a new session).
+    ['auth cleared', { lithium_auth: authRecord({ signedOut: true, sessionId: 'other-session' }) }, 'known', 'baseline-cleared', 'baseline-cleared'],
+    ['auth cleared', { lithium_auth: authRecord({ signedOut: true, sessionId: 'other-session' }) }, 'unknown', 'baseline-cleared', 'baseline-cleared'],
+    // A2-6: another page signed in to a new session (this page has not followed it yet).
+    ['session changed', { lithium_auth: authRecord({ uid: 'other-uid', sessionId: 'other-session' }) }, 'known', 'session-changed', 'session-changed'],
+    ['session changed', { lithium_auth: authRecord({ sessionId: 'other-session' }) }, 'unknown', 'session-changed', 'session-changed'],
+    // The legacy keys alone are no auth (only lithium_auth counts past the migration).
+    ['legacy keys only', { lithium_auth: undefined, _fb_refresh: 'r', _fb_uid: 'u' }, 'known', 'baseline-cleared', 'baseline-cleared'],
     ['keys missing', { [RAW_KEY]: undefined, [MS_KEY]: undefined }, 'known', 'baseline-cleared', 'baseline-cleared'],
     ['keys missing', { [RAW_KEY]: undefined, [MS_KEY]: undefined }, 'absent', 'baseline-cleared', 'baseline-cleared'],
     ['keys missing', { [RAW_KEY]: undefined, [MS_KEY]: undefined }, 'unknown', 'baseline-pull', 'proceed'],
@@ -180,86 +217,19 @@ describe('auth load and sign-out', () => {
     expect(fb._getCloudBaseline()).toEqual({ baseline: { kind: 'unknown' }, lastCloudTs: 0 });
   });
 
-  it('_clearAuth still removes the auth keys when the baseline write is refused', async () => {
+  // Stage 3a Task 2 (A2-8): the baseline flag and the signed-out record are ONE updateAuth; the
+  // sign-out no longer goes through updateSync. The page-level outcomes (signing-out pane, refused
+  // writes, another page's sign-in during the wait) are in test/firebase.session-follow.test.js.
+  it('_clearAuth writes the sign-out through updateAuth only', async () => {
     const fb = loadFirebaseModule();
-    const { storage } = await setupSignedInFirebase(fb);
-    globalThis.LithiumStore.updateSync = async () => ({ status: 'read-only' });
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-
-    await fb._clearAuth();
-
-    expect(storage._data).not.toHaveProperty('_fb_refresh');
-    expect(warn).toHaveBeenCalled();
-    warn.mockRestore();
-  });
-});
-
-// Ruling R-FIN5 (final review sync m-1): the sign-out still invalidates the baseline before the
-// auth keys go (spec §17 row 10), but the sidebar shows the signed-out pane before the data-lock
-// wait, and a late removal never deletes another tab's fresh sign-in.
-describe('sign-out while the baseline write waits for the data lock (R-FIN5)', () => {
-  function sidebar() {
-    globalThis.t = (key) => key;
-    document.body.innerHTML = `
-      <span id="sync-status-text"></span>
-      <div id="sync-login-section" class="hidden"></div>
-      <div id="sync-logged-section"></div>`;
-    return {
-      loginShown: () => !document.getElementById('sync-login-section').classList.contains('hidden'),
-      loggedShown: () => !document.getElementById('sync-logged-section').classList.contains('hidden'),
-    };
-  }
-
-  // updateSync parks on a gate (a slow lock holder); `entered` resolves once it is called.
-  function parkUpdateSync() {
+    await setupSignedInFirebase(fb);
     const store = globalThis.LithiumStore;
-    const real = store.updateSync.bind(store);
-    const gate = deferred();
-    const entered = deferred();
-    store.updateSync = async (fn) => {
-      entered.resolve();
-      await gate.promise;
-      return real(fn);
-    };
-    return { gate, entered };
-  }
+    const updates = store.calls.updateSync.length;
 
-  it('the sidebar shows the signed-out pane before the data-lock wait ends', async () => {
-    const fb = loadFirebaseModule();
-    const { storage } = await setupSignedInFirebase(fb);
-    const ui = sidebar();
-    fb._updateSyncUI();
-    expect(ui.loggedShown()).toBe(true);
-    const { gate, entered } = parkUpdateSync();
+    await expect(fb._clearAuth()).resolves.toBe(true);
 
-    const signingOut = fb.fbSignOut();
-    await entered.promise;
-
-    expect(ui.loginShown()).toBe(true);
-    expect(ui.loggedShown()).toBe(false);
-    // Spec §17 row 10: the keys are still there until the baseline write is done.
-    expect(storage._data).toHaveProperty('_fb_refresh');
-    gate.resolve();
-    await signingOut;
-    expect(storage._data).not.toHaveProperty('_fb_refresh');
-    expect(ui.loginShown()).toBe(true);
-  });
-
-  it('another tab\'s sign-in during the wait keeps its auth keys', async () => {
-    const fb = loadFirebaseModule();
-    const { storage } = await setupSignedInFirebase(fb);
-    const { gate, entered } = parkUpdateSync();
-
-    const signingOut = fb._clearAuth();
-    await entered.promise;
-    const fresh = {
-      _fb_refresh: 'other-tab-refresh', _fb_uid: 'other-uid', _fb_email_verified: true, _fb_email: 'o@example.test',
-    };
-    Object.assign(storage._data, fresh);
-    gate.resolve();
-    await signingOut;
-
-    expect(storage._data).toMatchObject(fresh);
+    expect(store.calls.updateSync.length).toBe(updates);
+    expect(store.calls.updateAuth).toEqual([{ next: { signedOut: true }, expectSessionId: 'seed-session', newSession: true }]);
   });
 });
 

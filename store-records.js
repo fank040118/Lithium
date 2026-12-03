@@ -5,8 +5,11 @@
 //  - how the next data record is derived from the one read under the lock: inc / rev / base by
 //    n5 and D21, the ancestor window by spec 4.6, new anc for rebuild and migration (D5a), the
 //    synthetic cloud cid for landing and migration (spec 4.6 落地行, 8.2 信任 v1);
-//  - the classification of a lithium_data onChanged event (spec 4.4 通知, D29, R5-I2).
-// Callers (store-migrate.js, store.js) normalize the fields and own every storage access.
+//  - the classification of a lithium_data onChanged event (spec 4.4 通知, D29, R5-I2);
+//  - the auth record (lithium_auth, spec 4.2; stage 3a Task 1): its two shells, how the next one
+//    is derived (inc / seq by D21, sessionId by D8) and the ordering of its onChanged events.
+// Callers (store-migrate.js, store.js and its parts) normalize the fields and own every storage
+// access.
 //
 // Classic script, mounted as globalThis.LithiumRecords. Loads after lock-params.js; only reads
 // it through the params callers pass in.
@@ -14,6 +17,11 @@
   'use strict';
 
   const SCHEMA = 1;
+  // The migration level written to lithium_migration.to (addendum A0-1): a separate number from the
+  // data schema. 2 = the auth record exists (stage 3a); 3b raises it to 3.
+  const MIGRATION_LEVEL = 2;
+  // The lithium_auth schema this code reads and writes; a higher one is 'unsupported' (spec 4.3).
+  const AUTH_SCHEMA = 1;
   const KEYS = Object.freeze({
     data: 'lithium_data',
     sync: 'lithium_sync',
@@ -23,7 +31,9 @@
     migration: 'lithium_migration',
     backupPrefix: 'lithium_backup_',
   });
-  const KINDS = Object.freeze(['edit', 'rebuild', 'landing', 'migration', 'fresh']);
+  // 'reset' (addendum B 0.9, "start blank" on a switch to an empty cloud): default fields as a
+  // pristine record that chains on the one read under the lock (no fork for other pages).
+  const KINDS = Object.freeze(['edit', 'rebuild', 'landing', 'migration', 'fresh', 'reset']);
 
   function newId() {
     const c = root.crypto;
@@ -98,7 +108,7 @@
     if (rev !== undefined || editTs !== undefined) throw new TypeError(`rev / editTs overrides only apply to migration, not ${kind}`);
   }
 
-  const FIXED_PRISTINE = Object.freeze({ fresh: true, edit: false, landing: false, rebuild: false });
+  const FIXED_PRISTINE = Object.freeze({ fresh: true, reset: true, edit: false, landing: false, rebuild: false });
 
   // Derives the record to write from `prev`, the value read under the data lock (spec 4.3: base is
   // the cid read in the lock, rev is the read rev + 1). Returns the record and, when
@@ -127,7 +137,7 @@
     else anc = nextAnc(chained ? prev.anc : [], cid, syncedCid, { K: params && params.ANC_K, MAX: params && params.ANC_MAX });
 
     let editTs;
-    if (kind === 'edit') editTs = wallNow();
+    if (kind === 'edit' || kind === 'reset') editTs = wallNow();
     else if (editTsOverride !== undefined) editTs = editTsOverride;
     else editTs = prev && Number.isFinite(prev.editTs) ? prev.editTs : 0;
 
@@ -172,9 +182,102 @@
     return knownCids.has(next.cid) ? 'drop' : 'refresh';
   }
 
+  // ---- the auth record (spec 4.2 lithium_auth row) ---------------------------------------------
+
+  // A stored value whose schema this code does not know (spec 4.3: read as signed out, never
+  // written). Checked before the shell, whose shape a newer schema may have changed.
+  function isUnsupportedAuthRecord(raw) {
+    return isObject(raw) && Number.isSafeInteger(raw.schema) && raw.schema > AUTH_SCHEMA;
+  }
+
+  // Shell check of the two shapes: signed in { schema, inc, seq, sessionId, uid, refresh, email,
+  // emailVerified, writer } and signed out { schema, inc, seq, sessionId, signedOut: true }. A
+  // supported schema is the caller's check (isUnsupportedAuthRecord). `writer` is diagnostics only.
+  function isValidAuthRecord(raw) {
+    if (!isObject(raw)) return false;
+    if (!(Number.isSafeInteger(raw.schema) && raw.schema > 0)) return false;
+    if (!isNonEmptyString(raw.inc)) return false;
+    if (!(Number.isSafeInteger(raw.seq) && raw.seq > 0)) return false;
+    if (!isNonEmptyString(raw.sessionId)) return false;
+    if (raw.signedOut === true) return true;
+    if (raw.signedOut !== undefined) return false;
+    return isSignedInFields(raw);
+  }
+
+  function isSignedInFields(v) {
+    return isNonEmptyString(v.uid) && isNonEmptyString(v.refresh)
+      && (typeof v.email === 'string' || v.email === null) && typeof v.emailVerified === 'boolean';
+  }
+
+  // A usable stored record: a valid shell of a supported schema (else null).
+  function usableAuthRecord(raw) {
+    return isValidAuthRecord(raw) && !isUnsupportedAuthRecord(raw) ? raw : null;
+  }
+
+  // Derives the auth record to write from `prev`, the value read under the data lock. `next` is
+  // { uid, refresh, email, emailVerified } (signed in) or { signedOut: true }. D21: seq is the read
+  // seq + 1 on the read inc; without a usable prev, a new inc and seq 1. D8: `newSession` (sign-in,
+  // sign-up, sign-out) takes a new sessionId; otherwise (token refresh, emailVerified) the read one
+  // is kept, and a new one only when there is none. A same-session write may omit emailVerified
+  // (a token refresh, final review m5): the stored flag of the same account is kept, false without
+  // one; a new session must state it. Throws TypeError for a malformed `next`.
+  function nextAuthRecord(prev, given, { newSession, pageId } = {}) {
+    if (typeof newSession !== 'boolean') throw new TypeError('auth record: newSession must be a boolean');
+    if (!isObject(given)) throw new TypeError('auth record: next must be an object');
+    const signedOut = given.signedOut === true;
+    const base = usableAuthRecord(prev);
+    let next = given;
+    if (!signedOut && !newSession && given.emailVerified === undefined) {
+      const kept = !!base && base.signedOut !== true && base.uid === given.uid && base.emailVerified === true;
+      next = { ...given, emailVerified: kept };
+    }
+    if (!signedOut && !isSignedInFields(next)) {
+      throw new TypeError('auth record: next must be { signedOut: true } or { uid, refresh, email, emailVerified }');
+    }
+    const head = {
+      schema: AUTH_SCHEMA,
+      inc: base ? base.inc : newId(),
+      seq: base ? base.seq + 1 : 1,
+      sessionId: newSession || !base ? newId() : base.sessionId,
+    };
+    if (signedOut) return { ...head, signedOut: true };
+    return {
+      ...head, uid: next.uid, refresh: next.refresh, email: next.email, emailVerified: next.emailVerified, writer: pageId,
+    };
+  }
+
+  // Ordering of a lithium_auth onChanged event against the cached record (A1-8, D21):
+  //  - the same (inc, seq) as the overwritten value (Firefox fires for unchanged writes) -> drop;
+  //  - same inc as the cache and a larger seq -> accept (a usable record only);
+  //  - anything else (another inc, an equal or older seq, a removed, malformed or unsupported value)
+  //    -> refresh: re-read the auth key, whose result is accepted (D9).
+  // `ownKeys` holds `${inc}:${seq}` of this page's writes: source 'self' (D17).
+  function classifyAuthEvent(oldValue, newValue, { cache, ownKeys }) {
+    const key = isObject(newValue) ? `${newValue.inc}:${newValue.seq}` : null;
+    const source = key !== null && ownKeys.has(key) ? 'self' : 'other-page';
+    if (isObject(oldValue) && isObject(newValue) && oldValue.inc === newValue.inc && oldValue.seq === newValue.seq
+      && oldValue.sessionId === newValue.sessionId) {
+      return { drop: true, action: 'drop', source };
+    }
+    const next = usableAuthRecord(newValue);
+    const current = usableAuthRecord(cache);
+    if (next && current && next.inc === current.inc && next.seq > current.seq) return { drop: false, action: 'accept', source };
+    return { drop: false, action: 'refresh', source };
+  }
+
+  // The migration level a read is at: lithium_migration.to, 0 when missing or malformed.
+  function migrationLevel(read) {
+    const m = read[KEYS.migration];
+    return m && typeof m === 'object' && Number.isSafeInteger(m.to) ? m.to : 0;
+  }
+
   root.LithiumRecords = Object.freeze({
     SCHEMA,
+    MIGRATION_LEVEL,
+    migrationLevel,
+    AUTH_SCHEMA,
     KEYS,
+    KINDS,
     newId,
     isValidDataRecord,
     hasValidCid,
@@ -182,5 +285,10 @@
     descends,
     nextDataRecord,
     classifyDataEvent,
+    isValidAuthRecord,
+    isUnsupportedAuthRecord,
+    usableAuthRecord,
+    nextAuthRecord,
+    classifyAuthEvent,
   });
 })(globalThis);

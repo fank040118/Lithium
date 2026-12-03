@@ -16,7 +16,8 @@ import vm from 'node:vm';
 //    itself, so passing `syncedCid` or `record.anc` too throws;
 //  - `pristine`: the record's pristine flag (D7: defaults never edited);
 //  - `baseline`: the persisted cloud baseline keys (raw updateTime, 'absent'; ms key derived), plus
-//    `baseUid` for the baseline account.
+//    `baseUid` for the baseline account;
+//  - `auth`: a lithium_auth record (authRecord options, or true for the default signed-in one).
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 let defaultsCache = null;
@@ -48,7 +49,18 @@ export function defaultFields() {
 
 let seq = 0;
 
-export function seedStoreRecords(fields = {}, { record = {}, syncedCid = null, dirty = false, pristine, baseline, baseUid } = {}) {
+// A lithium_auth record (spec §4.2; stage 3a Task 2): signed in as `uid` by default, or the
+// signed-out shape. Fixed inc / seq / sessionId unless given, so a test can name the session.
+export function authRecord({
+  uid = 'test-uid', refresh = 'seed-refresh-token', email = 'user@example.com', emailVerified = true,
+  sessionId = 'seed-session', inc = 'seed-auth-inc', seq: authSeq = 1, signedOut = false,
+} = {}) {
+  const head = { schema: 1, inc, seq: authSeq, sessionId };
+  if (signedOut) return { ...head, signedOut: true };
+  return { ...head, uid, refresh, email, emailVerified, writer: 'seed' };
+}
+
+export function seedStoreRecords(fields = {}, { record = {}, syncedCid = null, dirty = false, pristine, baseline, baseUid, auth } = {}) {
   if (dirty && syncedCid !== null) throw new TypeError('seedStoreRecords: `dirty` sets the syncedCid itself');
   if (dirty && record.anc !== undefined) throw new TypeError('seedStoreRecords: `dirty` sets the anc itself');
   seq += 1;
@@ -70,8 +82,9 @@ export function seedStoreRecords(fields = {}, { record = {}, syncedCid = null, d
       ...(pristine !== undefined ? { pristine } : {}),
       ...record,
     },
-    lithium_migration: { from: 'seed', to: 1, at: 0 },
+    lithium_migration: { from: 'seed', to: 2, at: 0 },
   };
+  if (auth) seed.lithium_auth = authRecord(auth === true ? {} : auth);
   if (dirty) syncedCid = `${cid}-parent`;
   if (syncedCid !== null) seed.lithium_sync_transit = { schema: 1, syncedCid: syncedCid === true ? seed.lithium_data.cid : syncedCid, baselineInvalid: false };
   if (baseline === 'absent') Object.assign(seed, { _fb_cloud_update_time: 'absent', _fb_cloud_sync_ts: 0 });

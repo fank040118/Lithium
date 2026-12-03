@@ -9,6 +9,7 @@ import {
   SEED_UPDATE_TIME,
   SEED_UPDATE_MS,
 } from './helpers/setupSignedInFirebase.js';
+import { authRecord } from './helpers/seedStoreRecords.js';
 
 // Spec §8 (same-device tabs) and §7.3 (dequeue guard order): an upload body
 // re-reads storage before any request and decides by the §8 table; every task
@@ -61,10 +62,10 @@ async function seedDirty(fb, storage, items = [{ id: 'local' }]) {
   globalThis.items = items;
 }
 
-// Another tab signed out: _clearAuth removed the auth keys and, through the store's sync view,
-// flagged the baseline invalid (stage 2 Task 14, spec §17 row 10: the two keys stay).
+// Another tab signed out: one updateAuth wrote the signed-out lithium_auth and flagged the baseline
+// invalid (stage 3a Task 2; spec §17 row 10: the two keys stay).
 function otherTabSignedOut(storage) {
-  delete storage._data._fb_refresh;
+  storage._data.lithium_auth = authRecord({ signedOut: true, sessionId: 'other-page-session' });
   storage._data.lithium_sync_transit = { ...storage._data.lithium_sync_transit, baselineInvalid: true };
 }
 
@@ -291,7 +292,7 @@ describe('§8 re-read in the upload body', () => {
     const realGet = storage.storage.local.get;
     let syncReads = 0;
     storage.storage.local.get = async (keys) => {
-      if (Array.isArray(keys) && keys.includes('_fb_refresh') && keys.includes(RAW_KEY)) {
+      if (Array.isArray(keys) && keys.includes('lithium_auth') && keys.includes(RAW_KEY)) {
         syncReads += 1;
         if (syncReads === 2) await gate.promise;
       }
@@ -311,7 +312,7 @@ describe('§8 re-read in the upload body', () => {
 });
 
 describe('§8 check before a pull lands', () => {
-  it('the auth key cleared during the GET → syncFromCloud false, nothing rendered or written', async () => {
+  it('another page\'s sign-out during the GET → syncFromCloud false, nothing rendered or written', async () => {
     const fb = loadFirebaseModule();
     const gate = deferred();
     const { routes } = recordingRoutes({ get: () => gate.promise });
@@ -320,7 +321,7 @@ describe('§8 check before a pull lands', () => {
 
     const pull = fb.syncFromCloud({ mode: 'forced' });
     await flush();
-    delete storage._data._fb_refresh;
+    storage._data.lithium_auth = authRecord({ signedOut: true, sessionId: 'other-page-session' });
     gate.resolve(jsonResponse(200, cloudDoc(fb, [{ id: 'cloud' }])));
 
     await expect(pull).resolves.toBe(false);
@@ -330,14 +331,14 @@ describe('§8 check before a pull lands', () => {
     expect(storage._data.startpage_items).toBeUndefined();
   });
 
-  it('choose-cloud blocked by a cleared auth key → {ok:false, code:baseline-cleared}, no import queued', async () => {
+  it('choose-cloud blocked by another page\'s sign-out → {ok:false, code:baseline-cleared}, no import queued', async () => {
     const fb = loadFirebaseModule();
     const routesGet = { current: async () => jsonResponse(404, {}) };
     const { routes, log } = recordingRoutes({ get: () => routesGet.current() });
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes });
     await makeConflict(fb, storage, routesGet);
     routesGet.current = async () => jsonResponse(404, {});
-    delete storage._data._fb_refresh;
+    storage._data.lithium_auth = authRecord({ signedOut: true, sessionId: 'other-page-session' });
 
     await expect(fb.fbResolveSyncConflict('cloud'))
       .resolves.toEqual({ ok: false, code: 'baseline-cleared' });

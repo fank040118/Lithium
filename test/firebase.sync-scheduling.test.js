@@ -2,23 +2,23 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { installGlobalsStore } from './helpers/globalsStore.js';
+import { authRecord } from './helpers/seedStoreRecords.js';
 
 afterEach(() => {
   delete globalThis.chrome;
   delete globalThis.LithiumStore;
 });
 
-// Signs `fb` in via _loadAuth() against a fresh mock chrome.storage.local,
+// Signs `fb` in via _loadAuth() against a fresh mock storage holding lithium_auth,
 // without touching fetch/network — scheduleSyncToCloud only needs the
 // in-memory auth state (_refreshToken/_emailVerified), never the network.
 async function signIn(fb, { verified = true } = {}) {
   const storage = createMockChromeStorage({
-    _fb_refresh: 'seed-refresh-token',
-    _fb_uid: 'test-uid',
-    _fb_email_verified: verified,
-    _fb_email: 'user@example.com',
+    lithium_auth: authRecord({ refresh: 'seed-refresh-token', uid: 'test-uid', emailVerified: verified, email: 'user@example.com' }),
   });
   globalThis.chrome = storage;
+  // The store's readAuth (stage 3a Task 2); a test may install its own double over it afterwards.
+  if (!globalThis.LithiumStore) installGlobalsStore();
   await fb._loadAuth();
   return storage;
 }

@@ -243,6 +243,119 @@ describe('uploads and manual actions during pendingInit', () => {
   });
 });
 
+// Addendum B 0.5 (todo import-refused-followups item 1): choose-cloud's import into an empty cloud
+// refused because the store started initializing during the task is uploaded once the store is
+// writable again (an automatic upload, still under every _pushCore check). Choose-local refused the
+// same way keeps its conflict for the user to retry. The store goes initializing on the task's
+// second sync-view read (the dequeue guard's is the first): the pull's re-read after its GET, or
+// choose-local's own §8 re-read.
+describe('a conflict choice refused during initialization (0.5)', () => {
+  async function bootConflict() {
+    vi.useFakeTimers();
+    installUiMocks();
+    const booted = await boot();
+    const { fb, net } = booted;
+    globalThis.items = [canonLink('local')];
+    net.doc = cloudDoc(fb, fields([canonLink('cloud')]));
+    await fb.syncFromCloud();
+    expect(fb.fbGetSyncConflict()).toMatchObject({ isAccountSwitch: false });
+    net.log.length = 0;
+    return booted;
+  }
+  function initializeOnRead(store, n) {
+    const real = store.readSyncView;
+    let reads = 0;
+    store.readSyncView = async () => {
+      reads += 1;
+      if (reads === n) store.setStatus(INITIALIZING);
+      return real();
+    };
+  }
+  async function finishInit(store) {
+    store.setStatus(DONE);
+    store.emit({ type: 'status' });
+    await vi.advanceTimersByTimeAsync(0);
+    await settle();
+  }
+
+  it('an import refused during initialization uploads once the store is writable', async () => {
+    const { fb, net, store } = await bootConflict();
+    net.doc = null;
+    initializeOnRead(store, 2);
+
+    await expect(fb.fbResolveSyncConflict('cloud')).resolves.toEqual({ ok: false, code: 'store-initializing' });
+    expect(net.log).toEqual(['GET']);
+    expect(fb.fbGetSyncConflict()).toBeNull();
+    expect(fb._getSyncDebugState().uploadScheduled).toBe(false);
+
+    await finishInit(store);
+    expect(fb._getSyncDebugState().uploadScheduled).toBe(true);
+    await vi.advanceTimersByTimeAsync(2100);
+    await settle();
+    expect(net.log).toEqual(['GET', 'PATCH']);
+    expect(fb._isDirty()).toBe(false);
+  });
+
+  // D18: on an account switch the user picks a side. Since 0.9 choose-cloud never imports into the
+  // switch's empty cloud (the switch-empty conflict is asked again); the flag's own fallback (the
+  // task began on a switch: no re-arm) is reached here through a pull stubbed to cloud-empty.
+  it('a switch import refused during initialization is not replayed automatically', async () => {
+    const { fb, net, store, storage } = await bootConflict();
+    storage._data._fb_sync_baseline_uid = 'account-a';
+    await fb._loadCloudBaseline();
+    await fb._runPullTask({ mode: 'forced' });
+    expect(fb.fbGetSyncConflict()).toMatchObject({ isAccountSwitch: true, cloudState: 'doc' });
+    net.log.length = 0;
+
+    // The real flow: the emptied cloud is asked about again, nothing is imported or re-armed.
+    net.doc = null;
+    initializeOnRead(store, 2);
+    await expect(fb.fbResolveSyncConflict('cloud')).resolves.toEqual({ ok: false, code: 'cloud-changed' });
+    expect(fb.fbGetSyncConflict()).toMatchObject({ isAccountSwitch: true, cloudState: 'not-found' });
+    await finishInit(store);
+    await vi.advanceTimersByTimeAsync(2100);
+    await settle();
+    expect(net.log).toEqual(['GET']);
+
+    // The fallback: an import refused while initializing in a task that began on a switch.
+    const realPull = globalThis._pullCore;
+    globalThis._pullCore = async () => {
+      store.setStatus(INITIALIZING);
+      return { applied: false, outcome: 'cloud-empty', cloud: 'not-found' };
+    };
+    try {
+      await expect(fb.fbResolveSyncConflict('cloud')).resolves.toEqual({ ok: false, code: 'store-initializing' });
+    } finally {
+      globalThis._pullCore = realPull;
+    }
+    // Not set at all (the re-arm's own switch and conflict checks would hide it otherwise).
+    expect(fb._getSyncDebugState().uploadDeferredForInit).toBe(false);
+    await finishInit(store);
+    expect(fb._getSyncDebugState().uploadScheduled).toBe(false);
+    await vi.advanceTimersByTimeAsync(2100);
+    await settle();
+    expect(net.log).toEqual(['GET']);
+  });
+
+  it('a choose-local refused during initialization keeps the conflict for the user', async () => {
+    const { fb, net, store } = await bootConflict();
+    initializeOnRead(store, 2);
+
+    await expect(fb.fbResolveSyncConflict('local')).resolves.toEqual({ ok: false, code: 'store-initializing' });
+    expect(net.log).toEqual([]);
+
+    await finishInit(store);
+    await vi.advanceTimersByTimeAsync(2100);
+    await settle();
+    expect(fb._getSyncDebugState().uploadScheduled).toBe(false);
+    expect(net.log).toEqual([]);
+    expect(fb.fbGetSyncConflict()).not.toBeNull();
+    // The user retries.
+    await expect(fb.fbResolveSyncConflict('local')).resolves.toEqual({ ok: true });
+    expect(net.log).toEqual(['PATCH']);
+  });
+});
+
 describe('D12: a lossy pendingInit never uploads (real store)', () => {
   it('lossy pendingInit never uploads', async () => {
     const fb = loadFirebaseModule();
@@ -254,6 +367,7 @@ describe('D12: a lossy pendingInit never uploads (real store)', () => {
     await lockClient.acquire('data', { holderId: 'other-page' });
     const store = loadStoreModule({ storage: storage.storage, lockClient });
     await store.load();
+    await fb._loadAuth();
     expect(store.status().pendingInit).toBe('lossy');
     await fb._loadCloudBaseline();
     fb._subscribeStore();
@@ -268,7 +382,9 @@ describe('ruling F7, the sync part', () => {
   it('commit and sync tasks before load resolves are refused', async () => {
     const fb = loadFirebaseModule();
     const net = cloud();
-    const { storage } = await setupSignedInFirebase(fb, { store: false, extraRoutes: net.routes });
+    // Signed in from a store that read lithium_auth (the globals double); the real store module
+    // replaces it below, not loaded yet.
+    const { storage } = await setupSignedInFirebase(fb, { extraRoutes: net.routes });
     Object.assign(storage._data, seedStoreRecords(fields([canonLink('a')]), { dirty: true }));
     const store = loadStoreModule({ storage: storage.storage, lockClient: createInProcessLockClient({ setTimeout: realSetTimeout, clearTimeout: realClearTimeout }) });
     expect(store.status().canWrite).toBe(false);
@@ -433,6 +549,7 @@ describe('the pending pull after a real lock-timeout initialization', () => {
     const held = await lockClient.acquire('data', { holderId: 'other-page' });
     const store = loadStoreModule({ storage: storage.storage, lockClient });
     await store.load();
+    await fb._loadAuth();
     expect(store.status().pendingInit).toBe('migration');
     await fb._loadCloudBaseline();
     fb._subscribeStore();

@@ -19,7 +19,7 @@ describe('seedStoreRecords', () => {
     const seed = seedStoreRecords({ grid_columns: 10 });
     expect(records().isValidDataRecord(seed.lithium_data)).toBe(true);
     expect(seed.lithium_data.fields).toEqual({ ...defaultFields(), grid_columns: 10 });
-    expect(seed.lithium_migration).toMatchObject({ to: 1 });
+    expect(seed.lithium_migration).toMatchObject({ to: 2 });
     expect(seed).not.toHaveProperty('lithium_sync_transit');
     expect(storedFields(seed)).toBe(seed.lithium_data.fields);
   });

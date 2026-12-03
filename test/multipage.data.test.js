@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { createWorld } from './helpers/world.js';
-import { seedStoreRecords } from './helpers/seedStoreRecords.js';
+import { seedStoreRecords, authRecord } from './helpers/seedStoreRecords.js';
 import { STORE_SCRIPTS } from './helpers/loadStoreModule.js';
 import * as S from './characterization/support.js';
 
@@ -262,7 +262,7 @@ describe('R4-I5: one page\'s commit and its sync task (different holderIds) run 
     expect(syncGrant).toBe('sync-task');
 
     const results = await settle(world, [
-      a.run('LithiumStore.updateSync((v) => ({ ...v, syncedCid: null }), { syncGrant: __sync })'),
+      a.run('LithiumStore.updateSync((v) => ({ ...v, syncedCid: null }), { sessionId: LithiumStore.readAuth().sessionId, syncGrant: __sync })'),
       a.run("LithiumStore.commit((d) => { d.items.push({ id: 'a1', type: 'link', name: 'A1', url: 'https://a1.example/', size: '1x1' }); })"),
       b.run("LithiumStore.commit((d) => { d.items.push({ id: 'b1', type: 'link', name: 'B1', url: 'https://b1.example/', size: '1x1' }); })"),
     ]);
@@ -407,5 +407,28 @@ describe('R-LOCK8: a set that never settles (spec §11)', () => {
     expect(ra.status).toBe('ok');
     expect(ra.cid).toEqual(expect.any(String));
     expect(stored(world).cid).toBe(ra.cid);
+  });
+});
+
+// Addendum B 0.9 (R3-6): "start blank" writes a 'reset' record that chains on the cid it read (base,
+// anc, inc kept), so the other page adopts it as an ordinary successor: no fork on either page.
+describe('resetToDefaults across pages (addendum B 0.9)', () => {
+  it('the reset record chains on the previous cid and other pages see no fork', async () => {
+    const { world, pages: [a, b] } = await newtabPages();
+    world.storage.seed({ lithium_auth: authRecord({ uid: 'new-uid' }) });
+    const prev = stored(world);
+    const [r] = await settle(world, [a.run(`LithiumStore.readSyncView().then(({ view }) => LithiumStore.resetToDefaults({
+      expectedCid: LithiumStore.snapshot().cid, expectedView: view, sessionId: 'seed-session', uid: 'new-uid', baseline: { kind: 'absent' },
+    }))`)]);
+    await world.clock.advance(100);
+
+    expect(r).toMatchObject({ status: 'ok' });
+    const next = stored(world);
+    expect(next).toMatchObject({ inc: prev.inc, rev: prev.rev + 1, base: prev.cid, pristine: true });
+    expect(next.anc[1]).toBe(prev.cid);
+    for (const page of [a, b]) {
+      expect(json(page, '__forks')).toEqual([]);
+      expect(json(page, 'LithiumStore.snapshot()')).toMatchObject({ cid: next.cid, pristine: true });
+    }
   });
 });

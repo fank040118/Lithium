@@ -11,6 +11,7 @@ import {
   TEST_UID,
   markSynced,
 } from './helpers/setupSignedInFirebase.js';
+import { authRecord } from './helpers/seedStoreRecords.js';
 
 // Spec §7.3 "pull-class tasks while a conflict is pending", §5.1 choose-local /
 // choose-cloud as executor tasks, §6.2 / §6.4 choose-local failures, §10.2
@@ -321,7 +322,7 @@ describe('choose-local as an executor task', () => {
   it('another tab signed out → baseline-cleared, 0 fetch, keys not written back', async () => {
     const fb = loadFirebaseModule();
     const { storage } = await setupConflict(fb);
-    delete storage._data._fb_refresh;
+    storage._data.lithium_auth = authRecord({ signedOut: true, sessionId: 'other-page-session' });
     delete storage._data[RAW_KEY];
     delete storage._data[MS_KEY];
     const fetchSpy = vi.fn(globalThis.fetch);
@@ -329,7 +330,7 @@ describe('choose-local as an executor task', () => {
 
     await expect(fb.fbResolveSyncConflict('local')).resolves.toEqual({ ok: false, code: 'baseline-cleared' });
     expect(fetchSpy).not.toHaveBeenCalled();
-    expect('_fb_refresh' in storage._data).toBe(false);
+    expect(storage._data.lithium_auth).toMatchObject({ signedOut: true, sessionId: 'other-page-session' });
     expect(RAW_KEY in storage._data).toBe(false);
     expect(MS_KEY in storage._data).toBe(false);
     expect(fb.fbGetSyncConflict()).not.toBeNull();

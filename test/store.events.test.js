@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { loadStoreModule, unloadStoreModule, STORE_SCRIPTS } from './helpers/loadStoreModule.js';
 import { createWorld } from './helpers/world.js';
-import { bootV2, NOW, link, defaults, record } from './helpers/storeV2.js';
+import { bootV2, NOW, link, defaults, record, atLevel } from './helpers/storeV2.js';
 
 // Stage 2 Task 9: the store's change events (spec §4.4 "通知", §6.2; D9, D17, D21, D29; R5-I2, R5-m5,
 // T8), refresh(), read-only recovery (spec §17 rows 7, 26, 28; addendum A "store fail-closed",
@@ -38,7 +38,7 @@ afterEach(() => {
 });
 
 async function loaded(initial = { lithium_data: record() }, options = {}) {
-  h = bootV2(initial, { onChanged: 'chrome', ...options });
+  h = bootV2(atLevel(initial), { onChanged: 'chrome', ...options });
   await h.store.load();
   await flush();
   h.setSpy.mockClear();
@@ -110,6 +110,7 @@ describe('own writes and D17', () => {
     expect(await store.commit(addItem('l2'))).toMatchObject({ status: 'ok' });
     expect(await store.prefs.set({ blur: 3 })).toBe('ok');
     const landing = await store.replace({ ...defaults(), items: [link({ id: 'k1' })] }, {
+      sessionId: null,
       expectedCid: store.snapshot().cid,
       sync: (view) => ({ ...view, baseline: { kind: 'known', raw: '2024-06-01T00:00:00.123Z' }, baseUid: 'u1' }),
       quarantine: { droppedCount: 1, raw: { items: 'bad' } },
@@ -387,7 +388,7 @@ describe('sync and prefs events', () => {
 
   it('own sync write is self; another page removing a key this page never wrote is other-page', async () => {
     const store = await loaded();
-    await store.updateSync(adoptRaw(T1));
+    await store.updateSync(adoptRaw(T1), { sessionId: null });
     await flush();
     expect(syncEvents()).toEqual([{ type: 'sync', source: 'self' }]);
     h.events.length = 0;
@@ -399,7 +400,7 @@ describe('sync and prefs events', () => {
 
   it('another page writing back this page\'s earlier value after a change is other-page', async () => {
     const store = await loaded();
-    await store.updateSync(adoptRaw(T1));
+    await store.updateSync(adoptRaw(T1), { sessionId: null });
     await flush();
     const mine = h.cs._data._fb_cloud_update_time;
     h.events.length = 0;
@@ -622,6 +623,24 @@ describe('pending initialization (ruling F5)', () => {
   });
 });
 
+describe('auth events in a batch (stage 3a A1-8, review 2 N12)', () => {
+  it('an auth change and a sync change in one onChanged batch dispatch auth first', async () => {
+    const authRecord = { schema: 1, inc: 'ai', seq: 1, sessionId: 's1', signedOut: true };
+    await loaded({ lithium_data: record(), lithium_auth: authRecord });
+    const next = { ...authRecord, seq: 2, sessionId: 's2' };
+    const transit = { schema: 1, syncedCid: 'c3', baselineInvalid: true };
+    h.cs._data.lithium_auth = next;
+    h.cs._data.lithium_sync_transit = transit;
+    h.hub.fire({
+      lithium_sync_transit: { oldValue: undefined, newValue: transit },
+      lithium_auth: { oldValue: authRecord, newValue: next },
+    });
+    await flush();
+    expect(h.eventNames()).toEqual(['auth:other-page', 'sync:other-page']);
+    expect(h.store.readAuth().sessionId).toBe('s2');
+  });
+});
+
 describe('visibility (spec §4.4 末条, T8)', () => {
   function setVisibility(state) {
     Object.defineProperty(document, 'visibilityState', { get: () => state, configurable: true });
@@ -648,7 +667,7 @@ describe('visibility (spec §4.4 末条, T8)', () => {
 
     pageshow(true);
     await flush();
-    expect(order).toEqual(['checkAll', 'get']);
+    expect(order).toEqual(['checkAll', 'get', 'get']); // lithium_auth first (A1-8), then the records
     expect(store.snapshot().cid).toBe('c3+');
     expect(h.eventNames()).toEqual(['data:refresh']);
   });
@@ -665,7 +684,7 @@ describe('visibility (spec §4.4 末条, T8)', () => {
     expect(order).toEqual([]);
     setVisibility('visible');
     await flush();
-    expect(order).toEqual(['checkAll', 'get']);
+    expect(order).toEqual(['checkAll', 'get', 'get']); // lithium_auth first (A1-8), then the records
     expect(store.status().load).toBe('ok');
   });
 });

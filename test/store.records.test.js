@@ -191,6 +191,18 @@ describe('nextDataRecord', () => {
     expect(R.isValidDataRecord(rec)).toBe(true);
   });
 
+  // Addendum B 0.9 (R3-6): "start blank" chains on the read record (base, anc, inc kept: no fork
+  // for other pages, D29 / n5) with default fields, pristine, editTs now.
+  it('reset chains on the read record, pristine, editTs now', () => {
+    const prev = record({ pristine: false, editTs: 7 });
+    const { record: rec, syntheticCid } = R.nextDataRecord(prev, opts({ kind: 'reset', syncedCid: 'c4' }));
+    expect(syntheticCid).toBeNull();
+    expect(rec).toMatchObject({ inc: 'inc-a', rev: 6, base: 'c5', pristine: true, editTs: 4242 });
+    expect(rec.anc).toEqual([rec.cid, 'c5', 'c4', 'c3']);
+    expect(R.KINDS).toContain('reset');
+    expect(() => R.nextDataRecord(prev, opts({ kind: 'reset', pristine: false }))).toThrow(TypeError);
+  });
+
   it('edit sets editTs and clears pristine', () => {
     const prev = record({ pristine: true, editTs: 7 });
     const { record: rec } = R.nextDataRecord(prev, opts({ kind: 'edit', syncedCid: 'c4' }));

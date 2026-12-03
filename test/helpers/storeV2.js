@@ -15,6 +15,16 @@ export const record = (over = {}) => ({
   writer: 'p', grant: { instanceId: 'i', grantId: 'i:1' }, fields: { ...defaults(), items: [link()] }, ...over,
 });
 
+// The lithium_migration marker of a store at the current migration level (stage 3a: 2), so a valid
+// record loads on the 'ok' row with zero writes (below the level it completes lithium_auth first).
+export const LEVEL = Object.freeze({ from: 'v1', to: 2, at: 1 });
+
+// `initial` with the current-level marker added when it seeds a lithium_data value and no
+// lithium_migration of its own (a seed without lithium_data keeps its fresh / migration row).
+export function atLevel(initial) {
+  return 'lithium_data' in initial && !('lithium_migration' in initial) ? { lithium_migration: LEVEL, ...initial } : initial;
+}
+
 // A storage.onChanged double for the mock storage (Task 9): writes through the mock's set / remove
 // announce their changes to the listeners (areaName 'local'), after the write committed and before
 // its promise resolves to the caller; `fire(changes, areaName)` delivers a hand-made batch.
