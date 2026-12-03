@@ -542,12 +542,15 @@ async function _loadCloudBaseline() {
 }
 
 // Re-reads the synced cid into memory (after a store write that set it, or a
-// sync event). Resolves the fresh syncedCid; null when unreadable (judged dirty).
+// sync event). Resolves the fresh syncedCid; null when unreadable, which the
+// caller judges dirty. A failed read keeps this page's last known copy: nulling
+// it would make every later scheduling check dirty until the next sync event.
 async function _refreshSyncedCid() {
   const epoch = _authEpoch;
   const view = await _readSyncView();
-  if (epoch === _authEpoch) _syncedCid = view ? view.syncedCid || null : null;
-  return view ? view.syncedCid || null : null;
+  if (!view) return null;
+  if (epoch === _authEpoch) _syncedCid = view.syncedCid || null;
+  return view.syncedCid || null;
 }
 
 // Read-only view of the in-memory baseline (tests and diagnostics).
@@ -1536,7 +1539,9 @@ async function _uploadTask(ctx, { manual }) {
   // (same content: adopted and clean; different: a conflict). So is the first
   // upload after a fork event (D29). Choose-local and choose-cloud's import
   // are exempt: they are the user's decision after a comparison.
-  const compareFirst = (dirty && !LithiumRecords.descends(record.anc, syncedCid)) || _forkComparePending;
+  const compareFirst = _needsCompare(record, syncedCid);
+  // The record this task has judged (R-T13d): checked here, or compared by a pull below.
+  ctx.judgedCid = record ? record.cid : null;
 
   // A read-only page (failed storage read) holds no real data; uploading it
   // would overwrite the real cloud document — an unrecoverable direction.
@@ -1561,6 +1566,7 @@ async function _uploadTask(ctx, { manual }) {
       mode: 'forced', trigger: 'baseline', compareWhenClean: manual || compareFirst, reuseStorageRead: true,
     });
     if (compareFirst) _forkComparePending = false;
+    _noteJudged(ctx);
     const stop = _uploadStopAfterPull(pull);
     if (stop) return stop;
   } else if (decision === 'recovery-pull') {
@@ -1571,6 +1577,7 @@ async function _uploadTask(ctx, { manual }) {
       mode: 'forced', trigger: 'upload-precondition', compareWhenClean: manual || compareFirst, reuseStorageRead: true,
     });
     if (compareFirst) _forkComparePending = false;
+    _noteJudged(ctx);
     const stop = _uploadStopAfterPull(pull);
     if (stop) return stop;
   } else if (decision !== 'proceed') {
@@ -1581,11 +1588,40 @@ async function _uploadTask(ctx, { manual }) {
       mode: 'forced', trigger: 'upload-compare', compareWhenClean: true, reuseStorageRead: true,
     });
     _forkComparePending = false;
+    _noteJudged(ctx);
     const stop = _uploadStopAfterPull(pull);
     if (stop) return stop;
   }
 
-  return _pushWithRecovery(ctx, { compareWhenClean: manual });
+  const r = await _pushWithRecovery(ctx, { compareWhenClean: manual, requireDescent: true });
+  if (r.reason !== 'compare-needed') return r;
+  // Ruling R-T13d: the record left its synced ancestry (or a fork event came)
+  // between the check above and the payload capture: compare now, once, with
+  // the recovery budget; the pull re-reads storage itself.
+  if (ctx.budget.recoveryGet <= 0) return { uploaded: false, reason: 'retry-exhausted' };
+  ctx.budget.recoveryGet -= 1;
+  const pull = await _pullCore(ctx, { mode: 'forced', trigger: 'upload-compare', compareWhenClean: true });
+  _forkComparePending = false;
+  _noteJudged(ctx);
+  const stop = _uploadStopAfterPull(pull);
+  if (stop) return stop;
+  const retry = await _pushWithRecovery(ctx, { compareWhenClean: manual, requireDescent: true });
+  // Moved again: give up this round (the record's own data event schedules the next one).
+  return retry.reason === 'compare-needed' ? { uploaded: false, reason: 'local-changed' } : retry;
+}
+
+// D7 / review B2: a dirty record that does not descend from the synced one, or
+// any upload after a fork event (D29), is compared with the cloud before a PATCH.
+// After an upload task's internal pull (which compared or landed the record on
+// display): that record counts as judged for the payload re-check.
+function _noteJudged(ctx) {
+  const snap = _storeSnapshot();
+  ctx.judgedCid = snap ? snap.cid : null;
+}
+
+function _needsCompare(record, syncedCid) {
+  if (_forkComparePending) return true;
+  return _isDirtyAgainst(record, syncedCid) && !LithiumRecords.descends(record.anc, syncedCid);
 }
 
 // What an upload does after one of its internal pulls (baseline or recovery).
@@ -1627,8 +1663,10 @@ function _uploadAfterPull(pull) {
 // pull wrote). Choose-local retries a cloud-absent mark from its pending
 // conflict instead, since a pull never moves the baseline while one is
 // pending (spec §7.3).
+// requireDescent: an automatic or manual upload (not choose-local / choose-cloud's
+// import): _pushCore re-checks the B2 condition on the payload it takes.
 async function _pushWithRecovery(ctx, {
-  precondition, compareWhenClean = false, afterRecoveryPull = _uploadAfterPull,
+  precondition, compareWhenClean = false, afterRecoveryPull = _uploadAfterPull, requireDescent = false,
 } = {}) {
   const stopIdle = (reason) => {
     _syncState = 'idle';
@@ -1642,7 +1680,7 @@ async function _pushWithRecovery(ctx, {
     _lastSyncError = null;
     _updateSyncUI();
     try {
-      return await _pushCore(ctx, { precondition: pre });
+      return await _pushCore(ctx, { precondition: pre, requireDescent });
     } catch (err) {
       if (!_isPreconditionError(err?.code)) throw err;
     }
@@ -1659,6 +1697,7 @@ async function _pushWithRecovery(ctx, {
     const pull = await _pullCore(ctx, {
       mode: 'forced', trigger: 'upload-precondition', compareWhenClean,
     });
+    _noteJudged(ctx);
     const next = afterRecoveryPull(pull);
     if (next.stop) return next.stop;
     pre = next.precondition;
@@ -1673,7 +1712,11 @@ async function _pushWithRecovery(ctx, {
 // that re-read and the token await.
 // precondition: explicit { updateTime } | { exists: false }; defaults to the
 // in-memory baseline at send time.
-async function _pushCore(ctx, { precondition } = {}) {
+// requireDescent (ruling R-T13d): the B2 / fork condition is judged again on the
+// record the payload is taken from, in the I4 block. A record other than the
+// one the task judged (ctx.judgedCid) that needs a compare, or a fork event
+// since, is never PATCHed: the result is { uploaded: false, reason: 'compare-needed' }.
+async function _pushCore(ctx, { precondition, requireDescent = false } = {}) {
   const token = await _getToken();
 
   // I4 (spec §3.1): from here to the request is one synchronous block — no
@@ -1701,6 +1744,12 @@ async function _pushCore(ctx, { precondition } = {}) {
     _syncState = 'idle';
     _updateSyncUI();
     return { uploaded: false, reason: 'storage-read-only' };
+  }
+  if (requireDescent && (_forkComparePending
+      || (record.cid !== ctx.judgedCid && _needsCompare(record, _syncedCid)))) {
+    _syncState = 'idle';
+    _updateSyncUI();
+    return { uploaded: false, reason: 'compare-needed' };
   }
   const cidAtStart = record.cid;
   const snap = record.fields;
@@ -1987,9 +2036,10 @@ async function _pullCore(ctx, {
   // Memory follows a store write of this cloud version (replace / updateSync
   // wrote the baseline, the account and the synced cid with it).
   const adoptWritten = async () => {
-    _adoptSyncView(syncedView({ syncedCid: _syncedCid }));
-    await _refreshSyncedCid();
-    return ctx.alive();
+    const view = await _readSyncView();
+    if (!ctx.alive()) return false;
+    _adoptSyncView(syncedView({ syncedCid: view ? view.syncedCid : _syncedCid }));
+    return true;
   };
 
   // Conflict detection: when the local state is dirty (or compareWhenClean is
@@ -2217,7 +2267,8 @@ function scheduleSyncToCloud() {
 //    landing schedules its own re-upload (_pullCore); another page's edit is
 //    that page's to upload, so it schedules nothing here in stage 2;
 //  - sync: another page uploaded or landed: re-read the synced cid;
-//  - quarantine: consent lifted the pause: the upload it was holding back;
+//  - quarantine: consent lifted the pause (a quarantined -> not quarantined
+//    transition): the upload it was holding back (_afterQuarantineLifted);
 //  - fork: the next upload compares first (D29).
 function _onStoreEvent(event) {
   switch (event && event.type) {
@@ -2229,9 +2280,13 @@ function _onStoreEvent(event) {
     case 'sync':
       _refreshSyncedCid();
       break;
-    case 'quarantine':
-      if (!_storeQuarantined() && _isDirty()) scheduleSyncToCloud();
+    case 'quarantine': {
+      const quarantined = _storeQuarantined();
+      const lifted = _wasQuarantined && !quarantined;
+      _wasQuarantined = quarantined;
+      if (lifted) _afterQuarantineLifted();
       break;
+    }
     case 'fork':
       _forkComparePending = true;
       break;
@@ -2241,12 +2296,36 @@ function _onStoreEvent(event) {
 }
 
 let _storeSubscribed = false;
+// The store's quarantined status as of the last quarantine event this page saw.
+let _wasQuarantined = false;
 
 function _subscribeStore() {
   const store = globalThis.LithiumStore;
   if (_storeSubscribed || !store || typeof store.subscribe !== 'function') return;
   _storeSubscribed = true;
+  _wasQuarantined = _storeQuarantined();
   store.subscribe(_onStoreEvent);
+}
+
+// §6.7: consent lifted the sync pause; schedule the upload it was holding back.
+// A local lossy record is already dirty (a rebuilt chain). A cloud lossy record
+// was landed as the synced one (no resync before consent, spec §17 row 27), so
+// it reads clean: ruling R-T13c re-lands it as a dirty descendant of that cloud
+// version (syntheticCloud), which uploads the normalized form and so removes
+// the unreadable entries from the cloud, as the consent prompt says. Every page
+// that saw the transition may try; the replace's expectedCid lets one win.
+async function _afterQuarantineLifted() {
+  const store = globalThis.LithiumStore;
+  const record = store.quarantine && typeof store.quarantine.get === 'function' ? store.quarantine.get() : null;
+  const syncedCid = await _refreshSyncedCid();
+  const snap = _storeSnapshot();
+  if (record && record.origin === 'cloud' && record.consent && snap && snap.fields !== null
+      && typeof snap.cid === 'string' && !_isDirtyAgainst(snap, syncedCid)) {
+    const r = await store.replace(snap.fields, { expectedCid: snap.cid, sync: (view) => view, syntheticCloud: true });
+    if (r.status === 'ok') await _refreshSyncedCid();
+    else if (r.status !== 'local-changed') console.warn('[firebase] re-landing after consent not written:', r.status);
+  }
+  if (_isDirty()) scheduleSyncToCloud();
 }
 
 // Shared "pull after sign-in" entry point for interactive login, email

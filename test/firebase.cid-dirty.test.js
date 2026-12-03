@@ -2,7 +2,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
 import { jsonResponse } from './helpers/mockFetch.js';
 import {
-  setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute, preconditionOf, SEED_UPDATE_TIME,
+  setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute, preconditionOf, tokenRoute, SEED_UPDATE_TIME,
 } from './helpers/setupSignedInFirebase.js';
 import { canonLink } from './helpers/canonicalItems.js';
 import { realSetTimeout, realClearTimeout } from './helpers/firebaseRealStore.js';
@@ -58,10 +58,26 @@ function cloud(fb) {
 // (e.g. seedStoreRecords(...), or v1 keys), then the real store loaded over that storage (the lock
 // double on real timers, so a test on fake timers only drives firebase.js's debounce), the sync view
 // read into fb and fb following the store's events (fbInit's _subscribeStore).
-async function boot({ seed, baseline = SEED_UPDATE_TIME } = {}) {
+// `onToken`: runs (awaited) inside the next token refresh, i.e. inside an upload's token await
+// right before its payload is taken (I4).
+async function boot({ seed, baseline = SEED_UPDATE_TIME, onToken = null } = {}) {
   const fb = loadFirebaseModule();
   const net = cloud(fb);
-  const { storage } = await setupSignedInFirebase(fb, { store: false, baseline, extraRoutes: net.routes });
+  const routes = [...net.routes];
+  if (onToken) {
+    const token = tokenRoute();
+    let hook = onToken;
+    routes.unshift({
+      match: token.match,
+      respond: async (...args) => {
+        const run = hook;
+        hook = null;
+        if (run) await run();
+        return token.respond(...args);
+      },
+    });
+  }
+  const { storage } = await setupSignedInFirebase(fb, { store: false, baseline, extraRoutes: routes });
   Object.assign(storage._data, seed);
   const lockClient = createInProcessLockClient({ setTimeout: realSetTimeout, clearTimeout: realClearTimeout });
   const store = loadStoreModule({ storage: storage.storage, lockClient });
@@ -360,6 +376,46 @@ describe('review B2: a dirty non-descendant is compared before any PATCH', () =>
   });
 });
 
+// Ruling R-T13d: the B2 / fork condition is judged again on the record the payload is taken from
+// (I4, after the token await), so a record that moved meanwhile is compared, never PATCHed blindly.
+describe('B2 re-checked at the payload (R-T13d)', () => {
+  it('a record that leaves its synced ancestry during the token await is compared, not PATCHed', async () => {
+    let booted;
+    booted = await boot({
+      seed: seedStoreRecords(fields(LOCAL_ITEMS), { dirty: true }),
+      onToken: async () => {
+        // Another page rebuilt the record: a new chain without the synced cid in its anc.
+        booted.storage._data.lithium_data = seedStoreRecords(fields(LOCAL_ITEMS, { grid_columns: 11 }), { record: { cid: 'rebuilt', anc: ['rebuilt'] } }).lithium_data;
+        await booted.store.refresh();
+      },
+    });
+    const { fb, net, store } = booted;
+    net.doc = firestoreDoc(fb, fields(CLOUD_ITEMS), SEED_UPDATE_TIME);
+
+    await expect(fb.syncToCloud()).resolves.toEqual({ ok: true, skipped: true, reason: 'conflict' });
+
+    expect(store.snapshot().cid).toBe('rebuilt');
+    expect(net.log).toEqual(['GET']);
+    expect(net.patches).toEqual([]);
+  });
+
+  it('a fork event during the token await makes the upload compare first', async () => {
+    let booted;
+    booted = await boot({
+      seed: seedStoreRecords(fields(LOCAL_ITEMS), { dirty: true }),
+      onToken: () => { booted.fb._onStoreEvent({ type: 'fork', cid: 'c', overwrittenCid: 'o', overwrittenWriter: 'w', mine: false }); },
+    });
+    const { fb, net } = booted;
+    net.doc = firestoreDoc(fb, fields(LOCAL_ITEMS), SEED_UPDATE_TIME);
+
+    // The same content: the compare adopts it, nothing is uploaded.
+    await expect(fb.syncToCloud()).resolves.toEqual({ ok: true, skipped: true, reason: 'up-to-date' });
+
+    expect(net.log).toEqual(['GET']);
+    expect(fb._isDirty()).toBe(false);
+  });
+});
+
 describe('D29: a fork event forces a compare', () => {
   it('fork event forces a compare before the next upload', async () => {
     vi.useFakeTimers();
@@ -406,12 +462,12 @@ describe('review I9: synthetic-cloud landing and quarantine consent each schedul
     expect(a.net.log).toEqual(['GET', 'PATCH']);
   });
 
-  it('quarantine consent schedules one upload', async () => {
+  // A local lossy record is a rebuilt chain (a dirty non-descendant): its one upload compares first;
+  // with no cloud document the compare ends cloud-empty and the upload imports the normalized form.
+  it('local-origin lossy consent schedules exactly one upload', async () => {
     vi.useFakeTimers();
-    // A lossy local record: quarantined on load, uploads paused until consent.
     const seed = seedStoreRecords(fields([...LOCAL_ITEMS, { id: 'x', type: 'mystery', name: 'Future' }]), { dirty: true });
-    const { fb, net, store } = await boot({ seed });
-    net.doc = firestoreDoc(fb, fields(LOCAL_ITEMS), SEED_UPDATE_TIME);
+    const { fb, net, store } = await boot({ seed, baseline: 'absent' });
     expect(store.status().quarantined).toBe(true);
     expect(scheduled(fb)).toBe(false);
 
@@ -419,8 +475,33 @@ describe('review I9: synthetic-cloud landing and quarantine consent each schedul
 
     await until(() => scheduled(fb), 'the upload to be scheduled');
     await runDebounced(fb);
-    expect(net.log.length).toBeGreaterThan(0);
-    expect(scheduled(fb)).toBe(false);
+    expect(net.log).toEqual(['GET', 'PATCH']);
+    expect(JSON.parse(net.patches[0].fields.items.stringValue)).toEqual(LOCAL_ITEMS);
+    expect(fb._isDirty()).toBe(false);
+  });
+
+  // Ruling R-T13c: a cloud lossy landing is the synced record (no resync before consent, spec §17
+  // row 27). Consent re-lands it as a dirty descendant so its normalized form is uploaded once and
+  // the cloud no longer keeps the entries this version cannot read.
+  it('cloud-origin lossy consent uploads the normalized data exactly once', async () => {
+    vi.useFakeTimers();
+    const { fb, net, store } = await boot({ seed: seedStoreRecords(fields(LOCAL_ITEMS), { syncedCid: true }) });
+    const lossy = [...CLOUD_ITEMS, { id: 'x', type: 'mystery', name: 'Future' }];
+    net.doc = firestoreDoc(fb, fields(lossy));
+    expect(await fb._runPullTask({ mode: 'forced' })).toMatchObject({ applied: true });
+    expect(store.status().quarantined).toBe(true);
+    expect(store.quarantine.get()).toMatchObject({ origin: 'cloud', consent: null });
+    expect(fb._isDirty()).toBe(false);
+    await runDebounced(fb);
+    expect(net.log).toEqual(['GET']);
+
+    expect(await store.quarantine.resolve('continue')).toBe('ok');
+
+    await until(() => scheduled(fb), 'the upload to be scheduled');
+    await runDebounced(fb);
+    expect(net.log).toEqual(['GET', 'PATCH']);
+    expect(JSON.parse(net.doc.fields.items.stringValue)).toEqual(CLOUD_ITEMS);
+    expect(fb._isDirty()).toBe(false);
+    expect(store.snapshot().fields.items).toEqual(CLOUD_ITEMS);
   });
 });
-
