@@ -59,8 +59,9 @@ function cloud(fb) {
 // double on real timers, so a test on fake timers only drives firebase.js's debounce), the sync view
 // read into fb and fb following the store's events (fbInit's _subscribeStore).
 // `onToken`: runs (awaited) inside the next token refresh, i.e. inside an upload's token await
-// right before its payload is taken (I4).
-async function boot({ seed, baseline = SEED_UPDATE_TIME, onToken = null } = {}) {
+// right before its payload is taken (I4). `lockOptions`: extra options for the lock double (e.g. a
+// short waitTimeout).
+async function boot({ seed, baseline = SEED_UPDATE_TIME, onToken = null, lockOptions = {} } = {}) {
   const fb = loadFirebaseModule();
   const net = cloud(fb);
   const routes = [...net.routes];
@@ -79,12 +80,12 @@ async function boot({ seed, baseline = SEED_UPDATE_TIME, onToken = null } = {}) 
   }
   const { storage } = await setupSignedInFirebase(fb, { store: false, baseline, extraRoutes: routes });
   Object.assign(storage._data, seed);
-  const lockClient = createInProcessLockClient({ setTimeout: realSetTimeout, clearTimeout: realClearTimeout });
+  const lockClient = createInProcessLockClient({ setTimeout: realSetTimeout, clearTimeout: realClearTimeout, ...lockOptions });
   const store = loadStoreModule({ storage: storage.storage, lockClient });
   await store.load();
   await fb._loadCloudBaseline();
   fb._subscribeStore();
-  return { fb, net, storage, store };
+  return { fb, net, storage, store, lockClient };
 }
 
 // Waits (real time: the store's lock hand-offs run on real macrotasks) until `cond()` holds.
@@ -474,6 +475,115 @@ describe('B2 after an internal pull (R-T13e)', () => {
 
     await expect(fb.syncToCloud()).resolves.toMatchObject({ ok: true, skipped: false });
     expect(net.log).toEqual(['GET', 'GET', 'PATCH']);
+  });
+});
+
+// Ruling R-FIN4 (final review sync I-1): the store state the task's start guards relied on is
+// judged again on the payload snapshot. A reload that finishes inside the upload's token await can
+// leave the store initializing, read-only, quarantined, or on a fresh pristine record; none of
+// them is ever PATCHed.
+describe('store state re-checked at the payload (R-FIN4)', () => {
+  it('a reload into a pending initialization (cid null) is not PATCHed', async () => {
+    let booted;
+    booted = await boot({
+      seed: seedStoreRecords(fields(LOCAL_ITEMS), { dirty: true }),
+      lockOptions: { waitTimeout: 20 },
+      onToken: async () => {
+        // The record is gone and the reload's data lock times out behind a hung holder.
+        const held = await booted.lockClient.acquire('data', { holderId: 'hung-holder' });
+        delete booted.storage._data.lithium_data;
+        await booted.store.load();
+        booted.release = () => held.release();
+      },
+    });
+    const { fb, net, store } = booted;
+    net.doc = firestoreDoc(fb, fields(CLOUD_ITEMS), SEED_UPDATE_TIME);
+
+    const result = await fb.syncToCloud({ force: true });
+    booted.release();
+
+    expect(store.status().pendingInit).not.toBeNull();
+    expect(store.snapshot().cid).toBeNull();
+    expect(result).toEqual({ ok: true, skipped: true, reason: 'store-initializing' });
+    expect(net.patches).toEqual([]);
+  });
+
+  it('a reload onto a fresh pristine record is not PATCHed by an automatic upload', async () => {
+    let booted;
+    booted = await boot({
+      seed: seedStoreRecords(fields(LOCAL_ITEMS), { dirty: true }),
+      onToken: async () => {
+        // Storage cleared (no record, no migration marker): the reload initializes fresh defaults.
+        delete booted.storage._data.lithium_data;
+        delete booted.storage._data.lithium_migration;
+        await booted.store.load();
+      },
+    });
+    const { fb, net, store } = booted;
+    net.doc = firestoreDoc(fb, fields(CLOUD_ITEMS), SEED_UPDATE_TIME);
+
+    await expect(fb.syncToCloud()).resolves.toEqual({ ok: true, skipped: true, reason: 'clean' });
+
+    expect(store.snapshot().pristine).toBe(true);
+    expect(net.patches).toEqual([]);
+  });
+
+  it('a reload into unsupported-schema read-only is not PATCHed', async () => {
+    let booted;
+    booted = await boot({
+      seed: seedStoreRecords(fields(LOCAL_ITEMS), { dirty: true }),
+      onToken: async () => {
+        booted.storage._data.lithium_data = { ...booted.storage._data.lithium_data, schema: 2 };
+        await booted.store.load();
+      },
+    });
+    const { fb, net, store } = booted;
+    net.doc = firestoreDoc(fb, fields(CLOUD_ITEMS), SEED_UPDATE_TIME);
+
+    await expect(fb.syncToCloud({ force: true })).resolves.toEqual({ ok: true, skipped: true, reason: 'storage-read-only' });
+
+    expect(store.status()).toMatchObject({ readOnly: true, readOnlyReason: 'unsupported-schema' });
+    expect(store.snapshot().fields).not.toBeNull();
+    expect(net.patches).toEqual([]);
+  });
+
+  // The reloaded lossy record is a rebuilt chain, so the payload check asks for a compare; the
+  // compare finds no cloud document (importable), and the retry is where the quarantine refuses.
+  it('a reload into a quarantine is not PATCHed, not even as an import into an empty cloud', async () => {
+    let booted;
+    booted = await boot({
+      seed: seedStoreRecords(fields(LOCAL_ITEMS), { dirty: true }),
+      onToken: async () => {
+        booted.storage._data.lithium_data = seedStoreRecords(fields([...LOCAL_ITEMS, { id: 'x', type: 'mystery', name: 'Future' }])).lithium_data;
+        await booted.store.load();
+      },
+    });
+    const { fb, net, store } = booted;
+    net.doc = null;
+
+    const result = await fb.syncToCloud({ force: true });
+
+    expect(store.status().quarantined).toBe(true);
+    expect(result).toEqual({ ok: true, skipped: true, reason: 'quarantined' });
+    expect(net.patches).toEqual([]);
+  });
+
+  // Defensive: a writable, settled store whose snapshot has no record cid is never uploaded.
+  it('a payload snapshot without a string cid is not PATCHed', async () => {
+    let booted;
+    booted = await boot({
+      seed: seedStoreRecords(fields(LOCAL_ITEMS), { dirty: true }),
+      onToken: () => {
+        const real = globalThis.LithiumStore;
+        globalThis.LithiumStore = { ...real, snapshot: () => ({ ...real.snapshot(), cid: null }) };
+      },
+    });
+    const { fb, net } = booted;
+    net.doc = firestoreDoc(fb, fields(CLOUD_ITEMS), SEED_UPDATE_TIME);
+
+    await expect(fb.syncToCloud({ force: true })).resolves.toEqual({ ok: true, skipped: true, reason: 'storage-read-only' });
+
+    expect(net.patches).toEqual([]);
   });
 });
 

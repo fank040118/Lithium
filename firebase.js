@@ -1685,7 +1685,7 @@ async function _uploadTask(ctx, { manual }) {
     if (stop) return stop;
   }
 
-  const r = await _pushWithRecovery(ctx, { compareWhenClean: manual, requireDescent: true });
+  const r = await _pushWithRecovery(ctx, { compareWhenClean: manual, requireDescent: true, manual });
   if (r.reason !== 'compare-needed') return r;
   // Ruling R-T13d: the record left its synced ancestry (or a fork event came)
   // between the check above and the payload capture: compare now, once, with
@@ -1696,7 +1696,7 @@ async function _uploadTask(ctx, { manual }) {
   _noteJudged(ctx, pull);
   const stop = _uploadStopAfterPull(pull);
   if (stop) return stop;
-  const retry = await _pushWithRecovery(ctx, { compareWhenClean: manual, requireDescent: true });
+  const retry = await _pushWithRecovery(ctx, { compareWhenClean: manual, requireDescent: true, manual });
   // Moved again: give up this round (the record's own data event schedules the next one).
   return retry.reason === 'compare-needed' ? { uploaded: false, reason: 'local-changed' } : retry;
 }
@@ -1770,9 +1770,12 @@ function _uploadAfterPull(pull) {
 // conflict instead, since a pull never moves the baseline while one is
 // pending (spec §7.3).
 // requireDescent: an automatic or manual upload (not choose-local / choose-cloud's
-// import): _pushCore re-checks the B2 condition on the payload it takes.
+// import): _pushCore re-checks the B2 condition and the store state on the
+// payload it takes. manual: the upload is the manual button's (passed through
+// to that re-check: only it may send a clean or pristine record).
 async function _pushWithRecovery(ctx, {
   precondition, compareWhenClean = false, afterRecoveryPull = _uploadAfterPull, requireDescent = false,
+  manual = false,
 } = {}) {
   const stopIdle = (reason) => {
     _syncState = 'idle';
@@ -1786,7 +1789,7 @@ async function _pushWithRecovery(ctx, {
     _lastSyncError = null;
     _updateSyncUI();
     try {
-      return await _pushCore(ctx, { precondition: pre, requireDescent });
+      return await _pushCore(ctx, { precondition: pre, requireDescent, manual });
     } catch (err) {
       if (!_isPreconditionError(err?.code)) throw err;
     }
@@ -1810,6 +1813,22 @@ async function _pushWithRecovery(ctx, {
   }
 }
 
+// Ruling R-FIN4 / R-T13d / R-T13e: why an upload task's payload snapshot
+// `record` must not be PATCHed (a skip reason), or null to send it. Store state
+// first, in the order of the task's start guards, then the record itself.
+// An internal pull's empty-cloud import (record.cid === ctx.importCid) is exempt
+// from the clean and descent checks, as at the task's start.
+function _payloadRefusal(ctx, record, manual) {
+  if (_storeInitializing()) return 'store-initializing';
+  if (_storeReadOnly()) return 'storage-read-only';
+  if (_storeQuarantined()) return 'quarantined';
+  if (typeof record.cid !== 'string') return 'storage-read-only';
+  const imported = record.cid === ctx.importCid;
+  if (!manual && !imported && !_isDirtyAgainst(record, _syncedCid)) return 'clean';
+  if (_forkUncompared() || (_nonDescendant(record, _syncedCid) && !imported)) return 'compare-needed';
+  return null;
+}
+
 // One PATCH of the current local state plus the success bookkeeping. No
 // guards: callers (task bodies) decide whether an upload may run. It never
 // reads storage: the §8 re-read and decision belong to the calling body
@@ -1823,7 +1842,13 @@ async function _pushWithRecovery(ctx, {
 // block. A dirty non-descendant (unless an internal pull of this task found the
 // cloud empty for exactly that record: the import) or a fork event no compare
 // has covered is never PATCHed: { uploaded: false, reason: 'compare-needed' }.
-async function _pushCore(ctx, { precondition, requireDescent = false } = {}) {
+// With requireDescent the store state the task's start guards relied on is
+// judged again on the same snapshot too (ruling R-FIN4): a reload during the
+// task's awaits may have left the store initializing, read-only (unsupported
+// schema included) or quarantined, or the record without a cid, or clean /
+// pristine; none of them is PATCHed (_payloadRefusal). manual: the manual
+// button's upload, which may send a clean or pristine record.
+async function _pushCore(ctx, { precondition, requireDescent = false, manual = false } = {}) {
   const token = await _getToken();
 
   // I4 (spec §3.1): from here to the request is one synchronous block — no
@@ -1852,11 +1877,11 @@ async function _pushCore(ctx, { precondition, requireDescent = false } = {}) {
     _updateSyncUI();
     return { uploaded: false, reason: 'storage-read-only' };
   }
-  if (requireDescent && (_forkUncompared()
-      || (_nonDescendant(record, _syncedCid) && record.cid !== ctx.importCid))) {
+  const refusal = requireDescent ? _payloadRefusal(ctx, record, manual) : null;
+  if (refusal) {
     _syncState = 'idle';
     _updateSyncUI();
-    return { uploaded: false, reason: 'compare-needed' };
+    return { uploaded: false, reason: refusal };
   }
   const cidAtStart = record.cid;
   const snap = record.fields;
