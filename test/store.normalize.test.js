@@ -151,6 +151,23 @@ describe('normalize: missing fields', () => {
     expect(N.normalize({}, 'local').fields.items[0].name).toBe('GitHub');
   });
 
+  it.each(['items', 'engines', 'clocks', 'selected_engine', 'grid_columns'])(
+    'a null %s is treated like a missing field in both origins, not lossy', (name) => {
+      const missing = N.normalize({}, 'local').fields[name];
+      const local = N.normalize({ [name]: null }, 'local');
+      expect(local.fields[name]).toEqual(missing);
+      expect(local.lossy).toBe(false);
+      expect(local.changed).toBe(false);
+      expect(local.droppedCount).toBe(0);
+      expect(local.notes).toEqual([]);
+      const cloud = N.normalize({ [name]: null }, 'cloud');
+      expect(cloud.fields[name]).toBeUndefined();
+      expect(cloud.lossy).toBe(false);
+      expect(cloud.changed).toBe(false);
+      expect(cloud.droppedCount).toBe(0);
+    },
+  );
+
   it('non-object raw is treated as an empty record', () => {
     expect(N.normalize(null, 'cloud').fields.items).toBeUndefined();
     expect(N.normalize(undefined, 'local').fields.grid_columns).toBe(8);
@@ -174,7 +191,7 @@ describe('normalize: items', () => {
     expect(r.droppedCount).toBe(1);
   });
 
-  it.each([['string', 'x'], ['null', null], ['object', { a: 1 }], ['number', 3]])(
+  it.each([['string', 'x'], ['object', { a: 1 }], ['number', 3]])(
     'normalize: items %s is lossy', (_label, bad) => {
       const r = items(bad);
       expect(r.fields.items).toEqual([]);
@@ -430,7 +447,7 @@ describe('normalize: engines', () => {
 });
 
 describe('normalize: selected_engine', () => {
-  it.each([['number', 3], ['empty string', ''], ['null', null], ['object', {}]])(
+  it.each([['number', 3], ['empty string', ''], ['object', {}]])(
     'normalize: selected_engine %s is changed to google, not lossy', (_label, bad) => {
       const r = N.normalize({ selected_engine: bad }, 'local');
       expect(r.fields.selected_engine).toBe('google');
@@ -514,7 +531,7 @@ describe('normalize: clocks', () => {
 });
 
 describe('normalize: grid_columns', () => {
-  it.each([['string', 'abc'], ['NaN', NaN], ['Infinity', Infinity], ['null', null], ['object', {}]])(
+  it.each([['string', 'abc'], ['NaN', NaN], ['Infinity', Infinity], ['object', {}]])(
     'normalize: grid_columns %s is changed to 8, not lossy', (_label, bad) => {
       const r = N.normalize({ grid_columns: bad }, 'local');
       expect(r.fields.grid_columns).toBe(8);

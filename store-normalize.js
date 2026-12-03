@@ -350,11 +350,16 @@
   // NOT deterministic: missing or duplicate ids are filled with random ones, so
   // two calls on the same raw may differ in those ids.
   //
-  // Missing field: cloud -> undefined ("no opinion", caller keeps its local
+  // Missing field (undefined or null): cloud -> undefined ("no opinion", caller keeps its local
   // value); local/migration -> the canonical default.
   // Wrong-typed array field: lossy; cloud -> undefined, otherwise [].
   function normalize(raw, origin) {
-    const src = isPlainObject(raw) ? raw : {};
+    // A stored/cloud null carries no content, so it is treated exactly like a
+    // missing field (nothing is dropped, hence not lossy).
+    const src = {};
+    if (isPlainObject(raw)) {
+      for (const name of SYNC_FIELDS) src[name] = raw[name] === null ? undefined : raw[name];
+    }
     const cloud = origin === 'cloud';
     const ctx = createContext();
     const fields = {};
