@@ -244,6 +244,37 @@ describe('account deletion on a read-only page', () => {
     },
   );
 
+  // Stage 2 Task 13b (addendum A "统一谓词", check #4): a pending initialization is checked first and
+  // refused the same way, with its own message; `canWrite: false` alone counts as read-only.
+  it('delete account during a pending initialization is refused with the initializing toast', async () => {
+    const { showToast } = installUiMocks();
+    await boot();
+    mountAuthDom();
+    globalThis._updateSyncUI = vi.fn();
+    globalThis._showDeleteAccountConfirm = vi.fn(async () => true);
+    const store = stubStore();
+    // Read-only too: initializing wins (checked first).
+    store.status = () => ({ load: 'initializing', readOnly: true, readOnlyReason: null, quarantined: false, pendingInit: 'lossy', canWrite: false });
+
+    await expect(fb.fbDeleteAccount()).rejects.toThrow('store-initializing');
+    expect(fb._getSyncDebugState().accountDeleting).toBe(false);
+    await fb._handleDeleteAccount();
+
+    expect(globalThis._showDeleteAccountConfirm).not.toHaveBeenCalled();
+    expect(showToast).toHaveBeenCalledWith('store.toast.initializing', 'error');
+    expect(showToast).not.toHaveBeenCalledWith('store.toast.readOnlyAction', 'error');
+  });
+
+  it('canWrite false alone is read-only (a first load still running)', async () => {
+    await boot();
+    const store = stubStore();
+    store.status = () => ({ load: 'loading', readOnly: false, readOnlyReason: null, quarantined: false, pendingInit: null, canWrite: false });
+
+    await expect(fb.fbDeleteAccount()).rejects.toThrow('storage-read-only');
+    await expect(fb.syncToCloud({ force: true })).resolves.toMatchObject({ reason: 'storage-read-only' });
+    expect(counts.get + counts.patch).toBe(0);
+  });
+
   it('a refusal from the queue shows the same message', async () => {
     const { showToast } = installUiMocks();
     await boot();

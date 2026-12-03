@@ -85,6 +85,7 @@ const EXPORTED_NAMES = [
   '_bindSyncActionButtons',
   '_handleSyncBtn',
   '_syncErrorToastKey',
+  '_manualUploadToast',
   '_conflictErrorKey',
   '_handleConflictChoice',
   '_showAuthMode',

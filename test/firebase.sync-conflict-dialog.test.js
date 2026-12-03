@@ -386,6 +386,34 @@ describe('_handleConflictChoice', () => {
 
   afterEach(() => { delete globalThis._updateSyncUI; });
 
+  // Addendum A row 13: the backup failure has its own message, never the read-only one.
+  it('cloud-backup-missing shows the backup-failed toast, not a read-only one', async () => {
+    const { fb, showToast } = arrange({ ok: false, code: 'cloud-backup-missing' }, { pendingAfter: true });
+    await fb._handleConflictChoice('local');
+    expect(hidden()).toBe(false);
+    expect($('sync-conflict-error').textContent).toBe('store.toast.cloudBackupFailed');
+    expect(fb._manualUploadToast({ ok: true, skipped: true, reason: 'cloud-backup-missing' }))
+      .toEqual({ key: 'store.toast.cloudBackupFailed', kind: 'error' });
+    expect(showToast).not.toHaveBeenCalledWith('store.toast.readOnlyAction', 'error');
+    expect(showToast).not.toHaveBeenCalledWith('toast.syncStorageReadOnly', 'error');
+  });
+
+  // Addendum A row 14 (§17 row 22): a pending quarantine stops a choice with `quarantined`, and the
+  // quarantine prompt asks again; the conflict dialog stays while the conflict is still pending.
+  it.each([['local'], ['cloud']])('%s stopped by a pending quarantine re-asks the quarantine prompt', async (choice) => {
+    const { fb } = arrange({ ok: false, code: 'quarantined' }, { pendingAfter: true });
+    const record = { origin: 'local', droppedCount: 1, consent: null };
+    globalThis.LithiumStore = { status: () => ({ quarantined: true }), quarantine: { get: () => record } };
+    globalThis.showQuarantinePrompt = vi.fn();
+    try {
+      await fb._handleConflictChoice(choice);
+      expect(globalThis.showQuarantinePrompt).toHaveBeenCalledWith(record);
+      expect(hidden()).toBe(false);
+    } finally {
+      delete globalThis.showQuarantinePrompt;
+    }
+  });
+
   it('local success closes and toasts uploaded', async () => {
     const { fb, showToast, updateSpy } = arrange({ ok: true });
     await fb._handleConflictChoice('local');

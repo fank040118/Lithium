@@ -304,6 +304,23 @@ describe('cloud landing through replace (D10, review I2)', () => {
     expect(a.run('fbGetSyncConflict()')).not.toBeNull();
   });
 
+  // Addendum A m7 (stage 2 Task 13b): the quarantine page A records reaches page B through the store's
+  // quarantine event; B's dequeue guard reads it, so B's own edit is not uploaded before consent.
+  it('quarantine recorded on page A pauses page B\'s auto upload', async () => {
+    const { world, pages: [a, b] } = await syncedWorld({ pages: 2 });
+    world.cloud.setDoc(S.UID, S.docFields([...S.CLOUD_ITEMS, { id: 'x', type: 'mystery', name: 'Future' }]));
+    expect(await S.runSettled(world, a, "syncFromCloud({ mode: 'forced' })")).toBe(true);
+    await world.clock.advance(50);
+    expect(b.run('LithiumStore.status().quarantined')).toBe(true);
+
+    await S.runSettled(world, b, 'setMainGridColumns(10, true)');
+    expect(b.run('_isDirty()')).toBe(true);
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+
+    expect(S.requestsOf(world.cloud, 'PATCH')).toHaveLength(0);
+    expect(S.storedFields(world.storage.dump()).grid_columns).toBe(10);
+  });
+
   // Ruling R-T13e (R-T13c, review m1): consent on a cloud lossy landing uploads the normalized form
   // once, from the page that consented; the other page sees the quarantine lift and leaves it.
   it('consent on a cloud lossy landing uploads once, from the consenting page only', async () => {

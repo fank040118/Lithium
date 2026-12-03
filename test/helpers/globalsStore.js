@@ -18,7 +18,8 @@
 //  - markSynced(): records the current globals as the synced record (syncedCid = cid), what a
 //    test's "clean" starting point is; setupSignedInFirebase calls it once by default;
 //  - emit(event): delivers a store event to the subscribers (subscribe);
-//  - status(): writable, nothing quarantined. No quarantine API (as without a store before);
+//  - status(): writable, nothing quarantined, unless setStatus(patch) overrode fields. No
+//    quarantine API (as without a store before);
 //  - nextReplaceResult: a result object the next replace() returns instead of writing (tests of
 //    firebase.js's mapping of every non-ok status).
 // The real store's replace semantics are covered by test/store.replace.test.js and the world tests
@@ -50,11 +51,16 @@ async function readView() {
 export function installGlobalsStore() {
   const calls = { replace: [], updateSync: [] };
   const listeners = new Set();
+  let statusPatch = {};
   // The last syncedCid this double read or wrote, for snapshot().anc (synchronous).
   let lastSyncedCid = null;
   const store = {
     calls,
-    status: () => ({ load: 'ok', readOnly: false, readOnlyReason: null, quarantined: false, pendingInit: null, canWrite: true }),
+    status: () => ({ load: 'ok', readOnly: false, readOnlyReason: null, quarantined: false, pendingInit: null, canWrite: true, ...statusPatch }),
+    // Overrides status() fields (e.g. { pendingInit: 'lossy' }); emit({ type: 'status' }) to announce it.
+    setStatus(patch) {
+      statusPatch = { ...statusPatch, ...patch };
+    },
     snapshot() {
       const fields = N().deepClone(globalsFields());
       const cid = cidOf(fields);
