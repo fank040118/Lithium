@@ -7,10 +7,11 @@ const APP_SRC = readFileSync(path.join(__dirname, '../../app.js'), 'utf8');
 // app.js aliases LithiumNormalize at load, so it must be evaluated first (the
 // page loads store-normalize.js before app.js, see newtab.html).
 const NORMALIZE_SRC = readFileSync(path.join(__dirname, '../../store-normalize.js'), 'utf8');
-// Lock parameters, the record layer and the page lock client load before store.js, like newtab.html (stage 2 F3).
+// Lock parameters, the record layer, the page lock client and the migration planner load before store.js, like newtab.html (stage 2 F3).
 const LOCK_PARAMS_SRC = readFileSync(path.join(__dirname, '../../lock-params.js'), 'utf8');
 const RECORDS_SRC = readFileSync(path.join(__dirname, '../../store-records.js'), 'utf8');
 const LOCK_CLIENT_SRC = readFileSync(path.join(__dirname, '../../store-lock-client.js'), 'utf8');
+const MIGRATE_SRC = readFileSync(path.join(__dirname, '../../store-migrate.js'), 'utf8');
 // app.js reads and writes through LithiumStore (stage 1 Task 4); store.js loads
 // right after store-normalize.js, like newtab.html.
 const STORE_SRC = readFileSync(path.join(__dirname, '../../store.js'), 'utf8');
@@ -107,6 +108,7 @@ export function loadAppModule({ keepStore = false } = {}) {
   (0, eval)(NORMALIZE_SRC);
   (0, eval)(RECORDS_SRC);
   (0, eval)(LOCK_CLIENT_SRC);
+  (0, eval)(MIGRATE_SRC);
   if (!keepStore) (0, eval)(STORE_SRC);
   (0, eval)(APP_SRC_NO_INIT);
   const mod = {};
