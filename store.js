@@ -9,7 +9,8 @@
 //    every write under the data lock through the lock client's guardedWrite,
 //    v1 data migrated by the plan of store-migrate.js (§8).
 // The stage-2 write entry points (Task 8: commit, rebuild, replace, updateSync,
-// readSyncView, the quarantine API and prefs.set) all hold the data lock; until
+// readSyncView, the quarantine API and prefs.set) all hold the data lock; the v2
+// change events, refresh() and read-only recovery follow them (Task 9). Until
 // Task 11 switches load() to v2 and deletes it, the stage-1 saveFields still
 // writes the legacy keys without a lock.
 //
@@ -766,6 +767,7 @@
     const write = await buildInitWrite(area, read, plan, grant);
     // The page failed closed while this ran (review Minor 1): a page-failed store writes nothing.
     if (state.readOnlyReason === 'page-failed') return { kind: 'page-failed' };
+    ownCids.add(write.record.cid); // its event is this page's own (Task 9), registered before the set
     try {
       await getLockClient().guardedWrite([grant], () => area.set(write.set));
     } catch (err) {
@@ -797,7 +799,7 @@
   }
 
   // Backoff retry of a pending initialization (review B1). The other trigger, another page's
-  // lithium_data event, is wired with the event listener in Task 9 (ruling F5).
+  // lithium_data event, is in dataEvents (ruling F5).
   function scheduleInitRetry() {
     if (retryTimer !== null || state.pendingInit === null) return;
     const delays = LITHIUM_LOCK_PARAMS.RECONNECT_BACKOFF_MS;
@@ -964,6 +966,7 @@
   }
 
   function loadV2() {
+    startListening();
     if (state.readOnlyReason === 'page-failed') return Promise.resolve(status());
     if (!loading) {
       // Never rejects; anything unexpected after the read is read-failed (addendum A,
@@ -977,7 +980,10 @@
           emitAll(events);
           return status();
         })
-        .finally(() => { loading = null; });
+        .finally(() => {
+          loading = null;
+          afterLoad();
+        });
     }
     return loading;
   }
@@ -1059,19 +1065,24 @@
     const { grant } = got;
     let initEvents = [];
     let out;
+    holdStorageEvents();
     try {
-      initEvents = await ensureInitializedLocked(grant);
-      if (gated && !status().canWrite) out = readOnlyResult();
-      else if (gated && state.pendingInit !== null) out = { status: 'lock-lost' };
-      else out = await body(grant, getArea());
-    } catch (err) {
-      console.error('[Lithium] Store write failed unexpectedly:', err);
-      out = { status: 'write-failed' };
+      try {
+        initEvents = await ensureInitializedLocked(grant);
+        if (gated && !status().canWrite) out = readOnlyResult();
+        else if (gated && state.pendingInit !== null) out = { status: 'lock-lost' };
+        else out = await body(grant, getArea());
+      } catch (err) {
+        console.error('[Lithium] Store write failed unexpectedly:', err);
+        out = { status: 'write-failed' };
+      } finally {
+        grant.release();
+      }
+      if (out.status === 'lock-lost') await grant.whenSettled();
+      emitAll([...initEvents, ...(out.events || [])]);
     } finally {
-      grant.release();
+      releaseStorageEvents(); // what arrived meanwhile comes after the frame's own events (D17)
     }
-    if (out.status === 'lock-lost') await grant.whenSettled();
-    emitAll([...initEvents, ...(out.events || [])]);
     return out;
   }
 
@@ -1141,12 +1152,26 @@
     return { type: 'data', source: 'self', kind, cid: record.cid };
   }
 
+  // Bumped on every adoption of a lithium_data record, so a read that started before a newer
+  // adoption does not overwrite it with what it read (refreshRecords).
+  let recordGen = 0;
+
+  // Makes `record` the cache and its normalized fields the snapshot; true when the fields on
+  // display changed.
+  function adoptRecord(record, fields = LithiumNormalize.normalize(record.fields, 'local').fields) {
+    const N = LithiumNormalize;
+    const shown = state.snapshot.fields;
+    recordGen += 1;
+    state.record = record;
+    state.snapshot = freezeSnapshot(fields, record);
+    return N.canonicalJson(shown) !== N.canonicalJson(state.snapshot.fields);
+  }
+
   // A written record becomes the snapshot, unless the store turned read-only meanwhile; then
   // no data event is dispatched either (nothing the page could apply changed).
   function adoptWritten(record, kind) {
     if (state.readOnly) return [];
-    state.record = record;
-    state.snapshot = freezeSnapshot(record.fields, record);
+    adoptRecord(record, record.fields);
     return [dataSelfEvent(record, kind)];
   }
 
@@ -1164,7 +1189,8 @@
   async function writeRecordLocked(grants, area, set, record, kind, onWritten = () => []) {
     ownCids.add(record.cid);
     const w = await writeLocked(grants, () => area.set(set));
-    if (w === 'uncertain') return { status: 'uncertain', record, kind, onWritten };
+    // The verdict's refresh re-reads the quarantine itself, so onWritten() is not carried there.
+    if (w === 'uncertain') return { status: 'uncertain', record, kind };
     if (w !== 'ok') return writeStatus(w);
     return { status: 'ok', cid: record.cid, rev: record.rev, events: [...adoptWritten(record, kind), ...onWritten()] };
   }
@@ -1172,18 +1198,16 @@
   // Re-reads lithium_data and lithium_quarantine without the lock and adopts them (D9: the result
   // is accepted) while the store is writable and initialized. Resolves { record (null when not a
   // usable record), events }. Task 9's public refresh() builds on this.
+  // A record adopted meanwhile (an own write, an event) is newer than this read and is kept.
   async function refreshRecords() {
-    const N = LithiumNormalize;
+    const gen = recordGen;
     const read = (await getArea().get([KEYS.data, KEYS.quarantine])) || {};
     const raw = read[KEYS.data];
     const record = recordProblem(raw) === null ? raw : null;
     const events = [];
     if (status().canWrite && state.pendingInit === null) {
-      if (record && (!state.record || state.record.cid !== record.cid)) {
-        const shown = state.snapshot.fields;
-        state.record = record;
-        state.snapshot = freezeSnapshot(N.normalize(record.fields, 'local').fields, record);
-        if (N.canonicalJson(shown) !== N.canonicalJson(state.snapshot.fields)) events.push({ type: 'data', source: 'refresh' });
+      if (record && gen === recordGen && (!state.record || state.record.cid !== record.cid)) {
+        if (adoptRecord(record)) events.push({ type: 'data', source: 'refresh' });
       }
       events.push(...adoptQuarantineRead(parseQuarantine(read[KEYS.quarantine])));
     }
@@ -1195,7 +1219,7 @@
   // own cid in the current anc -> ok; else a fork observed for it -> write-unknown, forked; the
   // cid only pushed out of the ancestor window (same inc, rev >= own rev + anc length) -> ok;
   // otherwise write-unknown.
-  async function verdictAfterLostGrant({ record, kind, onWritten }) {
+  async function verdictAfterLostGrant({ record, kind }) {
     await new Promise((resolve) => setTimeout(resolve, 0));
     let current = null;
     let events = [];
@@ -1210,8 +1234,12 @@
     else if (forkedCids.has(record.cid)) result = { status: 'write-unknown', forked: true, ...ids };
     else if (current && current.inc === record.inc && current.rev >= record.rev + current.anc.length) result = { status: 'ok', ...ids };
     else result = { status: 'write-unknown', ...ids };
-    // The refresh already adopted the current record; the self event only while writable.
-    if (result.status === 'ok' && !state.readOnly) events = [...events, dataSelfEvent(record, kind), ...onWritten()];
+    // One coherent data event (Task 8 hand-off): the refresh already adopted the current record
+    // (an ok verdict needs that re-read); when it is this write, its self event replaces the
+    // refresh event, and when a later write is on display, the refresh event stands.
+    if (result.status === 'ok' && !state.readOnly && state.record && state.record.cid === record.cid) {
+      events = [...events.filter((e) => e.type !== 'data'), dataSelfEvent(record, kind)];
+    }
     emitAll(events);
     return result;
   }
@@ -1323,6 +1351,7 @@
       return { status: 'aborted', reason: 'sync-view-invalid' };
     }
     set[KEYS.data] = record;
+    noteOwnSyncWrites(set);
     let quarantineRecord = null;
     if (cloudLossy) {
       // Addendum A rows 1–2: backup, quarantine record and landing in ONE set, key made here.
@@ -1377,6 +1406,7 @@
       return { status: 'aborted', reason: 'sync-view-invalid' };
     }
     const view = M.syncViewFromRead({ ...read, ...set });
+    noteOwnSyncWrites(set);
     const w = await writeLocked(chainGrants(grant, syncGrant), () => area.set(set));
     if (w === 'ok') return { status: 'ok', view };
     if (w === 'uncertain') return { status: 'uncertain-sync', view };
@@ -1413,6 +1443,187 @@
   async function readSyncView() {
     const read = (await getArea().get([...LithiumMigrate.SYNC_VIEW_KEYS, '_fb_refresh'])) || {};
     return { view: LithiumMigrate.syncViewFromRead(read), authPresent: !!read._fb_refresh };
+  }
+
+  // ---- v2 events (spec §4.4 "通知", §6.2; D9, D17, D21, D29; R5-I2, R5-m5; stage 2 Task 9) -----
+  //
+  // One storage listener, local area only (R5-m5): the background's storage.session writes never
+  // reach subscribers. Per batch, in this order: lithium_data (fork first, then the ordering step),
+  // lithium_quarantine, the sync keys, the wallpaper keys. A batch arriving while this page holds the
+  // data lock in a write frame waits for the frame's own events (D17).
+
+  const SYNC_EVENT_KEYS = LithiumMigrate.SYNC_VIEW_KEYS;
+  const PREF_KEYS = Object.freeze([WALLPAPER_KEY, BLUR_KEY, DIM_KEY]);
+
+  let listening = false;
+  let framesHeld = 0;
+  const heldBatches = [];
+  let resyncAfterLoad = false;
+  // The last value this page wrote to each sync key, to tell its own sync events from others'.
+  const ownSyncValues = new Map();
+
+  function noteOwnSyncWrites(set) {
+    for (const key of SYNC_EVENT_KEYS) {
+      if (key in set) ownSyncValues.set(key, LithiumNormalize.canonicalJson(set[key]));
+    }
+  }
+
+  function holdStorageEvents() {
+    framesHeld += 1;
+  }
+
+  function releaseStorageEvents() {
+    framesHeld -= 1;
+    while (framesHeld === 0 && heldBatches.length > 0) handleChanges(heldBatches.shift());
+  }
+
+  // Registered by the first v2 load (production: once per page). Without a storage event API
+  // (page opened outside the extension) nothing is heard and the page relies on refresh().
+  function startListening() {
+    if (listening) return;
+    listening = true;
+    const storage = (globalThis.browser ?? globalThis.chrome)?.storage;
+    if (storage?.onChanged) {
+      storage.onChanged.addListener((changes, areaName) => {
+        if (areaName === 'local') onStorageChanged(changes);
+      });
+    } else if (storage?.local?.onChanged) {
+      storage.local.onChanged.addListener((changes) => onStorageChanged(changes));
+    }
+    // 'lock-unavailable' is waited out: the client back at 'ready' starts a new load (§6.2).
+    getLockClient().onStateChange((next) => {
+      if (next === 'ready' && state.readOnlyReason === 'lock-unavailable') reload();
+    });
+    // Spec §4.4 末条 (T8): on becoming visible or leaving the bfcache, check the grants (the port
+    // may have died meanwhile), then refresh.
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') onShown();
+      });
+    }
+    if (typeof globalThis.addEventListener === 'function') {
+      globalThis.addEventListener('pageshow', (ev) => {
+        if (ev && ev.persisted) onShown();
+      });
+    }
+  }
+
+  // R-T5a: checkAll() only refreshes the client's own view; no write is gated on it here.
+  function onShown() {
+    getLockClient().checkAll();
+    refresh().catch((err) => console.error('[Lithium] Refresh on show failed:', err));
+  }
+
+  function onStorageChanged(changes) {
+    if (framesHeld > 0) heldBatches.push(changes);
+    else handleChanges(changes);
+  }
+
+  function handleChanges(changes) {
+    try {
+      emitAll(eventsOf(changes));
+    } catch (err) {
+      console.error('[Lithium] Storage event handling failed:', err);
+    }
+  }
+
+  function eventsOf(changes) {
+    const events = [];
+    // Spec §17 rows 7, 28: read-failed (never page-failed) recovers on any local event; the
+    // recovery load keeps the read-only state until its result is in.
+    if (state.readOnlyReason === 'read-failed') resync();
+    if (KEYS.data in changes) events.push(...dataEvents(changes[KEYS.data]));
+    if (KEYS.quarantine in changes) events.push(...quarantineEvents(changes[KEYS.quarantine]));
+    const syncKeys = SYNC_EVENT_KEYS.filter((key) => key in changes);
+    if (syncKeys.length > 0) {
+      const own = syncKeys.every((key) => ownSyncValues.get(key) === LithiumNormalize.canonicalJson(changes[key].newValue));
+      events.push({ type: 'sync', source: own ? 'self' : 'other-page' });
+    }
+    if (PREF_KEYS.some((key) => key in changes)) events.push({ type: 'prefs' });
+    return events;
+  }
+
+  // The store only follows events while writable and settled (initial load done, no pending
+  // initialization); a load in flight is followed by one refresh instead.
+  function following() {
+    if (loading) {
+      resyncAfterLoad = true;
+      return false;
+    }
+    return status().canWrite && state.pendingInit === null;
+  }
+
+  // R5-I2 / D29 (Task 6 review: fork first, then the action; never return on 'drop' before it).
+  function dataEvents({ oldValue, newValue }) {
+    const c = LithiumRecords.classifyDataEvent(oldValue, newValue, {
+      cache: state.record, knownCids: new Set(state.record ? state.record.anc : []), ownCids,
+    });
+    const events = [];
+    if (c.fork) events.push(forkEvent(oldValue, newValue));
+    if (c.drop || c.source === 'self') return events; // D17: own writes are reported by their entry
+    if (state.pendingInit !== null) {
+      // Ruling F5: another page's write is the moment the pending initialization may succeed.
+      retryPendingInit().catch((err) => console.error('[Lithium] Pending initialization retry failed:', err));
+      return events;
+    }
+    if (!following()) return events;
+    if (c.action === 'accept') {
+      adoptRecord(newValue);
+      events.push({ type: 'data', source: 'other-page', cid: newValue.cid });
+    } else if (c.action === 'refresh') {
+      refresh().catch((err) => console.error('[Lithium] Refresh after a storage event failed:', err));
+    }
+    return events;
+  }
+
+  // D29: the overwritten value had a cid and the new write did not chain on it. Logged; an own
+  // overwritten cid is remembered for the verdict of a write whose grant was lost (§4.4).
+  function forkEvent(oldValue, newValue) {
+    const mine = oldValue.writer === PAGE_ID;
+    if (mine || ownCids.has(oldValue.cid)) forkedCids.add(oldValue.cid);
+    console.warn('[Lithium] Data fork: write', newValue.cid, 'overwrote', oldValue.cid, 'by', oldValue.writer, mine ? '(this page)' : '');
+    return { type: 'fork', cid: newValue.cid, overwrittenCid: oldValue.cid, overwrittenWriter: oldValue.writer, mine };
+  }
+
+  // Addendum m7 row: another page's quarantine record is taken in before the event; a read-only
+  // page takes nothing (its recovery load reads the record, review m3), nor does a pending one
+  // (its initialization reads it under the lock).
+  function quarantineEvents({ newValue }) {
+    if (!following()) return [];
+    return adoptQuarantineRead(parseQuarantine(newValue));
+  }
+
+  // After a load: follow what happened while it ran (a read-failed result recovers again).
+  function afterLoad() {
+    if (!resyncAfterLoad) return;
+    resyncAfterLoad = false;
+    resync();
+  }
+
+  function resync() {
+    if (loading) {
+      resyncAfterLoad = true;
+      return;
+    }
+    refresh().catch((err) => console.error('[Lithium] Store resync failed:', err));
+  }
+
+  // Re-reads lithium_data and lithium_quarantine and accepts the result (D9, D21); a data event
+  // with source 'refresh' when the fields on display changed. read-failed: a new load instead
+  // (recovery, spec §17 row 7); page-failed, unsupported-schema, lock-unavailable and a pending
+  // initialization: nothing (§17 row 28). Never rejects.
+  async function refresh() {
+    if (loading) await loading;
+    if (state.readOnlyReason === 'read-failed') {
+      await reload();
+      return;
+    }
+    if (!status().canWrite || state.pendingInit !== null) return;
+    try {
+      emitAll((await refreshRecords()).events);
+    } catch (err) {
+      console.warn('[Lithium] Refresh failed, keeping the current snapshot:', err);
+    }
   }
 
   // ---- v1 writes (stage 1; deleted in Task 11) -----------------------------------
@@ -1527,6 +1738,7 @@
     updateSync,
     readSyncView,
     isOwnCid,
+    refresh,
     saveFields,
     prefs,
     quarantine,

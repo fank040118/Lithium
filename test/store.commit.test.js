@@ -275,7 +275,8 @@ describe('the commit verdict after a lost grant (§4.4; Review Focus 2)', () => 
     const result = await store.commit(addItem('l2'));
     expect(result).toEqual({ status: 'ok', cid: stored().cid, rev: 4 });
     expect(store.snapshot().cid).toBe(result.cid);
-    expect(h.eventNames()).toEqual(['data:refresh', 'data:self']);
+    // One coherent event whose cid is the snapshot's (Task 8 hand-off, folded in Task 9).
+    expect(h.events).toEqual([{ type: 'data', source: 'self', kind: 'edit', cid: result.cid }]);
   });
 
   it('set resolved but cid missing from anc is write-unknown', async () => {
