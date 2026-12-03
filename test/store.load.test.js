@@ -338,6 +338,37 @@ describe('sp_ localStorage migration (§8.1)', () => {
     expect(cs._data.startpage_selected_engine).toBe('bing');
   });
 
+  // Ported from the removed app.js tests of readLegacyLocalStorage / removeLegacyLocalStorage /
+  // migrateLegacyLocalStorage (stage 1 Task 4: those helpers moved into store.js).
+  it('writes nothing when localStorage holds no sp_ keys', async () => {
+    boot({ startpage_items: [link()] });
+    await store.load();
+    expect(writes()).toBe(0);
+  });
+
+  it('migrates only the sp_ keys that are present (absent keys are omitted)', async () => {
+    localStorage.setItem('sp_startpage_items', JSON.stringify([link({ id: 'legacy' })]));
+    boot({ startpage_engines: [] });
+    await store.load();
+    expect(setSpy.mock.calls[0][0]).toEqual({ startpage_items: [link({ id: 'legacy' })] });
+    expect(localStorage.getItem('sp_startpage_items')).toBeNull();
+  });
+
+  it('an unavailable localStorage is a no-op for the migration and for the sp_ adapter', async () => {
+    const saved = globalThis.localStorage;
+    Object.defineProperty(globalThis, 'localStorage', { value: undefined, configurable: true, writable: true });
+    try {
+      boot({ startpage_items: [link()] });
+      expect((await store.load()).load).toBe('ok');
+      expect(writes()).toBe(0);
+      delete globalThis.chrome; // no extension storage either: nothing to read, nothing thrown
+      const status = await store.load();
+      expect(status.load).toBe('fresh');
+    } finally {
+      Object.defineProperty(globalThis, 'localStorage', { value: saved, configurable: true, writable: true });
+    }
+  });
+
   it('does not touch localStorage when there is no extension storage', async () => {
     localStorage.setItem('sp_startpage_items', JSON.stringify([link({ id: 'legacy' })]));
     boot();

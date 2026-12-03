@@ -65,30 +65,30 @@ describe('read-only firewall (current behavior)', () => {
     expect(world.storage.listenerErrors).toEqual([]);
   });
 
-  // 阶段 1 起删除：只读页不落地（§9 阶段 1、D11），防线只能靠重载页面解除
-  it('successful cloud landing lifts the firewall', async () => {
+  // 阶段 1 起按规格 §9 阶段 1 / D11 改变：只读页不解除；阶段 1 Task 5 进一步改为只读页不拉取、不落地
+  it('cloud landing does not lift read-only (stage 1, D11)', async () => {
     const world = S.newWorld();
     const doc = world.cloud.setDoc(S.UID, S.docFields(S.CLOUD_ITEMS));
-    // Older baseline and a clean local state: the startup pull lands the cloud document.
+    // Older baseline and a clean local state: the startup pull still lands the cloud document until Task 5.
     world.storage.seed(S.signedInSeed({ baselineTime: S.STALE_UPDATE_TIME }));
     world.storage.failNext('get', new Error('storage read failed'), { keys: ['startpage_items'] });
     const page = await world.openPage();
 
     expect(S.requestOps(world.cloud).filter(Boolean)).toEqual(['token', 'GET']);
-    expect(page.run('isStorageLoadFailed()')).toBe(false);
+    // The landing does not lift read-only: the hook and the store both still say so.
+    expect(page.run('isStorageLoadFailed()')).toBe(true);
+    expect(page.run('LithiumStore.status().readOnly')).toBe(true);
     const stored = world.storage.dump();
     expect(stored.startpage_items).toEqual(S.CLOUD_ITEMS);
     expect(stored._fb_cloud_update_time).toBe(doc.updateTime);
     expect(S.gridNames(page)).toEqual(['CloudBeta', 'CloudGamma']);
 
-    // Later edits persist and upload again.
+    // Later edits write nothing and upload nothing.
     page.run('setMainGridColumns(10, true)');
     await world.clock.advance(S.DEBOUNCE_MS + 100);
-    expect(world.storage.dump().startpage_grid_columns).toBe(10);
-    const patches = S.requestsOf(world.cloud, 'PATCH');
-    expect(patches).toHaveLength(1);
-    expect(world.cloud.getDoc(S.UID).fields.grid_columns).toBe(10);
-    expect(toastOf(page).textContent).toBe('');
+    expect(world.storage.dump().startpage_grid_columns).toBe(8);
+    expect(S.requestsOf(world.cloud, 'PATCH')).toHaveLength(0);
+    expect(world.cloud.getDoc(S.UID).fields.grid_columns).toBe(8);
     expect(page.errors).toEqual([]);
     expect(world.storage.listenerErrors).toEqual([]);
   });
