@@ -500,6 +500,15 @@ function clearDataGlobals() {
   mainGridColumns = DEFAULT_MAIN_GRID_COLUMNS;
 }
 
+// Page-side fail-closed (spec §17 row 28, review I1): the page could not adopt
+// the stored data, so the store goes read-only (page-failed) and the mirror is
+// emptied: nothing is written or synced from globals that do not hold the real
+// data. The caller re-renders when it needs to.
+function failPageClosed() {
+  LithiumStore.failClosed();
+  clearDataGlobals();
+}
+
 // The snapshot the mirror was last assigned from (identity), so a status event
 // that changed nothing is not re-rendered.
 let _appliedSnapshot = null;
@@ -551,8 +560,7 @@ function resyncFromStore({ force = false } = {}) {
     applySnapshot(snapshot);
   } catch (err) {
     console.error('[Lithium] Failed to apply the stored data, page is read-only:', err);
-    LithiumStore.failClosed();
-    clearDataGlobals();
+    failPageClosed();
     renderDataViews();
     return;
   }
@@ -2771,8 +2779,7 @@ async function init() {
     // written, fbInit skips its pull and the notice below explains the empty
     // page. No default fallback (spec 9 stage 1).
     console.error('[Lithium] Failed to load data:', err);
-    LithiumStore.failClosed();
-    clearDataGlobals();
+    failPageClosed();
   }
   // From here on the page follows the store's events (D9).
   LithiumStore.subscribe(handleStoreEvent);
