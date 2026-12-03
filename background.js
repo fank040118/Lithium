@@ -143,7 +143,7 @@ const LithiumLockBroker = (() => {
       const next = queues[lock].shift();
       if (!next) {
         // Free with nobody waiting (after a release, or after a revocation's Q, R5-m1).
-        if (lock === 'data' && leaseStored) persist(null);
+        if (lock === 'data' && leaseStored) clearLease();
         return;
       }
       const grant = {
@@ -218,12 +218,23 @@ const LithiumLockBroker = (() => {
     }
 
     // Writes { instanceId, dataLease } and resolves true once it is stored, false if the write
-    // failed or the broker is unavailable (the retry loop then writes currentLease).
+    // failed or the broker is unavailable (the retry loop then writes currentLease). A lease counts
+    // as stored from the moment its write is issued; it counts as cleared only once a clear lands.
     function persist(dataLease) {
       currentLease = dataLease;
-      leaseStored = dataLease !== null;
+      if (dataLease !== null) leaseStored = true;
       if (unavailable) return Promise.resolve(false);
       return writeState(dataLease);
+    }
+
+    // A failed clear below the failure limit is retried through pump after a backoff (R5-m1: the
+    // next cold start should not wait); while unavailable the retry loop writes it.
+    function clearLease() {
+      persist(null).then((ok) => {
+        if (ok || unavailable || currentLease !== null) return;
+        holdOff('data', now() + backoffMs(sessionFailures - 1));
+        pump('data');
+      });
     }
 
     function writeState(dataLease) {
@@ -237,6 +248,7 @@ const LithiumLockBroker = (() => {
           return false;
         }
         sessionFailures = 0;
+        if (dataLease === null && currentLease === null) leaseStored = false;
         if (unavailable) leaveUnavailable();
         return true;
       });
@@ -417,6 +429,8 @@ const LithiumLockBroker = (() => {
           sendAck(conn, msg.hbId);
           return;
         }
+        // The listing above still extended the backend's own expiry: holding the lock longer than
+        // the page (which gets no ack and lapses on its own) is the conservative side.
         if (unavailable) {
           say('ack withheld, lock state cannot be persisted', msg.hbId);
           return;
@@ -480,8 +494,11 @@ const LithiumLockBroker = (() => {
         endGrant(grant);
         pump(grant.lock);
       }
-      // Disconnected again while its unsettled write is awaited: released at disconnect + Q.
-      if (endUnsettledWait(conn)) {
+      // Disconnected again while its unsettled write is awaited: released at disconnect + Q. A
+      // report still waiting for the start read counts too: its write may still be in flight.
+      const before = unsettledBeforeRead.length;
+      unsettledBeforeRead = unsettledBeforeRead.filter((early) => early.conn !== conn);
+      if (endUnsettledWait(conn) || unsettledBeforeRead.length !== before) {
         holdOff('data', now() + Q_MS);
         pump('data');
       }
@@ -507,10 +524,18 @@ const LithiumLockBroker = (() => {
       return v !== null && typeof v === 'object' && isId(v.grantId) && Number.isFinite(v.expiresAtWall);
     }
 
+    // Only the broker writes this key, so anything but a plain object with an own dataLease is
+    // malformed.
+    function isLockState(v) {
+      return v !== null && typeof v === 'object' && !Array.isArray(v) && Object.hasOwn(v, 'dataLease');
+    }
+
     // Spec 4.4 新实例启动: nothing is granted before the read. A lease of the previous instance
     // holds BOTH locks until expiresAtWall + Q: the previous sync holder can only have a write in
-    // flight while it also held the data lock (review #2 I2). If the state cannot be read (R-T4a)
-    // or is malformed, a lease may exist and run until now + L at most: wait L + Q.
+    // flight while it also held the data lock (review #2 I2). A lease is written at a wall time no
+    // later than this read and runs L from then, so no real lease outlasts now + L: the wait is
+    // capped at L + Q, which keeps a wall clock set back from blocking saves (ruling R-T4b). If the
+    // state cannot be read (R-T4a) or is malformed, wait that cap.
     function start() {
       if (!started) {
         started = (async () => {
@@ -518,11 +543,11 @@ const LithiumLockBroker = (() => {
           try {
             const got = await session.get(STATE_KEY);
             const state = got ? got[STATE_KEY] ?? null : null;
-            if (state !== null && typeof state !== 'object') throw new Error('malformed lock state');
-            const lease = state === null ? null : state.dataLease ?? null;
+            if (state !== null && !isLockState(state)) throw new Error('malformed lock state');
+            const lease = state === null ? null : state.dataLease;
             if (lease !== null && !isLease(lease)) throw new Error('malformed dataLease');
             previousLease = lease;
-            if (lease !== null) waitMs = lease.expiresAtWall + Q_MS - wallNow();
+            if (lease !== null) waitMs = Math.min(lease.expiresAtWall + Q_MS - wallNow(), L_MS + Q_MS);
           } catch (err) {
             say('reading lock state failed, waiting L + Q', err && err.message);
             previousLease = UNKNOWN;

@@ -100,6 +100,40 @@ describe('background lock broker: dataLease persistence', () => {
     expect(lockState().dataLease.grantId).toBe(a.grantFor('a1').grantId);
   });
 
+  it('a grant write that is the limit-th consecutive failure denies the request as unavailable', async () => {
+    startWorld();
+    const { RECONNECT_BACKOFF_MS, SESSION_FAIL_LIMIT } = params();
+    expect(SESSION_FAIL_LIMIT).toBe(3);
+    const a = await hello('page-a');
+    world.session.failWrites();
+    const t0 = world.clock.now();
+    await request(a, 'a1', 'data', 'ha');
+    const deniedAt = t0 + RECONNECT_BACKOFF_MS[0] + RECONNECT_BACKOFF_MS[1];
+    await advanceTo(deniedAt - 1);
+    expect(a.denyFor('a1')).toBeNull();
+    await advanceTo(deniedAt);
+    expect(a.denyFor('a1')).toMatchObject({ reason: 'unavailable', at: deniedAt });
+    expect(a.grantFor('a1')).toBeNull();
+    expect(debugState().unavailable).toBe(true);
+  });
+
+  it('a failed clear of the lease is retried after a backoff', async () => {
+    startWorld();
+    const { RECONNECT_BACKOFF_MS } = params();
+    const a = await hello('page-a');
+    await request(a, 'a1', 'data', 'ha');
+    const { grantId } = a.grantFor('a1');
+    world.session.failWrites(1);
+    const t0 = world.clock.now();
+    a.send('release', { grantId });
+    await world.clock.flush();
+    expect(lockState().dataLease.grantId).toBe(grantId);
+    await advanceTo(t0 + RECONNECT_BACKOFF_MS[0] - 1);
+    expect(lockState().dataLease).not.toBeNull();
+    await advanceTo(t0 + RECONNECT_BACKOFF_MS[0]);
+    expect(lockState().dataLease).toBeNull();
+  });
+
   it('ack carrying a data grant is sent only after expiresAtWall moves to now + L', async () => {
     startWorld();
     const { L_MS } = params();
@@ -147,7 +181,7 @@ describe('background lock broker: dataLease persistence', () => {
       session: { get: async () => ({}), set: async (items) => { sets.push(items); } },
       now: () => 0,
       wallNow: () => 1000,
-      setTimeout: () => 0,
+      setTimeout: () => 0, // broker timers are intentionally inert: only the ack batching is under test
       clearTimeout: () => {},
       params: params(),
     });
@@ -324,6 +358,40 @@ describe('background lock broker: restart', () => {
     expect(b.grantFor('b1').at).toBe(at);
   });
 
+  it('restart wait is capped at L + Q when the wall clock was set back (R-T4b)', async () => {
+    let startAt = 0;
+    startWorld({ before: (w) => { startAt = w.clock.now(); seedLease(w, 10 * 20000); } });
+    const { L_MS, Q_MS } = params();
+    const a = await hello('page-a');
+    const c = await hello('page-c');
+    await request(a, 'a1', 'data', 'ha');
+    await request(c, 'c1', 'sync', 'hc');
+    await advanceTo(startAt + L_MS + Q_MS - 1);
+    expect(a.grantFor('a1')).toBeNull();
+    expect(c.grantFor('c1')).toBeNull();
+    await advanceTo(startAt + L_MS + Q_MS);
+    expect(a.grantFor('a1').at).toBe(startAt + L_MS + Q_MS);
+    expect(c.grantFor('c1').at).toBe(startAt + L_MS + Q_MS);
+  });
+
+  it.each([
+    ['an array', []],
+    ['an object without dataLease', {}],
+    ['a string', 'x'],
+    ['a dataLease without expiresAtWall', { instanceId: 'old-instance', dataLease: { grantId: 'g' } }],
+  ])('malformed lock state (%s) waits L + Q', async (_label, state) => {
+    let startAt = 0;
+    startWorld({ before: (w) => { startAt = w.clock.now(); w.session.seed({ lithium_lock_state: state }); } });
+    const { L_MS, Q_MS } = params();
+    const a = await hello('page-a');
+    await request(a, 'a1', 'data', 'ha');
+    expect(logged('malformed')).toBe(true);
+    await advanceTo(startAt + L_MS + Q_MS - 1);
+    expect(a.grantFor('a1')).toBeNull();
+    await advanceTo(startAt + L_MS + Q_MS);
+    expect(a.grantFor('a1').at).toBe(startAt + L_MS + Q_MS);
+  });
+
   it('restart with an unexpired dataLease withholds the sync lock until expiresAtWall + Q', async () => {
     let startAt = 0;
     startWorld({ before: (w) => { startAt = w.clock.now(); seedLease(w, 10000); } });
@@ -427,17 +495,17 @@ describe('background lock broker: restart', () => {
 
 describe('background lock broker: unsettled reports across a restart', () => {
   // A holds the data lock of the old instance (lease persisted at t0 + L); the background dies at
-  // t0 + 15000 and A reconnects at once reporting its write still in flight. The hello reaches the
-  // new instance before its read of lithium_lock_state has finished.
-  async function restartScenario(grantIdOf) {
+  // t0 + killAfter and A reconnects at once reporting its write still in flight. The hello reaches
+  // the new instance before its read of lithium_lock_state has finished (it takes readMs).
+  async function restartScenario(grantIdOf, { killAfter = 15000, readMs = 200 } = {}) {
     startWorld();
     const a = await hello('page-a');
     await request(a, 'a1', 'data', 'ha');
     const grantA = a.grantFor('a1');
     const t0 = grantA.at;
-    await advanceTo(t0 + 15000);
+    await advanceTo(t0 + killAfter);
     world.killBackground();
-    world.session.delayNext('get', { commitMs: 200 });
+    world.session.delayNext('get', { commitMs: readMs });
     world.startBackground();
     const helloAt = world.clock.now();
     const a2 = openPort('page-a');
@@ -463,6 +531,65 @@ describe('background lock broker: unsettled reports across a restart', () => {
     a2.send('settled');
     await world.clock.flush();
     expect(b.grantFor('b1').at).toBe(settledAt);
+  });
+
+  it('the U cap of a report received before the start read counts from the hello', async () => {
+    const { b, t0, helloAt } = await restartScenario((g) => g.grantId, { readMs: 5000 });
+    const { L_MS, Q_MS, U_MS } = params();
+    expect(helloAt + U_MS).toBeGreaterThan(t0 + L_MS + Q_MS);
+    await advanceTo(helloAt + U_MS - 1);
+    expect(b.grantFor('b1')).toBeNull();
+    await advanceTo(helloAt + U_MS);
+    expect(b.grantFor('b1').at).toBe(helloAt + U_MS);
+  });
+
+  it('a page disconnecting before the start read still holds the data lock until disconnect + Q', async () => {
+    // Killed 1s before the lease ends and the read takes 5s, so the lease wait (t0 + L + Q) is over
+    // before the read finishes; only the reporting page's disconnect + Q holds B back.
+    const { a2, b, t0 } = await restartScenario((g) => g.grantId, { killAfter: 19000, readMs: 5000 });
+    const { L_MS, Q_MS } = params();
+    const disconnectAt = t0 + 22000;
+    await advanceTo(disconnectAt);
+    a2.port.disconnect();
+    await world.clock.flush();
+    expect(disconnectAt + Q_MS).toBeGreaterThan(t0 + 19000 + 5000);
+    expect(disconnectAt + Q_MS).toBeGreaterThan(t0 + L_MS + Q_MS);
+    await advanceTo(disconnectAt + Q_MS - 1);
+    expect(b.grantFor('b1')).toBeNull();
+    await advanceTo(disconnectAt + Q_MS);
+    expect(b.grantFor('b1').at).toBe(disconnectAt + Q_MS);
+  });
+
+  it('unsettled for an old-instance grant after this instance granted data is only logged', async () => {
+    startWorld();
+    const b = await hello('page-b');
+    const c = await hello('page-c');
+    await request(b, 'b1', 'data', 'hb');
+    const grantB = b.grantFor('b1');
+    expect(grantB).not.toBeNull();
+    await hello('page-a', { unsettledGrant: { instanceId: 'old-instance', grantId: 'old-instance:7' } });
+    expect(logged('unsettled report after the data lock was regranted')).toBe(true);
+    await request(c, 'c1', 'data', 'hc');
+    const at = world.clock.now();
+    b.send('release', { grantId: grantB.grantId });
+    await world.clock.flush();
+    expect(c.grantFor('c1').at).toBe(at);
+  });
+
+  it('unsettled for an old-instance grant waits up to U when the start read failed', async () => {
+    let startAt = 0;
+    startWorld({ before: (w) => { startAt = w.clock.now(); w.session.failNext('get'); } });
+    const { L_MS, Q_MS, U_MS } = params();
+    await advanceTo(startAt + 10000);
+    const helloAt = world.clock.now();
+    await hello('page-a', { unsettledGrant: { instanceId: 'old-instance', grantId: 'old-instance:7' } });
+    const b = await hello('page-b');
+    await request(b, 'b1', 'data', 'hb');
+    expect(helloAt + U_MS).toBeGreaterThan(startAt + L_MS + Q_MS);
+    await advanceTo(helloAt + U_MS - 1);
+    expect(b.grantFor('b1')).toBeNull();
+    await advanceTo(helloAt + U_MS);
+    expect(b.grantFor('b1').at).toBe(helloAt + U_MS);
   });
 
   it('unsettled for another grant of the old instance is only logged', async () => {
