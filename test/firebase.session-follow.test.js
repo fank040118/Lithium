@@ -309,6 +309,64 @@ describe('following another page (D9)', () => {
   });
 });
 
+// Final review I1: the switch decision follows the stored baseline account, not only this page's
+// memory of it. A follower page can miss the stored baseUid (hidden, its sync event skipped for an
+// Absent baseline or a quarantine); its own later sign-in to another account must still ask.
+describe('the switch decision after a missed baseline account (final review I1, world)', () => {
+  afterEach(() => S.assertWorldsClean());
+
+  const ACCOUNTS = {
+    'x@example.com': { password: 'pw', uid: 'uid-x' },
+    'y@example.com': { password: 'pw', uid: 'uid-y' },
+  };
+
+  it('a hidden follower that missed the stored baseUid gets the switch dialog on its own sign-in', async () => {
+    const world = S.newWorld({ accounts: ACCOUNTS });
+    // A device that never signed in, with local edits.
+    world.storage.seed(seedStoreRecords(S.docFields(S.LOCAL_ITEMS), { dirty: true }));
+    const p = await world.openPage();
+    const q = await world.openPage();
+    p.hide();
+    // uid-x's cloud is empty and Q's import never reaches it: the stored view names uid-x with an
+    // Absent baseline and no synced cid, which P's sync event does not adopt.
+    world.cloud.failNext({ op: 'PATCH', kind: 'network' });
+
+    await S.signInThroughForm(world, q, 'x@example.com');
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    expect(stored(world)._fb_sync_baseline_uid).toBe('uid-x');
+    expect(world.cloud.getDoc('uid-x')).toBeFalsy();
+    expect(patches(world)).toHaveLength(1); // the one failed import: no failure is left queued
+    expect(p.run('fbGetEmail()')).toBe('x@example.com');
+    expect(p.run('_baselineUid')).toBeNull(); // the missed baseline account
+
+    await logout(world, q);
+    expect(p.run('fbIsSignedIn()')).toBe(false);
+
+    p.show();
+    await S.signInThroughForm(world, p, 'y@example.com');
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+
+    expect(json(p, 'fbGetSyncConflict()')).toMatchObject({ isAccountSwitch: true, cloudState: 'not-found' });
+    expect(dialogOpen(p)).toBe(true);
+    expect(world.cloud.getDoc('uid-y')).toBeFalsy();
+    expect(patches(world).filter((r) => r.url.includes('uid-y'))).toHaveLength(0);
+  });
+
+  it('a device that never signed in still uploads its local data on its first sign-in', async () => {
+    const world = S.newWorld({ accounts: ACCOUNTS });
+    world.storage.seed(seedStoreRecords(S.docFields(S.LOCAL_ITEMS), { dirty: true }));
+    const page = await world.openPage();
+
+    await S.signInThroughForm(world, page, 'x@example.com');
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+
+    expect(page.run('fbGetSyncConflict()')).toBeNull();
+    expect(patches(world)).toHaveLength(1);
+    expect(world.cloud.getDoc('uid-x').fields.items).toEqual(S.docFields(S.LOCAL_ITEMS).items);
+    expect(stored(world)._fb_sync_baseline_uid).toBe('uid-x');
+  });
+});
+
 // R4-7 (addendum B 0.9, A2-6): the resolved-switch rule needs the view read under this page's
 // stored session; a view written under another session (this page has not followed it yet) is
 // not adopted and does not clear the switch conflict.

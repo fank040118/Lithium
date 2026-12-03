@@ -186,6 +186,12 @@ async function _adoptSignIn(d, email, emailVerified) {
     _uid = d.localId;
     _email = email;
     _emailVerified = emailVerified;
+    // Final review I1: the sync view as the auth write left it (same set, under the lock), so
+    // the switch decision (_needsSwitchPull) holds the stored baseline account, not a memory a
+    // follower may have missed (a skipped sync event: Absent baseline, quarantine). An unread
+    // view leaves the page not ready: the pull waits for the retry's read (m16).
+    _syncViewReady = false;
+    await _ensureSyncViewReady();
     return;
   }
   if (r.status === 'session-changed') {
