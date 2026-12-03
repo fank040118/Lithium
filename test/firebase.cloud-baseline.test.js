@@ -14,6 +14,7 @@ import {
   TEST_UID,
 } from './helpers/setupSignedInFirebase.js';
 import { canonLink } from './helpers/canonicalItems.js';
+import { installGlobalsStore } from './helpers/globalsStore.js';
 
 // Spec §3.1 / §4 / §9: the cloud baseline is the raw updateTime string
 // (Known / Absent / Unknown), persisted together with the millisecond key in
@@ -72,6 +73,7 @@ afterEach(() => {
   delete globalThis.render;
   delete globalThis.getSelectedEngine;
   delete globalThis.onSyncConflict;
+  delete globalThis.LithiumStore;
   document.body.innerHTML = '';
 });
 
@@ -116,30 +118,34 @@ describe('updateTime parsing', () => {
   });
 });
 
-describe('_baselineFromStorage', () => {
-  it('maps every persisted combination to the right baseline (I1 load check)', () => {
+// Stage 2 Task 14: firebase.js reads the baseline only through the store's sync view
+// (LithiumStore.readSyncView); the I1 load check lives in the store's mapping (ruling F9).
+describe('baseline load through the store\'s sync view (I1 load check)', () => {
+  const KNOWN_MS = Date.parse('2024-06-02T00:00:00Z');
+  const cases = [
+    ['absent, ms 0', 'absent', 0, { baseline: { kind: 'absent' }, lastCloudTs: 0 }],
+    ['absent, no ms', 'absent', undefined, { baseline: { kind: 'absent' }, lastCloudTs: 0 }],
+    ['absent, ms set', 'absent', 123, { baseline: { kind: 'unknown' }, lastCloudTs: 0 }],
+    ['known', CLOUD_TS, KNOWN_MS, { baseline: { kind: 'known', raw: CLOUD_TS, ns: 1717286400000000000n }, lastCloudTs: KNOWN_MS }],
+    // Raw and ms disagree (downgrade, or an old tab wrote only the ms key): Unknown.
+    ['raw and ms disagree', CLOUD_TS, KNOWN_MS + 1, { baseline: { kind: 'unknown' }, lastCloudTs: 0 }],
+    ['garbage raw', 'garbage', KNOWN_MS, { baseline: { kind: 'unknown' }, lastCloudTs: 0 }],
+    // The pre-1.0.5 ms-only state is Unknown, its ms not shown (ruling F9).
+    ['ms only (migration state)', undefined, KNOWN_MS, { baseline: { kind: 'unknown' }, lastCloudTs: 0 }],
+    ['neither key', undefined, undefined, { baseline: { kind: 'unknown' }, lastCloudTs: 0 }],
+  ];
+
+  it.each(cases)('%s', async (_name, raw, ms, expected) => {
     const fb = loadFirebaseModule();
-    const knownMs = Date.parse('2024-06-02T00:00:00Z');
-    expect(fb._baselineFromStorage('absent', 0))
-      .toEqual({ baseline: { kind: 'absent' }, lastCloudTs: 0 });
-    expect(fb._baselineFromStorage('absent', undefined))
-      .toEqual({ baseline: { kind: 'absent' }, lastCloudTs: 0 });
-    expect(fb._baselineFromStorage('absent', 123))
-      .toEqual({ baseline: { kind: 'unknown' }, lastCloudTs: 0 });
-    expect(fb._baselineFromStorage(CLOUD_TS, knownMs)).toEqual({
-      baseline: { kind: 'known', raw: CLOUD_TS, ns: 1717286400000000000n },
-      lastCloudTs: knownMs,
-    });
-    // Raw and ms disagree (downgrade, or an old tab wrote only the ms key):
-    // Unknown, and the ms value must not be reused as a migration state.
-    expect(fb._baselineFromStorage(CLOUD_TS, knownMs + 1))
-      .toEqual({ baseline: { kind: 'unknown' }, lastCloudTs: 0 });
-    expect(fb._baselineFromStorage('garbage', knownMs))
-      .toEqual({ baseline: { kind: 'unknown' }, lastCloudTs: 0 });
-    expect(fb._baselineFromStorage(undefined, knownMs))
-      .toEqual({ baseline: { kind: 'unknown' }, lastCloudTs: knownMs });
-    expect(fb._baselineFromStorage(undefined, undefined))
-      .toEqual({ baseline: { kind: 'unknown' }, lastCloudTs: 0 });
+    const seed = {};
+    if (raw !== undefined) seed[RAW_KEY] = raw;
+    if (ms !== undefined) seed[MS_KEY] = ms;
+    globalThis.chrome = createMockChromeStorage(seed);
+    installGlobalsStore();
+
+    await fb._loadCloudBaseline();
+
+    expect(fb._getCloudBaseline()).toEqual(expected);
   });
 });
 
@@ -163,18 +169,22 @@ describe('baseline adoption / _clearAuth storage writes (I1)', () => {
     });
   });
 
-  it('_clearAuth removes both baseline keys in the same remove call', async () => {
+  // Stage 2 Task 14 (spec §17 row 10): sign-out makes the stored baseline Unknown through
+  // updateSync (one set flagging lithium_sync_transit.baselineInvalid); the keys stay.
+  it('_clearAuth marks the stored baseline Unknown in one sync view write', async () => {
     const fb = loadFirebaseModule();
     const { storage } = await setupSignedInFirebase(fb);
+    const setSpy = vi.spyOn(storage.storage.local, 'set');
     const removeSpy = vi.spyOn(storage.storage.local, 'remove');
 
     await fb._clearAuth();
 
-    const call = removeSpy.mock.calls.find((c) => c[0].includes(RAW_KEY));
-    expect(call).toBeDefined();
-    expect(call[0]).toContain(MS_KEY);
-    expect(storage._data).not.toHaveProperty(RAW_KEY);
-    expect(storage._data).not.toHaveProperty(MS_KEY);
+    expect(removeSpy.mock.calls.some(([keys]) => keys.includes(RAW_KEY) || keys.includes(MS_KEY))).toBe(false);
+    const baselineSets = setSpy.mock.calls.map(([v]) => v).filter((v) => RAW_KEY in v || 'lithium_sync_transit' in v);
+    expect(baselineSets).toHaveLength(1);
+    expect(baselineSets[0].lithium_sync_transit).toMatchObject({ baselineInvalid: true });
+    expect(storage._data[RAW_KEY]).toBe(SEED_UPDATE_TIME);
+    expect((await globalThis.LithiumStore.readSyncView()).view.baseline).toEqual({ kind: 'unknown' });
     expect(fb._getCloudBaseline()).toEqual({ baseline: { kind: 'unknown' }, lastCloudTs: 0 });
   });
 });
@@ -433,6 +443,7 @@ describe('fbInit', () => {
     mountAuthDom();
     installFbInitEventTracking();
     globalThis.chrome = createMockChromeStorage({ [RAW_KEY]: CLOUD_TS, [MS_KEY]: CLOUD_MS });
+    installGlobalsStore();
     globalThis._loadAuth = vi.fn(async () => {});
     globalThis._updateSyncUI = vi.fn();
     globalThis._bindSyncActionButtons = vi.fn();

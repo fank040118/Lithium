@@ -231,7 +231,7 @@ describe('syncToCloud', () => {
 
       // 本机当前状态基于已登录的 A 账号
       storage._data._fb_sync_baseline_uid = uid;
-      await fb._loadAuth();
+      await fb._loadCloudBaseline();
 
       globalThis.items = [{ id: 'A-secret-leftover' }];
       fb.scheduleSyncToCloud();          // 编辑 1 → U1
@@ -247,8 +247,8 @@ describe('syncToCloud', () => {
 
       // 迟到的响应不得覆写切换信号与云端时间戳
       expect(storage._data._fb_sync_baseline_uid).toBe(uid);
-      expect(storage._data._fb_cloud_sync_ts).toBeUndefined();
-      expect(storage._data._fb_cloud_update_time).toBeUndefined();
+      // Stage 2 Task 14 (spec §17 row 10): the sign-out left the stored baseline Unknown.
+      expect((await globalThis.LithiumStore.readSyncView()).view.baseline).toEqual({ kind: 'unknown' });
 
       // 下一次登录仍能识别账号切换并强制拉取 B 的云端快照
       await fb.fbSignIn('b@example.com', 'password123');
@@ -262,8 +262,8 @@ describe('syncToCloud', () => {
       expect(patches.filter((p) => p.url.includes('account-b'))).toEqual([]);
       // 迟到的 U1 簿记未落：切号基线仍指向 A，云端时间戳仍缺席
       expect(storage._data._fb_sync_baseline_uid).toBe(uid);
-      expect(storage._data._fb_cloud_sync_ts).toBeUndefined();
-      expect(storage._data._fb_cloud_update_time).toBeUndefined();
+      // Stage 2 Task 14 (spec §17 row 10): the sign-out left the stored baseline Unknown.
+      expect((await globalThis.LithiumStore.readSyncView()).view.baseline).toEqual({ kind: 'unknown' });
 
       // resolve tail：选「用云端」落地 B 快照、baseline 跟进到 B、零 PATCH 进 B
       await fb.fbResolveSyncConflict('cloud');

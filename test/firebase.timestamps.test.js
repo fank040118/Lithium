@@ -3,43 +3,6 @@ import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { installGlobalsStore } from './helpers/globalsStore.js';
 
-describe('_normalizeTs', () => {
-  it('returns the number for a positive finite value', () => {
-    const fb = loadFirebaseModule();
-    expect(fb._normalizeTs(500)).toBe(500);
-  });
-
-  it('returns 0 for zero', () => {
-    const fb = loadFirebaseModule();
-    expect(fb._normalizeTs(0)).toBe(0);
-  });
-
-  it('returns 0 for a negative value', () => {
-    const fb = loadFirebaseModule();
-    expect(fb._normalizeTs(-1)).toBe(0);
-  });
-
-  it('returns 0 for NaN', () => {
-    const fb = loadFirebaseModule();
-    expect(fb._normalizeTs(NaN)).toBe(0);
-  });
-
-  it('returns 0 for Infinity', () => {
-    const fb = loadFirebaseModule();
-    expect(fb._normalizeTs(Infinity)).toBe(0);
-  });
-
-  it('coerces numeric strings', () => {
-    const fb = loadFirebaseModule();
-    expect(fb._normalizeTs('123')).toBe(123);
-  });
-
-  it('returns 0 for undefined', () => {
-    const fb = loadFirebaseModule();
-    expect(fb._normalizeTs(undefined)).toBe(0);
-  });
-});
-
 describe('_rfc3339ToMs', () => {
   it('parses a full RFC3339 timestamp with nanosecond precision', () => {
     const fb = loadFirebaseModule();

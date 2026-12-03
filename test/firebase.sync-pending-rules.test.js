@@ -306,7 +306,7 @@ describe('choose-local as an executor task', () => {
     const net = network();
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: net.routes });
     storage._data._fb_sync_baseline_uid = 'account-a';
-    await fb._loadAuth();
+    await fb._loadCloudBaseline();
     await seedDirty(fb, storage);
     net.get = getDoc(cloudDoc(fb, CLOUD_ITEMS, CLOUD_V1));
     await fb._pullAfterSignIn({ trigger: 'sign-in' });

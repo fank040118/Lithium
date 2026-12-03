@@ -5,30 +5,33 @@ import { seedStoreRecords } from '../helpers/seedStoreRecords.js';
 // Characterization of the session chain as of stage 0 (spec §10.2): sign-out, account switch and the
 // cross-tab sign-out gap (K4).
 
-const AUTH_AND_BASELINE_KEYS = [
-  '_fb_refresh', '_fb_uid', '_fb_email_verified', '_fb_email', '_fb_cloud_update_time', '_fb_cloud_sync_ts',
-];
+const AUTH_KEYS = ['_fb_refresh', '_fb_uid', '_fb_email_verified', '_fb_email'];
+const BASELINE_KEYS = ['_fb_cloud_update_time', '_fb_cloud_sync_ts'];
 
 describe('session chain (current behavior)', () => {
   afterEach(() => S.assertWorldsClean());
 
   // 阶段 3a 起按规格 §8.2 改变：认证键并入 lithium_auth（D8 的 sessionId CAS），登出时基线失效随认证记录一并处理；阶段 3b 起按规格 §4.6：基线与 _fb_sync_baseline_uid 并入同步记录（baseUid）
-  it('sign-out removes auth and baseline keys but keeps baseline uid and rev keys', async () => {
+  it('sign-out removes auth keys, flags the baseline invalid, keeps baseline uid and synced cid', async () => {
     const world = S.newWorld();
     const doc = world.cloud.setDoc(S.UID, S.docFields(S.LOCAL_ITEMS));
     world.storage.seed(S.signedInSeed({ baselineTime: doc.updateTime, editRev: 3, syncedRev: 3 }));
     const page = await world.openPage();
     const before = world.storage.dump();
-    for (const key of AUTH_AND_BASELINE_KEYS) expect(before).toHaveProperty(key);
+    for (const key of [...AUTH_KEYS, ...BASELINE_KEYS]) expect(before).toHaveProperty(key);
 
     page.document.getElementById('sync-logout-btn').click();
     await world.clock.flush();
 
     const after = world.storage.dump();
-    for (const key of AUTH_AND_BASELINE_KEYS) expect(after).not.toHaveProperty(key);
+    for (const key of AUTH_KEYS) expect(after).not.toHaveProperty(key);
+    // 阶段 2 Task 14 起按规格 §17 第 10 条改变（复审 #2 m10）：基线经 LithiumStore.updateSync 置为 Unknown，
+    // 两个基线键保留不删，由 lithium_sync_transit.baselineInvalid 标记失效。
+    for (const key of BASELINE_KEYS) expect(after[key]).toBe(before[key]);
+    expect(after.lithium_sync_transit.baselineInvalid).toBe(true);
     expect(after._fb_sync_baseline_uid).toBe(S.UID);
     // Stage 2 Task 13: the synced cid survives sign-out with the record (the rev keys are migration-only).
-    expect(after.lithium_sync_transit).toEqual(before.lithium_sync_transit);
+    expect(after.lithium_sync_transit.syncedCid).toBe(before.lithium_sync_transit.syncedCid);
     expect(after.lithium_sync_transit.syncedCid).toBe(after.lithium_data.cid);
     // The data itself is untouched by signing out.
     expect(S.storedFields(after).items).toEqual(S.LOCAL_ITEMS);

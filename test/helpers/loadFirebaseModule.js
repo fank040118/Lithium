@@ -13,7 +13,6 @@ const RECORDS_SRC = readFileSync(path.join(__dirname, '../../store-records.js'),
 const MIGRATE_SRC = readFileSync(path.join(__dirname, '../../store-migrate.js'), 'utf8');
 
 const EXPORTED_NAMES = [
-  '_normalizeTs',
   '_countSyncItems',
   '_rfc3339ToMs',
   '_isDirty',
@@ -23,7 +22,6 @@ const EXPORTED_NAMES = [
   '_parseUpdateTimeNs',
   '_updateTimeToMs',
   '_sameUpdateTime',
-  '_baselineFromStorage',
   '_knownBaseline',
   '_loadCloudBaseline',
   '_getCloudBaseline',
@@ -39,6 +37,7 @@ const EXPORTED_NAMES = [
   '_pushCore',
   '_runPullTask',
   '_decideUploadStorage',
+  '_readSyncStorage',
   '_buildSyncSnapshot',
   '_cloudSnapshotFromFields',
   '_canonicalJson',

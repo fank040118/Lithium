@@ -742,7 +742,8 @@ describe('real sign-out from the conflict dialog', () => {
     expect(globalThis.items).toBe(localItems);
     expect(globalThis.items).toEqual([{ id: 'local-only' }]);
     expect(globalThis.LithiumStore.snapshot().cid).toBe(before.cid);
-    expect(storage._data.lithium_sync_transit).toEqual(before.synced);
+    // The synced cid survives sign-out; the stored baseline goes Unknown (stage 2 Task 14, spec §17 row 10).
+    expect(storage._data.lithium_sync_transit).toEqual({ ...before.synced, baselineInvalid: true });
   });
 });
 

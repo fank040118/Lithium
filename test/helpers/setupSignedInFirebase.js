@@ -89,6 +89,9 @@ export async function setupSignedInFirebase(fb, { extraRoutes = [], baseline = S
     _fb_uid: TEST_UID,
     _fb_email_verified: true,
     _fb_email: 'user@example.com',
+    // The baseline account of a signed-in install: the stage-2 migration seeds it from _fb_uid
+    // (review I7); _loadAuth no longer does (stage 2 Task 14).
+    _fb_sync_baseline_uid: TEST_UID,
     ...baselineSeed(baseline),
   });
   globalThis.chrome = storage;

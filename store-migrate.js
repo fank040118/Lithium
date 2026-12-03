@@ -61,7 +61,7 @@
     return !!v && typeof v === 'object' && !Array.isArray(v);
   }
 
-  // firebase.js _normalizeTs: a finite positive number, else 0.
+  // v1 firebase.js _normalizeTs (removed in stage 2 Task 14): a finite positive number, else 0.
   function toTs(value) {
     const ts = Number(value);
     return Number.isFinite(ts) && ts > 0 ? ts : 0;
@@ -194,8 +194,9 @@
     return BigInt(secondsMs) * 1000000n + BigInt((m[2] || '').padEnd(9, '0'));
   }
 
-  // firebase.js _baselineFromStorage with its I1 check: 'known' | 'absent' | 'unknown', the ms
-  // value v1 kept as lastCloudTs, and whether this is the ms-only migration state.
+  // The I1 check of v1 firebase.js _baselineFromStorage (removed in stage 2 Task 14; this is now
+  // the only one): 'known' | 'absent' | 'unknown', the ms value v1 kept as lastCloudTs, and
+  // whether this is the ms-only migration state.
   function v1Baseline(rawVal, msVal) {
     const ms = toTs(msVal);
     if (rawVal === CLOUD_ABSENT) return ms === 0 ? { kind: 'absent', ms: 0, msOnly: false } : { kind: 'unknown', ms: 0, msOnly: false };

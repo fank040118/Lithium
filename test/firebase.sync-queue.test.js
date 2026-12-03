@@ -365,8 +365,8 @@ describe('serial sync queue', () => {
     await expect(upload).rejects.toMatchObject({ code: 'auth' });
     await expect(queued).resolves.toBe(false);
     expect(fb.fbIsSignedIn()).toBe(false);
-    expect(storage._data._fb_cloud_sync_ts).toBeUndefined();
-    expect(storage._data._fb_cloud_update_time).toBeUndefined();
+    // Stage 2 Task 14 (spec §17 row 10): the sign-out made the stored baseline Unknown; nothing revived it.
+    expect((await globalThis.LithiumStore.readSyncView()).view.baseline).toEqual({ kind: 'unknown' });
     expect(count(log, 'GET')).toBe(0);
 
     await fb.fbSignIn('user@example.com', 'pw');

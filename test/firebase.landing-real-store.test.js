@@ -10,7 +10,7 @@ import { createInProcessLockClient } from './helpers/inProcessLockClient.js';
 
 // firebase.js's landing against the REAL store (stage 2 Task 11a review, test Importants 1 and 3):
 // the local-changed re-judge (_afterLocalChanged), the non-ok replace mapping (_landingNotWritten),
-// the dual baseline (v2 sync view and the legacy keys) and the dirty-descendant landing. "Another
+// the landing's single sync view write (R-T11d's dual baseline retired) and the dirty-descendant landing. "Another
 // page" writes lithium_data (and its sync view) straight into the shared storage, as a commit or a
 // landing on another tab would; this page only sees it through the store's locked re-read.
 
@@ -39,16 +39,20 @@ function otherPageWrites(storage, f, { synced = false } = {}) {
 // Signed in, clean, the real store loaded over LOCAL_ITEMS (synced: syncedCid is its cid). `onGet(n)`
 // runs before the n-th GET answers. `onDecide(n)` runs right after the n-th pull's fresh read of the
 // sync view, i.e. after its store refresh and before its snapshot (stage 2 Task 13): a write made
-// there is one this page has not seen when it judges, so its replace() is local-changed.
+// there is one this page has not seen when it judges, so its replace() is local-changed. Since Task 14
+// the §8 re-read before the refresh is a sync view read too, so the hook waits for the first sync
+// view read that follows the refresh's lithium_data read.
 async function boot(fb, { docFields = fields(CLOUD_ITEMS), onGet = () => {}, onDecide = null, patch, lockClient } = {}) {
   const net = { gets: 0, patches: [] };
   let decideArmed = false;
+  let refreshed = false;
   const { storage } = await setupSignedInFirebase(fb, {
     store: false,
     extraRoutes: [
       firestoreGetRoute(async () => {
         net.gets += 1;
         decideArmed = true;
+        refreshed = false;
         await onGet(net.gets);
         return jsonResponse(200, firestoreDoc(fb, docFields));
       }),
@@ -65,8 +69,10 @@ async function boot(fb, { docFields = fields(CLOUD_ITEMS), onGet = () => {}, onD
     const realGet = local.get;
     local.get = async (keys) => {
       const read = await realGet(keys);
-      const syncViewRead = Array.isArray(keys) && keys.includes('lithium_sync_transit') && !keys.includes('lithium_data');
-      if (decideArmed && syncViewRead) {
+      const dataRead = Array.isArray(keys) ? keys.includes('lithium_data') : keys === 'lithium_data';
+      const syncViewRead = Array.isArray(keys) && keys.includes('lithium_sync_transit') && !dataRead;
+      if (decideArmed && dataRead) refreshed = true;
+      if (decideArmed && refreshed && syncViewRead) {
         decideArmed = false;
         await onDecide(net.gets);
       }

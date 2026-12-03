@@ -281,7 +281,7 @@ describe('fbDeleteAccount as an executor task', () => {
     expect(storage._data._fb_refresh).toBeTruthy();
   });
 
-  it('success → _clearAuth ran (both baseline keys removed), flag cleared', async () => {
+  it('success → _clearAuth ran (stored baseline Unknown), flag cleared', async () => {
     const fb = loadFirebaseModule();
     const { log, routes } = deletionRoutes();
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes });
@@ -291,8 +291,9 @@ describe('fbDeleteAccount as an executor task', () => {
     expect(log).toEqual(['DELETE', 'ACCOUNT_DELETE']);
     expect(fb.fbIsSignedIn()).toBe(false);
     expect('_fb_refresh' in storage._data).toBe(false);
-    expect('_fb_cloud_update_time' in storage._data).toBe(false);
-    expect('_fb_cloud_sync_ts' in storage._data).toBe(false);
+    // Stage 2 Task 14 (spec §17 row 10): flagged invalid through the store's sync view, keys kept.
+    expect(storage._data.lithium_sync_transit.baselineInvalid).toBe(true);
+    expect((await globalThis.LithiumStore.readSyncView()).view.baseline).toEqual({ kind: 'unknown' });
     expect(deleting(fb)).toBe(false);
   });
 

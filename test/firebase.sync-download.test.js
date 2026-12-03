@@ -433,7 +433,7 @@ describe('_pullAfterSignIn', () => {
     });
     // 持久化基线仍指向上一次成功同步的账号 → 切号未解决
     storage._data._fb_sync_baseline_uid = 'account-a';
-    await fb._loadAuth();
+    await fb._loadCloudBaseline();
     // 场景：残留的云端基线恰与新账号云文档同一版本（若走快路径会被跳过），但本地干净
     await setBaseline(fb, '2024-06-02T00:00:00.000000Z');
     globalThis.items = [{ id: 'leftover-from-account-a' }];
@@ -449,19 +449,23 @@ describe('_pullAfterSignIn', () => {
     expect(patchCalls).toBe(0);
   });
 
-  it('seeds the upgrade baseline so a switch before the first sync still forces the pull', async () => {
+  // Stage 2 Task 14: the upgrade seed (baseline uid from _fb_uid) is written by the stage-2
+  // migration (review I7; test/store.load-v2.test.js "baseline uid seed is written in the migration
+  // set"), no longer by _loadAuth; this test starts from the migrated keys.
+  it('the upgrade baseline (seeded by the migration) makes a switch before the first sync force the pull', async () => {
     vi.useFakeTimers();
     try {
       const fb = loadFirebaseModule();
       const patches = [];
       // 1.0.2 upgrade: signed in as A with dirty leftovers (no synced cid: the globals store double
-      // below has none) and no baseline key yet.
+      // below has none) and no baseline key before the migration, which seeded it from _fb_uid.
       const storage = createMockChromeStorage({
         _fb_refresh: 'a-refresh',
         _fb_uid: 'account-a',
         _fb_email_verified: true,
         _fb_email: 'a@example.com',
         _fb_cloud_sync_ts: new Date('2024-06-01T00:00:00.000Z').getTime(),
+        _fb_sync_baseline_uid: 'account-a',
       });
       globalThis.chrome = storage;
       globalThis.fetch = createRoutedFetch([
@@ -504,8 +508,8 @@ describe('_pullAfterSignIn', () => {
 
       await fb._loadAuth();
       await fb._loadCloudBaseline();   // ms key only: pre-1.0.5 migration state
-      // The upgrade seeds A as the baseline; that is what makes the switch below detectable.
-      expect(storage._data._fb_sync_baseline_uid).toBe('account-a');
+      // The seeded baseline account A is what makes the switch below detectable.
+      expect(fb._needsSwitchPull()).toBe(false);
       expect(fb._isDirty()).toBe(true);
 
       // Switch A -> B, then run the verification flow's pull (_handleCheckVerified).
@@ -630,7 +634,7 @@ describe('_pullAfterSignIn', () => {
       });
       // 持久化基线仍指向上一账号 → 切号未解决
       storage._data._fb_sync_baseline_uid = 'account-a';
-      await fb._loadAuth();
+      await fb._loadCloudBaseline();
 
       globalThis.items = [{ id: 'leftover-from-account-a' }];
       fb.scheduleSyncToCloud();   // 本地脏数据（上一账号残留）

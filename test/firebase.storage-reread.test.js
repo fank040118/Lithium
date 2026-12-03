@@ -61,11 +61,11 @@ async function seedDirty(fb, storage, items = [{ id: 'local' }]) {
   globalThis.items = items;
 }
 
-// Another tab signed out: _clearAuth removed the auth and baseline keys.
+// Another tab signed out: _clearAuth removed the auth keys and, through the store's sync view,
+// flagged the baseline invalid (stage 2 Task 14, spec §17 row 10: the two keys stay).
 function otherTabSignedOut(storage) {
   delete storage._data._fb_refresh;
-  delete storage._data[RAW_KEY];
-  delete storage._data[MS_KEY];
+  storage._data.lithium_sync_transit = { ...storage._data.lithium_sync_transit, baselineInvalid: true };
 }
 
 function breakStorageReads(storage) {
@@ -131,7 +131,13 @@ describe('_decideUploadStorage: the §8 table (§10.1-15)', () => {
     ok: true, authCleared: false, baselinePresent: true, stored: KNOWN, storedValid: true, ...over,
   });
   const MISSING = read({ baselinePresent: false, stored: UNKNOWN, storedValid: false });
-  const INVALID = read({ stored: UNKNOWN, storedValid: false });
+  // Spec §17 row 10 (GC 8, ruling F15): since stage 2 Task 14 the re-read goes through the store's
+  // sync view, which reads keys that are present but invalid (failed I1 check, ms-only state) as
+  // Unknown — so _readSyncStorage reports them exactly like missing keys (baselinePresent false).
+  // The "invalid stored" rows keep their place; their expectation becomes baseline-cleared (the
+  // conservative stop) instead of recovery-pull. test/firebase.update-sync.test.js runs this
+  // table through the real read.
+  const INVALID = read({ baselinePresent: false, stored: UNKNOWN, storedValid: false });
 
   // [row, read, mem, expected, expected with exemptValueDiff]
   const rows = [
@@ -150,8 +156,8 @@ describe('_decideUploadStorage: the §8 table (§10.1-15)', () => {
     ['6 differs', read({ stored: KNOWN_OTHER }), KNOWN, 'recovery-pull', 'proceed'],
     ['6 absent vs known', read({ stored: ABSENT }), KNOWN, 'recovery-pull', 'proceed'],
     ['6 known vs absent', read(), ABSENT, 'recovery-pull', 'proceed'],
-    ['6 invalid stored', INVALID, KNOWN, 'recovery-pull', 'proceed'],
-    ['6 invalid stored', INVALID, ABSENT, 'recovery-pull', 'proceed'],
+    ['6 invalid stored (§17 row 10)', INVALID, KNOWN, 'baseline-cleared', 'baseline-cleared'],
+    ['6 invalid stored (§17 row 10)', INVALID, ABSENT, 'baseline-cleared', 'baseline-cleared'],
     ['7 same', read(), KNOWN, 'proceed', 'proceed'],
     ['7 same instant, other digits', read({ stored: KNOWN_SAME_9 }), KNOWN, 'proceed', 'proceed'],
     ['7 same absent', read({ stored: ABSENT }), ABSENT, 'proceed', 'proceed'],
@@ -191,7 +197,7 @@ describe('§8 re-read in the upload body', () => {
     expect(log).toEqual([]);
   });
 
-  it('another tab signed out (auth and baseline keys gone, memory Known) → baseline-cleared, no request, keys stay gone', async () => {
+  it('another tab signed out (auth keys gone, baseline flagged invalid, memory Known) → baseline-cleared, no request, baseline stays Unknown', async () => {
     const fb = loadFirebaseModule();
     const fetchSpy = vi.fn();
     const { routes } = recordingRoutes();
@@ -205,8 +211,8 @@ describe('§8 re-read in the upload body', () => {
       .resolves.toEqual({ ok: true, skipped: true, reason: 'baseline-cleared' });
     await flush();
     expect(fetchSpy).not.toHaveBeenCalled();
-    expect(RAW_KEY in storage._data).toBe(false);
-    expect(MS_KEY in storage._data).toBe(false);
+    expect(storage._data.lithium_sync_transit.baselineInvalid).toBe(true);
+    expect((await globalThis.LithiumStore.readSyncView()).view.baseline).toEqual({ kind: 'unknown' });
   });
 
   it('only the baseline keys gone, memory Known → baseline-cleared without a GET', async () => {
@@ -373,7 +379,7 @@ describe('§7.3 dequeue guard order and matrix', () => {
       const { routes, log } = recordingRoutes();
       const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes });
       storage._data._fb_sync_baseline_uid = 'previous-uid';
-      await fb._loadAuth();
+      await fb._loadCloudBaseline();
       await seedDirty(fb, storage);
 
       await expect(fb.syncToCloud())
@@ -409,7 +415,7 @@ describe('§7.3 dequeue guard order and matrix', () => {
       const { routes, log } = recordingRoutes();
       const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes });
       storage._data._fb_sync_baseline_uid = 'previous-uid';
-      await fb._loadAuth();
+      await fb._loadCloudBaseline();
       await seedDirty(fb, storage);
 
       await expect(fb.syncToCloud({ force: true })).resolves.toMatchObject({ ok: true, skipped: false });

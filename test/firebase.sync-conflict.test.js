@@ -674,9 +674,9 @@ describe('syncFromCloud conflict detection', () => {
     expect(fb.fbGetSyncConflict()).toBeNull();
     expect(conflictHook).not.toHaveBeenCalled();
     expect(globalThis.items).toEqual([canonLink('local-only')]);
-    // 迟到的响应不得复活云端时间戳，也不得改写基线
-    expect(storage._data._fb_cloud_sync_ts).toBeUndefined();
-    expect(storage._data._fb_cloud_update_time).toBeUndefined();
+    // 迟到的响应不得复活云端时间戳，也不得改写基线（阶段 2 Task 14：登出把存储的基线置为 Unknown，规格 §17 第 10 条）
+    expect(storage._data.lithium_sync_transit.baselineInvalid).toBe(true);
+    expect((await globalThis.LithiumStore.readSyncView()).view.baseline).toEqual({ kind: 'unknown' });
     expect(storage._data._fb_sync_baseline_uid).toBe(TEST_UID);
   });
 
@@ -1282,7 +1282,7 @@ describe('account switch end-to-end', () => {
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes });
     // 持久化基线仍指向上一次成功同步的账号 → 切号未解决
     storage._data._fb_sync_baseline_uid = 'account-a';
-    await fb._loadAuth();
+    await fb._loadCloudBaseline();
     return storage;
   }
 
@@ -1421,7 +1421,7 @@ describe('account switch end-to-end', () => {
         ],
       });
       storage._data._fb_sync_baseline_uid = 'account-a';
-      await fb._loadAuth();
+      await fb._loadCloudBaseline();
 
       globalThis.items = [canonLink('A-secret-leftover')];
       fb.scheduleSyncToCloud();

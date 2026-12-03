@@ -12,19 +12,13 @@
 
 const FB_API_KEY = 'AIzaSyBtwj6EF347eJQS6W1WBdnXOB3LellcT1A';
 const FB_PROJECT_ID = 'mainpage-ext';
-const FB_CLOUD_SYNC_TS_KEY = '_fb_cloud_sync_ts';
-// Raw Firestore updateTime string of the cloud version the local state is
-// based on (spec §3.1). Always written and cleared together with
-// FB_CLOUD_SYNC_TS_KEY in one storage operation, through the store's sync
-// view (LithiumStore.updateSync / replace, stage 2 ruling F8).
-const FB_CLOUD_UPDATE_TIME_KEY = '_fb_cloud_update_time';
-// Persisted value of FB_CLOUD_UPDATE_TIME_KEY meaning "the cloud document does
-// not exist"; only written after a GET returned 404.
-const FB_CLOUD_ABSENT = 'absent';
-// Account whose cloud snapshot the local state is currently based on. Written
-// after every successful pull/upload and kept across sign-out so the next
-// sign-in can tell whether the local data belongs to a previous account.
-const FB_BASELINE_UID_KEY = '_fb_sync_baseline_uid';
+// The cloud baseline (the raw Firestore updateTime the local state is based
+// on, spec §3.1), the baseline account and the synced cid are the store's sync
+// view: firebase.js reads them only through LithiumStore.readSyncView and
+// writes them only through LithiumStore.updateSync / replace (stage 2 Task 14).
+// The baseline account is written after every successful pull/upload and kept
+// across sign-out so the next sign-in can tell whether the local data belongs
+// to a previous account.
 // Conservative pre-check against Firestore's 100KB per-document rule limit.
 // Measured in UTF-16 code units (body.length) per plan ruling R3: CJK-heavy
 // payloads may under-count bytes and then fall through to the server's 403,
@@ -45,7 +39,7 @@ let _refreshToken = null;
 let _uid = null;
 let _emailVerified = false;
 let _email = null;
-let _baselineUid = null; // sync baseline, persisted as FB_BASELINE_UID_KEY
+let _baselineUid = null; // baseline account, from the store's sync view (baseUid)
 // Monotonic identity counter. Bumped on every sign-out and sign-in so late
 // responses (token refresh, queued upload) from a previous session can be
 // detected and dropped instead of touching the new session's state.
@@ -97,20 +91,14 @@ async function _timedFetch(url, options = {}) {
 async function _loadAuth() {
   const s = _fbStore();
   if (!s) return;
-  const d = await s.get(['_fb_refresh', '_fb_uid', '_fb_email_verified', '_fb_email', FB_BASELINE_UID_KEY]);
+  const d = await s.get(['_fb_refresh', '_fb_uid', '_fb_email_verified', '_fb_email']);
   _refreshToken = d._fb_refresh || null;
   _uid = d._fb_uid || null;
   _emailVerified = !!d._fb_email_verified;
   _email = d._fb_email || null;
-  _baselineUid = d[FB_BASELINE_UID_KEY] || null;
-  // Upgrade seeding: installs from before the baseline key existed have a
-  // persisted uid but no baseline. Without a baseline, an account switch made
-  // before this version's first successful sync is invisible to
-  // _needsSwitchPull(), so the previous account's leftovers would win the
-  // conflict branch and be uploaded to the new account. Seed the persisted uid
-  // as the baseline; an existing baseline is never overwritten because the
-  // switch detection depends on it.
-  if (_uid && !_baselineUid) await _saveBaselineUid(_uid);
+  // The baseline account comes with the sync view (_loadCloudBaseline). Its
+  // upgrade seed (a persisted uid without a baseline account) is part of the
+  // stage-2 migration's write (review I7).
 }
 
 async function _saveAuth() {
@@ -147,13 +135,29 @@ async function _clearAuth() {
   // _needsSwitchPull). So does the synced cid (lithium_sync_transit): it names
   // the local record, not the session.
   // The in-memory cloud baseline was reset to Unknown by _resetSession; the
-  // persisted baseline keys go in the same remove (I1).
+  // persisted one becomes Unknown through the store's sync view (spec §17 row
+  // 10: the store flags it invalid), before the auth keys go, so another page
+  // never sees this page's auth gone with the old baseline still valid.
   _lastSyncDisplayTs = 0;
+  await _invalidateStoredBaseline();
   const s = _fbStore();
-  if (s) await s.remove([
-    '_fb_refresh', '_fb_uid', '_fb_email_verified', '_fb_email',
-    FB_CLOUD_SYNC_TS_KEY, FB_CLOUD_UPDATE_TIME_KEY,
-  ]);
+  if (s) await s.remove(['_fb_refresh', '_fb_uid', '_fb_email_verified', '_fb_email']);
+}
+
+// The persisted baseline becomes Unknown in one store write; the baseline
+// account and the synced cid stay. A refused write (read-only page, lock or
+// write failure) leaves it as it was: sign-out goes on, and every page still
+// sees the auth keys gone (§8 baseline-cleared).
+async function _invalidateStoredBaseline() {
+  const store = globalThis.LithiumStore;
+  if (!store || typeof store.updateSync !== 'function') return;
+  let status;
+  try {
+    status = (await store.updateSync((view) => ({ ...view, baseline: { kind: 'unknown' } }))).status;
+  } catch (err) {
+    status = err;
+  }
+  if (status !== 'ok') console.warn('[firebase] sign-out could not mark the stored baseline Unknown:', status);
 }
 
 // ── Token management ─────────────────────────────────────────
@@ -428,11 +432,6 @@ function fbIsSignedIn() { return !!_refreshToken; }
 function fbIsEmailVerified() { return !!_emailVerified; }
 function fbGetEmail() { return _email; }
 
-function _normalizeTs(value) {
-  const ts = Number(value);
-  return Number.isFinite(ts) && ts > 0 ? ts : 0;
-}
-
 function _rfc3339ToMs(value) {
   if (!value || typeof value !== 'string') return 0;
   const trimmed = value.replace(/\.(\d{3})\d*Z$/, '.$1Z');
@@ -477,24 +476,6 @@ function _sameUpdateTime(a, b) {
 function _knownBaseline(raw) {
   const ns = _parseUpdateTimeNs(raw);
   return ns === null ? null : { kind: 'known', raw, ns };
-}
-
-// Pure mapping of the two persisted keys to the in-memory baseline, with the
-// I1 load check: a raw string whose ms does not match the ms key (downgrade,
-// or an old tab wrote the ms key alone) is Unknown and its ms is discarded.
-// Only a missing raw string with a ms value is the migration state (§9).
-function _baselineFromStorage(rawVal, msVal) {
-  const unknown = { baseline: { kind: 'unknown' }, lastCloudTs: 0 };
-  const ms = _normalizeTs(msVal);
-  if (rawVal === FB_CLOUD_ABSENT) {
-    return ms === 0 ? { baseline: { kind: 'absent' }, lastCloudTs: 0 } : unknown;
-  }
-  if (rawVal === undefined || rawVal === null) {
-    return { baseline: { kind: 'unknown' }, lastCloudTs: ms };
-  }
-  const known = _knownBaseline(rawVal);
-  if (!known || _updateTimeToMs(rawVal) !== ms) return unknown;
-  return { baseline: known, lastCloudTs: ms };
 }
 
 // The in-memory baseline for a store sync view's baseline (ruling F9: the
@@ -551,8 +532,15 @@ async function _readSyncView() {
 // store's next status event, on a deferred data / sync event, before a manual
 // sync or pull, and on a bounded backoff timer (_ensureSyncViewReady). Without
 // a store the page is ready with the in-memory defaults.
+// A read in flight across a session change may show the previous session's
+// baseline: it is dropped and the view read again.
 async function _loadCloudBaseline() {
-  const r = await _readSyncViewResult();
+  let r;
+  for (;;) {
+    const epoch = _authEpoch;
+    r = await _readSyncViewResult();
+    if (epoch === _authEpoch) break;
+  }
   if (!r.ok) {
     console.warn('[firebase] the sync view could not be read; sync waits for it:', r.err);
     _syncViewReady = false;
@@ -630,27 +618,32 @@ function _getCloudBaseline() {
 
 // ── Storage re-read (spec §8) ──
 // Another tab of this extension shares chrome.storage.local: it may have
-// signed out (auth and baseline keys removed) or uploaded (new baseline
-// written) since this page loaded its baseline into memory.
+// signed out (auth keys removed, stored baseline Unknown) or uploaded (new
+// baseline written) since this page loaded its baseline into memory.
 
 // StorageRead = { ok: false }
 //             | { ok: true, authCleared, baselinePresent, stored, storedValid }
-// stored is the I1-checked baseline of the two keys; storedValid is false when
-// it is Unknown (missing raw string, invalid value, or failed I1 check).
+// One fresh LithiumStore.readSyncView (one storage get, no cache): authCleared
+// from its authPresent; stored is the view's baseline. The store reads a
+// missing, flagged or I1-failing baseline as Unknown (ruling F9), so
+// baselinePresent is "stored is not Unknown": another page's sign-out while
+// memory still holds a baseline is baseline-cleared. Deliberate merge (spec
+// §17 row 10, ruling F15): the old "keys present but invalid → recovery-pull"
+// row reads as Unknown too and joins baseline-cleared (stop, the safer side).
 async function _readSyncStorage() {
-  const s = _fbStore();
-  if (!s) return { ok: false };
-  let d;
+  const store = globalThis.LithiumStore;
+  if (!store || typeof store.readSyncView !== 'function') return { ok: false };
+  let read;
   try {
-    d = (await s.get(['_fb_refresh', FB_CLOUD_UPDATE_TIME_KEY, FB_CLOUD_SYNC_TS_KEY])) || {};
+    read = await store.readSyncView();
   } catch {
     return { ok: false };
   }
-  const stored = _baselineFromStorage(d[FB_CLOUD_UPDATE_TIME_KEY], d[FB_CLOUD_SYNC_TS_KEY]).baseline;
+  const stored = _baselineFromView(read.view.baseline);
   return {
     ok: true,
-    authCleared: !d._fb_refresh,
-    baselinePresent: FB_CLOUD_UPDATE_TIME_KEY in d || FB_CLOUD_SYNC_TS_KEY in d,
+    authCleared: !read.authPresent,
+    baselinePresent: stored.kind !== 'unknown',
     stored,
     storedValid: stored.kind !== 'unknown',
   };
@@ -1037,17 +1030,6 @@ function _lossyCloudUnbacked() {
 // signed-in account's cloud snapshot become authoritative.
 function _needsSwitchPull() {
   return !!_baselineUid && _baselineUid !== _uid;
-}
-
-// Persist the account whose cloud snapshot the local state is currently based
-// on. Called after every successful pull and every successful upload; survives
-// sign-out so the next sign-in can detect an account switch. Mirrors the value
-// in memory even when storage is unavailable.
-async function _saveBaselineUid(uid) {
-  _baselineUid = uid || null;
-  const s = _fbStore();
-  if (!s) return;
-  await s.set({ [FB_BASELINE_UID_KEY]: _baselineUid });
 }
 
 // The synced fields of the store's current record (D16): what an upload sends.
