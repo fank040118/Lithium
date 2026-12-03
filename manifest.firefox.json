@@ -11,6 +11,10 @@
     "128": "icons/icon-128.png",
     "256": "icons/icon-256.png"
   },
+  "background": {
+    "scripts": ["lock-params.js", "background.js"]
+  },
+  "incognito": "spanning",
   "chrome_url_overrides": {
     "newtab": "newtab.html"
   },
