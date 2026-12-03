@@ -1513,7 +1513,7 @@ describe('app.js render/dom-light layer', () => {
       await localApp.loadAll();
       // showEditModal's `item` argument only needs to be shaped like the
       // real item (matched by id, not by reference) to drive
-      // editingItemId/editingItemType/pendingIcon.
+      // editingItemId/editingShown/pendingIcon.
       localApp.showEditModal({ id: 'e1', type: 'link', name: 'Old', url: 'https://old.com', icon: 'data:existing' }, false);
       document.getElementById('edit-name').value = 'New';
       document.getElementById('edit-url').value = 'https://new.com';

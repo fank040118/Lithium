@@ -497,10 +497,14 @@ describe('Task 11b fix round: save again only for idempotent mutators (ruling R-
     };
   }
 
-  it('a last-writer-wins (non-idempotent) write-unknown offers no Save again', async () => {
+  // Ruling R-T12a: an add is not offered either (a re-run would bring back an item deleted elsewhere).
+  it.each([
+    ['setItemFields', () => globalThis.LithiumMutations.setItemFields('l1', { name: 'Renamed' })],
+    ['addItem', () => globalThis.LithiumMutations.addItem({ id: 'n1', type: 'link', name: 'N', url: 'https://n.test/', size: '1x1' })],
+  ])('a non-idempotent write-unknown offers no Save again (%s)', async (_name, make) => {
     const { app } = await bootUnit({ seed: seedStoreRecords({ items: [{ id: 'l1', type: 'link', name: 'L', url: 'https://l.test/', size: '1x1' }] }) });
     landedButUnknown();
-    await app.runCommit(globalThis.LithiumMutations.setItemFields('l1', { name: 'Renamed' }));
+    await app.runCommit(make());
     expect(dialogOpen()).toBe(true);
     expect(document.querySelector('#store-dialog-actions [data-action="resave"]')).toBeNull();
     expect(document.querySelector('#store-dialog-actions [data-action="ignore"]')).not.toBeNull();
@@ -510,10 +514,6 @@ describe('Task 11b fix round: save again only for idempotent mutators (ruling R-
     ['setGridColumns', () => globalThis.LithiumMutations.setGridColumns(10), (f) => f.grid_columns === 10],
     ['addEngine', () => globalThis.LithiumMutations.addEngine({ id: 'e1', name: 'E', url: 'https://e.test/?q=%s' }), (f) => f.engines.length === 1],
     ['selectEngine', () => globalThis.LithiumMutations.selectEngine('bing'), (f) => f.selected_engine === 'bing'],
-    // Task 12 (R-T11h hand-off): a re-run after a landed add adds no duplicate.
-    ['addItem', () => globalThis.LithiumMutations.addItem({ id: 'n1', type: 'link', name: 'N', url: 'https://n.test/', size: '1x1' }),
-      // normalize would re-id a duplicate, so count by content as well as by id
-      (f) => f.items.filter((i) => i.id === 'n1').length === 1 && f.items.filter((i) => i.url === 'https://n.test/').length === 1],
   ])('idempotent re-run after a landed first write changes nothing (%s)', async (_name, make, check) => {
     const { app, cs, toastSpy } = await bootUnit();
     landedButUnknown();

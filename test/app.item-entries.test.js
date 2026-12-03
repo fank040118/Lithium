@@ -185,6 +185,90 @@ describe('item write entries keep a concurrent change to another item made on pa
   });
 });
 
+describe('edits apply by field (spec §4.7, §6.2; Task 12 review I3)', () => {
+  afterEach(() => S.assertWorldsClean());
+
+  it('edit save keeps page B\'s concurrent change to another field of the same item', async () => {
+    const { world, a, b } = await twoPages();
+    a.run("showEditModal(findItem(items, 'l1'), false); document.getElementById('edit-name').value = 'EditedOnA'");
+    landOnBBeforeACommits(a, b, "runCommit(LithiumMutations.setItemFields('l1', { url: 'https://b.example/', icon: 'data:b' }))");
+
+    await settle(world, a, 'handleSaveItem({ preventDefault() {} })');
+
+    expect(storedItem(world, 'l1')).toMatchObject({ name: 'EditedOnA', url: 'https://b.example/', icon: 'data:b' });
+  });
+
+  it('an edit that changes nothing on the form writes nothing', async () => {
+    const { world, a } = await twoPages();
+    a.run("showEditModal(findItem(items, 'l1'), false)");
+    const before = world.storage.dump().lithium_data;
+
+    await settle(world, a, 'handleSaveItem({ preventDefault() {} })');
+
+    expect(world.storage.dump().lithium_data).toEqual(before);
+    expect(isHidden(a, 'edit-overlay')).toBe(true);
+  });
+});
+
+describe('folder rename while other pages write (ruling R-T12b)', () => {
+  afterEach(() => S.assertWorldsClean());
+
+  const renameInput = (page) => page.document.querySelector('#folder-title .folder-name-input');
+
+  it('rename input keeps typing across another page\'s data event; commit applies it', async () => {
+    const { world, a, b } = await twoPages();
+    openFolder(a, 'f1');
+    a.run('enterFolderRenameMode()');
+    renameInput(a).value = 'Typing';
+
+    await settle(world, b, B_EDIT);
+
+    expect(S.gridNames(a)).toContain('EditedOnB'); // the rest of the page followed the store
+    expect(renameInput(a)).not.toBeNull();
+    expect(renameInput(a).value).toBe('Typing');
+    a.run("document.querySelector('#folder-title .folder-name-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))");
+    await world.clock.advance(500);
+
+    expect(storedItem(world, 'f1').name).toBe('Typing');
+    expect(a.document.querySelector('#folder-title .folder-name-display').textContent).toBe('Typing');
+  });
+
+  it('the folder title re-syncs once the rename ends (blur commits, Escape cancels)', async () => {
+    const { world, a, b } = await twoPages();
+    openFolder(a, 'f1');
+    a.run('enterFolderRenameMode()');
+
+    await settle(world, b, "runCommit(LithiumMutations.setItemFields('f1', { name: 'RenamedOnB' }))");
+    expect(renameInput(a).value).toBe('Folder');
+    a.run("document.querySelector('#folder-title .folder-name-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))");
+
+    expect(a.document.querySelector('#folder-title .folder-name-display').textContent).toBe('RenamedOnB');
+    expect(storedItem(world, 'f1').name).toBe('RenamedOnB');
+
+    a.run('enterFolderRenameMode()');
+    renameInput(a).value = 'Blurred';
+    a.run("document.querySelector('#folder-title .folder-name-input').dispatchEvent(new FocusEvent('blur'))");
+    await world.clock.advance(500);
+    expect(storedItem(world, 'f1').name).toBe('Blurred');
+    expect(a.document.querySelector('#folder-title .folder-name-display').textContent).toBe('Blurred');
+  });
+
+  it('a rename whose folder is deleted elsewhere ends with the folder notice only', async () => {
+    const { world, a, b } = await twoPages();
+    openFolder(a, 'f1');
+    a.run('enterFolderRenameMode()');
+    renameInput(a).value = 'Late';
+
+    await settle(world, b, "runCommit(LithiumMutations.removeItemById('f1'))");
+    expect(toastText(a)).toBe(a.run("t('store.toast.folderDeleted')"));
+    a.run("document.querySelector('#folder-title .folder-name-input')?.dispatchEvent(new FocusEvent('blur'))");
+    await world.clock.advance(500);
+
+    expect(toastText(a)).toBe(a.run("t('store.toast.folderDeleted')"));
+    expect(stored(world).items.map((i) => i.id)).toEqual(['l1', 'l2']);
+  });
+});
+
 describe('Q10: a target gone elsewhere (spec §4.7, §6.2)', () => {
   afterEach(() => S.assertWorldsClean());
 
@@ -237,6 +321,37 @@ describe('Q10: a target gone elsewhere (spec §4.7, §6.2)', () => {
     expect(a.run('currentFolderId')).toBeNull();
     expect(isHidden(a, 'folder-overlay')).toBe(true);
     expect(toastText(a)).toBe(a.run("t('store.toast.folderDeleted')"));
+  });
+
+  // Task 12 review I4: the new item never lands on the main grid instead of the folder chosen.
+  it('add-inside-folder modal closes when its folder is deleted elsewhere', async () => {
+    const { world, a, b } = await twoPages();
+    openFolder(a, 'f1');
+    a.run("showEditModal(null, true); document.getElementById('edit-name').value = 'Kid2'; document.getElementById('edit-url').value = 'https://kid2.example/'");
+
+    await settle(world, b, "runCommit(LithiumMutations.removeItemById('f1'))");
+
+    expect(isHidden(a, 'edit-overlay')).toBe(true);
+    expect(toastText(a)).toBe(a.run("t('store.toast.folderDeleted')"));
+    expect(stored(world).items.map((i) => i.id)).toEqual(['l1', 'l2']);
+  });
+
+  it('add-inside-folder saved after its folder was deleted elsewhere aborts and adds nothing', async () => {
+    const { world, a, b } = await twoPages();
+    openFolder(a, 'f1');
+    a.run("showEditModal(null, true); document.getElementById('edit-name').value = 'Kid2'; document.getElementById('edit-url').value = 'https://kid2.example/'");
+    landOnBBeforeACommits(a, b, "runCommit(LithiumMutations.removeItemById('f1'))");
+
+    const result = await S.runSettled(world, a, 'handleSaveItem({ preventDefault() {} })');
+    await world.clock.advance(100);
+
+    expect(result).toMatchObject({ status: 'aborted', reason: 'parent-missing' });
+    expect(stored(world).items.map((i) => i.id)).toEqual(['l1', 'l2']);
+    expect(isHidden(a, 'edit-overlay')).toBe(true);
+    expect(a.run('currentFolderId')).toBeNull();
+    // The abort (parent-missing = target-missing, F22) and the folder notice both apply; which one
+    // shows last depends on when B's data event reaches A.
+    expect([a.run("t('store.toast.targetMissing')"), a.run("t('store.toast.folderDeleted')")]).toContain(toastText(a));
   });
 
   it('context menu and delete confirm close when their target disappears', async () => {
@@ -340,6 +455,14 @@ describe('no item entry edits the mirror in place', () => {
     a.run("showEditModal(null, true); document.getElementById('edit-name').value = 'Kid2'; document.getElementById('edit-url').value = 'https://kid2.example/'");
     await settle(world, a, 'handleSaveItem({ preventDefault() {} })');
     expect(storedItem(world, 'f1').children.map((i) => i.name)).toEqual(['Kid', 'Kid2']);
+
+    freeze();
+    a.run(`enterFolderRenameMode();
+      const input = document.querySelector('#folder-title .folder-name-input');
+      input.value = 'FrozenRename';
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));`);
+    await world.clock.advance(500);
+    expect(storedItem(world, 'f1').name).toBe('FrozenRename');
 
     freeze();
     a.run(`handleDragStart(${dragEvent}, 'k1'); handleDragOverFolderBg(${dragEvent})`);

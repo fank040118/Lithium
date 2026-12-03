@@ -163,7 +163,7 @@ describe('addItem', () => {
     expect(d.grid_columns).toBe(4);
   });
 
-  // Ruling R-T11h: a re-run after a landed first add ("save again") must not add a second copy.
+  // Defence in depth (rulings R-T11h, R-T12a): a re-run after a landed first add must not add a second copy.
   it('is a no-op when an item with that id is already stored, at any depth and whatever its content', () => {
     for (const [id, opts] of [['b', {}], ['c', {}], ['c', { parentId: 'f' }], ['b', { targetId: 'a', action: 'after' }]]) {
       const d = draftOf();
@@ -238,6 +238,24 @@ describe('moveItem / moveItemToMain', () => {
   it('an unknown action (including move-to-main, which has its own mutator) is refused when building', () => {
     expect(() => M().moveItem('a', 'b', 'sideways')).toThrow(TypeError);
     expect(() => M().moveItem('a', 'b', 'move-to-main')).toThrow(TypeError);
+  });
+
+  it('combine of two links makes a new folder holding the target then the moved link, no id lost', () => {
+    const d = draftOf();
+    apply(M().moveItem('a', 'b', 'combine'), d);
+    expect(d.items).toHaveLength(2);
+    const made = d.items[0];
+    expect(made).toMatchObject({ type: 'folder', size: '1x1' });
+    expect(made.id).not.toMatch(/^(a|b|f)$/);
+    expect(ids(made.children)).toEqual(['b', 'a']);
+    expect(ids(d.items)).toEqual([made.id, 'f']);
+  });
+
+  it('combine onto a missing target aborts and keeps the moved link', () => {
+    const d = draftOf();
+    const before = JSON.stringify(d);
+    expect(apply(M().moveItem('a', 'nope', 'combine'), d).verdict).toEqual({ abort: 'target-missing' });
+    expect(JSON.stringify(d)).toBe(before);
   });
 
   it('moving an item onto itself aborts target-missing', () => {
@@ -424,12 +442,12 @@ describe('through LithiumStore.commit', () => {
 // Ruling R-T11h: only mutators whose re-run on a fresh snapshot is harmless are marked idempotent
 // (the page offers "save again" after a write of unknown outcome only for those).
 describe('idempotent marks', () => {
-  it('marks setGridColumns, selectEngine, addEngine, setClocks and addItem; never the last-writer-wins item edits, moves or deletes', () => {
+  it('marks setGridColumns, selectEngine, addEngine and setClocks; never addItem (R-T12a), the last-writer-wins item edits, moves or deletes', () => {
     expect(M().setGridColumns(9).idempotent).toBe(true);
     expect(M().selectEngine('bing').idempotent).toBe(true);
     expect(M().addEngine({ id: 'e9', name: 'E', url: 'u' }).idempotent).toBe(true);
     expect(M().setClocks([], []).idempotent).toBe(true);
-    expect(M().addItem(link()).idempotent).toBe(true);
+    expect(M().addItem(link()).idempotent).toBeUndefined();
     expect(M().deleteEngine('e1').idempotent).toBeUndefined();
     expect(M().setItemFields('a', { name: 'x' }).idempotent).toBeUndefined();
     expect(M().setItemSize('a', '2x2').idempotent).toBeUndefined();

@@ -50,7 +50,10 @@ let dragState = null;
 // UI state about items holds ids only (spec §4.7): the item is resolved from the mirror when it is
 // needed, and a write names the id, so another page's edits to other items are never carried back.
 let editingItemId = null;   // the item the edit modal edits; null while adding one
-let editingItemType = null; // its type, fixed while the modal is open (the form's draft is the DOM)
+// What the edit modal showed for that item when it opened ({ type, name, url, icon }); the form's
+// DOM is the draft, and a save commits only the fields that differ from this (spec §4.7).
+let editingShown = null;
+let editingParentId = null; // the folder an add opened inside a folder goes to (fixed at open, Q10)
 let itemToDeleteId = null;
 let contextTargetId = null;
 let pendingIcon = '';
@@ -547,12 +550,14 @@ function resyncFromStore({ force = false } = {}) {
   if (!force && snapshot === _appliedSnapshot) return;
   try {
     applySnapshot(snapshot);
-    closeUiOnMissingTargets();
   } catch (err) {
     console.error('[Lithium] Failed to apply the stored data, page is read-only:', err);
     LithiumStore.failClosed();
     clearDataGlobals();
+    renderDataViews();
+    return;
   }
+  closeUiOnMissingTargets();
   renderDataViews();
 }
 
@@ -564,11 +569,12 @@ function closeUiOnMissingTargets() {
   if (!LithiumStore.snapshot()?.fields) return;
   const gone = (id) => id !== null && !findItem(items, id);
   let targetGone = false;
-  if (gone(editingItemId)) { hideEditModal(); targetGone = true; }
+  if (gone(editingItemId) || gone(editingParentId)) { hideEditModal(); targetGone = true; }
   if (gone(itemToDeleteId)) { hideDeleteConfirm(); targetGone = true; }
   if (gone(contextTargetId)) { hideContextMenu(); targetGone = true; }
   if (currentFolderId !== null && findItem(items, currentFolderId)?.type !== 'folder') {
     currentFolderId = null;
+    _folderRename = null; // its input goes with the folder; a late blur must not commit it
     showToast(t('store.toast.folderDeleted'), 'error');
   } else if (targetGone) {
     showToast(t('store.toast.targetMissing'), 'error');
@@ -1514,7 +1520,11 @@ function render() {
       const overlay = $('#folder-overlay');
       const wasHidden = overlay.classList.contains('hidden');
       overlay.classList.remove('hidden');
-      $('#folder-title').innerHTML = `
+      // A rename in progress keeps its input and typing (ruling R-T12b); the title is rendered
+      // again when it ends. A title replaced for any other reason abandons the rename.
+      const keepTitle = !wasHidden && _folderRename !== null && _folderRename.folderId === folder.id && _folderRename.input.isConnected;
+      if (!keepTitle) _folderRename = null;
+      if (!keepTitle) $('#folder-title').innerHTML = `
         <div class="folder-title-icon">
           <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
         </div>
@@ -1582,6 +1592,10 @@ function closeFolderWithAnimation() {
 // Checking `isConnected` lets the second invocation no-op cleanly.
 const FOLDER_NAME_MAX_LEN = 50;
 
+// The folder rename in progress ({ folderId, input }) or null: while it lasts, render() leaves the
+// folder title alone, so another page's write does not wipe the typing (ruling R-T12b).
+let _folderRename = null;
+
 function enterFolderRenameMode() {
   if (!currentFolderId) return;
   const folder = findItem(items, currentFolderId);
@@ -1601,18 +1615,26 @@ function enterFolderRenameMode() {
 
   display.replaceWith(input);
   renameBtn.style.display = 'none';
+  const rename = { folderId, input };
+  _folderRename = rename;
+  // Only the rename this input belongs to may end it (an abandoned one's late blur does nothing).
+  const end = () => {
+    if (!input.isConnected || _folderRename !== rename) return false;
+    _folderRename = null;
+    return true;
+  };
   input.focus();
   input.select();
 
   const commit = () => {
-    if (!input.isConnected) return;
+    if (!end()) return;
     const next = input.value.trim().slice(0, FOLDER_NAME_MAX_LEN);
     // By id (spec §6.2): applied to the folder as stored; one removed meanwhile aborts (Q10).
     if (next && next !== originalName) runCommit(LithiumMutations.setItemFields(folderId, { name: next }));
-    render();   // restores display span + rename button; the data event shows the new name
+    render();   // restores display span + rename button from the store; the data event shows the new name
   };
   const cancel = () => {
-    if (!input.isConnected) return;
+    if (!end()) return;
     render();
   };
   const restoreFocus = () => {
@@ -1636,7 +1658,8 @@ function setUrlFieldVisible(visible) {
 
 function showEditModal(item, isInsideFolder) {
   editingItemId = item ? item.id : null;
-  editingItemType = item ? item.type : null;
+  editingShown = item ? { type: item.type, name: item.name || '', url: item.url || '', icon: item.icon || '' } : null;
+  editingParentId = !item && isInsideFolder ? currentFolderId : null;
   pendingIcon = '';
   const overlay = $('#edit-overlay');
   overlay.classList.remove('hidden');
@@ -1670,7 +1693,8 @@ function showEditModal(item, isInsideFolder) {
 
 function hideEditModal() {
   editingItemId = null;
-  editingItemType = null;
+  editingShown = null;
+  editingParentId = null;
   pendingIcon = '';
   $('#edit-overlay').classList.add('hidden');
   resetTypeToggle();
@@ -1834,22 +1858,32 @@ function handleSaveItem(e) {
   if (!name) return undefined;
 
   const isExisting = editingItemId !== null;
-  const isInsideFolder = !!currentFolderId && !isExisting;
-  const type = isExisting ? editingItemType : (isInsideFolder ? 'link' : getCurrentType());
+  const isInsideFolder = !isExisting && editingParentId !== null;
+  const type = isExisting ? editingShown.type : (isInsideFolder ? 'link' : getCurrentType());
   const url = type === 'link' ? $('#edit-url').value.trim() : undefined;
   const icon = pendingIcon || '';
 
   if (type === 'link' && (!url || !isValidUrl(url))) return undefined;
 
-  // An edit names the item's id and the form's fields only (spec §4.7): other items and fields
-  // changed elsewhere survive, a target removed meanwhile aborts as target-missing (Q10). A new
-  // item gets its id here, so a "save again" of it cannot add a second copy (ruling R-T11h).
-  const pending = isExisting
-    ? runCommit(LithiumMutations.setItemFields(editingItemId, type === 'link' ? { name, url, icon } : { name, icon }))
-    : runCommit(LithiumMutations.addItem(
+  // An edit names the item's id and only the fields the user changed (spec §4.7): other items, and
+  // other fields of this one, changed elsewhere survive; a target removed meanwhile aborts as
+  // target-missing (Q10). A new item gets its id here (an add re-run never adds a second copy) and
+  // goes to the folder the modal was opened in; a folder removed meanwhile aborts as parent-missing.
+  let pending;
+  if (isExisting) {
+    const changed = {};
+    if (name !== editingShown.name) changed.name = name;
+    if (type === 'link' && url !== editingShown.url) changed.url = url;
+    if (icon !== editingShown.icon) changed.icon = icon;
+    pending = Object.keys(changed).length > 0
+      ? runCommit(LithiumMutations.setItemFields(editingItemId, changed))
+      : Promise.resolve({ status: 'unchanged' });
+  } else {
+    pending = runCommit(LithiumMutations.addItem(
       { id: generateId(), type, name, url, icon, size: '1x1', ...(type === 'folder' ? { children: [] } : {}) },
-      isInsideFolder ? { parentId: currentFolderId } : {},
+      isInsideFolder ? { parentId: editingParentId } : {},
     ));
+  }
   hideEditModal();
 
   // For links without a user-uploaded custom icon, fetch the favicon. On edit
@@ -1957,7 +1991,8 @@ function applyDragVisuals() {
 // The drag records the rev it started on: the drop commits with it as expectRev
 // (spec §4.7), so a drop planned on a grid changed since writes nothing (stale).
 function handleDragStart(e, id) {
-  dragState = { activeId: id, overId: null, action: null, rev: LithiumStore.snapshot()?.rev };
+  // The rev of the snapshot on display (not a newer one whose event has not been applied yet).
+  dragState = { activeId: id, overId: null, action: null, rev: _appliedSnapshot?.rev };
   e.dataTransfer.setData('text/plain', id);
   e.dataTransfer.effectAllowed = 'move';
   requestAnimationFrame(() => applyDragVisuals());
