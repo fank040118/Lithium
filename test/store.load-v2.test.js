@@ -25,7 +25,8 @@ function boot(initial = {}, { failures = {}, lockClient } = {}) {
   const local = cs.storage.local;
   setSpy = vi.fn(failures.set ?? local.set);
   removeSpy = vi.fn(failures.remove ?? local.remove);
-  const area = { get: failures.get ?? local.get, set: setSpy, remove: removeSpy };
+  // get stays late-bound so a test can patch cs.storage.local.get after boot().
+  const area = { get: failures.get ?? ((keys) => local.get(keys)), set: setSpy, remove: removeSpy };
   client = lockClient ?? createInProcessLockClient();
   store = loadStoreModule({ storage: { local: area }, lockClient: client, loader: 'v2' });
   events = [];
@@ -124,7 +125,7 @@ describe('load state matrix (spec §4.3)', () => {
     const backupKey = `lithium_backup_${NOW}`;
     expect(setKeys()).toEqual([backupKey, 'lithium_data', 'lithium_quarantine'].sort());
     expect(cs._data[backupKey]).toEqual(lossy);
-    expect(cs._data.lithium_quarantine).toEqual({ origin: 'local', droppedCount: 1, backupKey, consent: null, at: NOW });
+    expect(cs._data.lithium_quarantine).toEqual({ origin: 'local', droppedCount: 1, backupKey, consent: null, at: NOW, cloudBackupKeys: [] });
     const rec = cs._data.lithium_data;
     expect(rec).toMatchObject({ inc: 'inc0', rev: 4, base: 'c3', pristine: false });
     expect(rec.anc).toEqual([rec.cid]);
@@ -145,11 +146,12 @@ describe('load state matrix (spec §4.3)', () => {
     expect(cs._data.startpage_items).toEqual([link()]); // never migrated again
   });
 
-  it('lithium_migration with lithium_data missing: rebuild with defaults and quarantine a null backup', async () => {
+  it('lithium_migration with lithium_data missing: rebuild with defaults, quarantine without a backup key', async () => {
     boot({ lithium_migration: { from: 'v1', to: 1, at: 1 } });
     expect((await store.load()).quarantined).toBe(true);
     const q = cs._data.lithium_quarantine;
-    expect(cs._data[q.backupKey]).toBeNull();
+    expect(q.backupKey).toBeNull();
+    expect(Object.keys(cs._data).filter((k) => k.startsWith('lithium_backup_'))).toEqual([]);
     expect(q.droppedCount).toBe(0);
     expect(cs._data.lithium_data).toMatchObject({ pristine: false, fields: defaults() });
   });
@@ -278,6 +280,83 @@ describe('load state matrix (spec §4.3)', () => {
   });
 });
 
+describe('a new local quarantine over an existing record (ruling R-T7a, spec §17 row 31)', () => {
+  const lossyData = () => record({ fields: { ...defaults(), items: [link(), { type: 'bogus' }] } });
+  const pending = (over) => ({ origin: 'cloud', droppedCount: 2, backupKey: 'lithium_backup_c', consent: null, at: 1, ...over });
+
+  it('a pending cloud record: its cloud backup references are carried into the new local record, in one set', async () => {
+    boot({ lithium_data: lossyData(), lithium_quarantine: pending({ cloudBackupKeys: ['lithium_backup_k1'] }) });
+    await store.load();
+    expect(setSpy).toHaveBeenCalledTimes(1);
+    const q = cs._data.lithium_quarantine;
+    expect(q).toMatchObject({ origin: 'local', droppedCount: 1, consent: null });
+    expect(q.backupKey).not.toBe('lithium_backup_c');
+    expect(q.cloudBackupKeys).toEqual(['lithium_backup_k1', 'lithium_backup_c']);
+    expect(store.quarantine.get().cloudBackupKeys).toEqual(['lithium_backup_k1', 'lithium_backup_c']);
+  });
+
+  it('keeps only the last 3 references', async () => {
+    boot({ lithium_data: lossyData(), lithium_quarantine: pending({ cloudBackupKeys: ['a', 'b', 'c'], backupKey: 'd' }) });
+    await store.load();
+    expect(cs._data.lithium_quarantine.cloudBackupKeys).toEqual(['b', 'c', 'd']);
+  });
+
+  it('a pending local record keeps its cloud references but its own local backup reference is dropped', async () => {
+    boot({ lithium_data: lossyData(), lithium_quarantine: pending({ origin: 'local', backupKey: 'old', cloudBackupKeys: ['a'] }) });
+    await store.load();
+    expect(cs._data.lithium_quarantine.cloudBackupKeys).toEqual(['a']);
+  });
+
+  it('a consented record is replaced outright', async () => {
+    boot({
+      lithium_data: lossyData(),
+      lithium_quarantine: pending({ consent: { at: 2, rawHash: 'h' }, cloudBackupKeys: ['a'] }),
+    });
+    await store.load();
+    expect(cs._data.lithium_quarantine).toMatchObject({ origin: 'local', consent: null, cloudBackupKeys: [] });
+  });
+
+  it('the shell and the lossy migration rows inherit the same way', async () => {
+    boot({ lithium_migration: { from: 'v1', to: 1, at: 1 }, lithium_data: 'broken', lithium_quarantine: pending() });
+    await store.load();
+    expect(cs._data.lithium_quarantine.cloudBackupKeys).toEqual(['lithium_backup_c']);
+
+    unloadStoreModule();
+    boot({ startpage_items: [{ type: 'bogus' }], lithium_quarantine: pending() });
+    await store.load();
+    expect(cs._data.lithium_quarantine).toMatchObject({ origin: 'local', cloudBackupKeys: ['lithium_backup_c'] });
+  });
+});
+
+describe('parseQuarantine (spec §17 rows 29, 31)', () => {
+  const loadWith = async (q) => {
+    boot({ lithium_data: record(), lithium_quarantine: q });
+    await store.load();
+    return store.quarantine.get();
+  };
+
+  it('consent with null rawHash is ignored when the record has a backup key', async () => {
+    const q = await loadWith({ origin: 'local', droppedCount: 1, backupKey: 'lithium_backup_1', consent: { at: 2, rawHash: null }, at: 1 });
+    expect(q.consent).toBeNull();
+    expect(store.status().quarantined).toBe(true);
+  });
+
+  it('consent with null rawHash is accepted on a record without a backup key', async () => {
+    const q = await loadWith({ origin: 'local', droppedCount: 1, backupKey: null, consent: { at: 2, rawHash: null }, at: 1 });
+    expect(q.consent).toEqual({ at: 2, rawHash: null });
+    expect(store.status().quarantined).toBe(false);
+  });
+
+  it.each([
+    ['not an array', 'lithium_backup_1', []],
+    ['mixed types', ['a', 1, null, 'b', {}], ['a', 'b']],
+    ['more than 3', ['a', 'b', 'c', 'd', 'e'], ['c', 'd', 'e']],
+  ])('cloudBackupKeys %s', async (_name, value, expected) => {
+    const q = await loadWith({ origin: 'local', droppedCount: 1, backupKey: 'k', consent: null, at: 1, cloudBackupKeys: value });
+    expect(q.cloudBackupKeys).toEqual(expected);
+  });
+});
+
 describe('sp_ localStorage and the baseline uid seed', () => {
   it('sp_ keys join the migration only when extension storage lacks the key and are removed after the set', async () => {
     localStorage.setItem('sp_startpage_items', JSON.stringify([link({ id: 'sp' })]));
@@ -305,6 +384,35 @@ describe('sp_ localStorage and the baseline uid seed', () => {
     boot({}, { failures: { set: reject('quota') } });
     expect((await store.load()).load).toBe('read-failed');
     expect(localStorage.getItem('sp_startpage_items')).not.toBeNull();
+  });
+
+  it('a throwing sp_ read is read-failed with zero writes, and the next load migrates the sp_ data (ruling R-T7b)', async () => {
+    localStorage.setItem('sp_startpage_items', JSON.stringify([link({ id: 'sp' })]));
+    const getItem = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('denied'); });
+    boot({ startpage_engines: [] });
+    expect(await store.load()).toMatchObject({ load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed' });
+    expect(writes()).toBe(0);
+    expect(cs._data).toEqual({ startpage_engines: [] });
+
+    getItem.mockRestore();
+    unloadStoreModule();
+    boot({ startpage_engines: [] });
+    expect((await store.load()).load).toBe('ok');
+    expect(cs._data.lithium_data.fields.items).toEqual([link({ id: 'sp' })]);
+    expect(localStorage.getItem('sp_startpage_items')).toBeNull();
+  });
+
+  it('a throwing sp_ read does not matter once lithium_data is valid', async () => {
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('denied'); });
+    boot({ lithium_data: record() });
+    expect((await store.load()).load).toBe('ok');
+  });
+
+  it('garbled sp_ data stays best effort: kept raw, never read-failed', async () => {
+    localStorage.setItem('sp_startpage_grid_columns', '7x');
+    boot({ startpage_items: [link()] });
+    expect((await store.load()).load).toBe('ok');
+    expect(cs._data.lithium_data.fields.grid_columns).toBe(7);
   });
 
   it('baseline uid seed is written in the migration set', async () => {
@@ -474,6 +582,20 @@ describe('lock outcomes', () => {
       await afterBackoff(1000);
       expect(store.status()).toMatchObject({ load: 'unsupported-schema', readOnly: true, pendingInit: null });
       expect(writes()).toBe(0);
+    });
+
+    it('failClosed while the retry holds the lock: the init write is not issued', async () => {
+      await bootBusy({ startpage_items: [link()] });
+      const get = cs.storage.local.get;
+      cs.storage.local.get = async (keys) => {
+        const out = await get(keys);
+        store.failClosed(); // during the locked re-read
+        return out;
+      };
+      await releaseOther();
+      await afterBackoff(1000);
+      expect(writes()).toBe(0);
+      expect(store.status()).toMatchObject({ readOnlyReason: 'page-failed', pendingInit: null });
     });
 
     it('failClosed during a pending initialization stops the retries: zero writes', async () => {

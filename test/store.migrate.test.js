@@ -119,6 +119,10 @@ describe('planFromLegacy: trust v1 (spec 8.2)', () => {
     expect(clean.syncedCid).toBe(clean.set.lithium_data.cid);
     const dirty = plan({ ...base, _fb_local_sync_ts: RAW_MS + 1 });
     expect(dirty.set.lithium_data.anc).toEqual([dirty.set.lithium_data.cid, dirty.syncedCid]);
+    // v1 mapped that dirtiness to editRev 1: rev 2, and default content is not pristine.
+    expect(dirty.set.lithium_data.rev).toBe(2);
+    const defaults = globalThis.LithiumNormalize.normalize({}, 'local').fields;
+    expect(plan({ ...base, startpage_items: defaults.items, _fb_local_sync_ts: RAW_MS + 1 }).set.lithium_data.pristine).toBe(false);
   });
 });
 

@@ -582,16 +582,24 @@
   }
 
   // Everything a load decides on, in one read; plus the sp_ localStorage
-  // copies (best effort, only inside the extension, §17 row 21).
+  // copies (only inside the extension, §17 row 21). Absent or unparsable sp_
+  // values are skipped / kept raw as before; a getItem that throws sets
+  // `spFailed` (ruling R-T7b), see planLoad.
   async function readForLoad(area) {
     const read = await area.get([
       ...LithiumMigrate.READ_KEYS, KEYS.data, KEYS.migration, KEYS.transit, KEYS.auth, KEYS.quarantine,
     ]);
     let sp = {};
+    let spFailed = false;
     if (extensionArea()) {
-      try { sp = readLegacyLocalStorage(LEGACY_LOCAL_STORAGE_KEYS); } catch { sp = {}; }
+      try {
+        sp = readLegacyLocalStorage(LEGACY_LOCAL_STORAGE_KEYS, { strict: true });
+      } catch (err) {
+        console.warn('[Lithium] Failed to read legacy localStorage:', err);
+        spFailed = true;
+      }
     }
-    return { ...(read || {}), sp };
+    return { ...(read || {}), sp, spFailed };
   }
 
   // Pure classification of one read (§4.3; review #2 I1; addendum A Task 7 row), in this order:
@@ -616,15 +624,22 @@
       return { row: 'ok', fields: n.fields, record: data, quarantineRecord };
     }
     if (present(read[KEYS.migration])) {
+      // With lithium_data missing there is nothing to back up: the record gets backupKey null
+      // (resolve then writes rawHash null, spec §17 row 29).
       return {
         row: 'shell',
         fields: defaultFields(),
         rawKey: N.canonicalJson(data === undefined ? null : data),
         droppedCount: present(data) ? 1 : 0,
-        backup: data === undefined ? null : data,
+        backup: data,
+        hasBackup: data !== undefined,
         quarantineRecord,
       };
     }
+    // Ruling R-T7b: fresh / migration would write lithium_migration, after which sp_ is never
+    // read again. A genuine sp_ read error therefore writes nothing: read-failed, retried by the
+    // next load (spec §17 row 21 "失败保留重试"). Rows above never use sp_.
+    if (read.spFailed) return { row: 'read-failed' };
     if (present(data) || present(read[KEYS.transit]) || present(read[KEYS.auth]) || LithiumMigrate.hasLegacyData(read)) {
       const view = LithiumMigrate.legacyView(read);
       return { row: 'migration', fields: view.fields, rawKey: view.rawKey, view, quarantineRecord };
@@ -648,6 +663,18 @@
     }
   }
 
+  // Ruling R-T7a (spec §17 row 31): a new local record replacing a PENDING one (consent null)
+  // keeps every cloud backup reference the user has not consented to yet: the old
+  // cloudBackupKeys, plus the old record's own backupKey when it was a cloud record; the last 3
+  // are kept. An old LOCAL backupKey has no field to go to and its reference is dropped (the
+  // backup stays in storage, Q13). A consented record is replaced outright.
+  function inheritedCloudBackupKeys(old) {
+    if (!old || old.consent !== null) return [];
+    const keys = [...old.cloudBackupKeys];
+    if (old.origin === 'cloud' && old.backupKey !== null) keys.push(old.backupKey);
+    return keys.slice(-MAX_CLOUD_BACKUP_KEYS);
+  }
+
   // The write of an initialization row, built from the locked read: the record, and for a lossy
   // result the backup and the quarantine record, all in ONE `set` (addendum C: no orphan backup).
   async function buildInitWrite(area, read, plan, grant) {
@@ -661,7 +688,7 @@
       const p = LithiumMigrate.planFromLegacy(read, { ...opts, view: plan.view });
       set = p.set;
       spRemove = p.spRemove;
-      if (p.status === 'quarantined') quarantine = { droppedCount: p.droppedCount, backup: p.backup };
+      if (p.status === 'quarantined') quarantine = { droppedCount: p.droppedCount, backup: p.backup, hasBackup: true };
     } else if (plan.row === 'fresh') {
       const view = LithiumMigrate.legacyView(read); // only its sp_ copies (e.g. a wallpaper)
       const { record } = R.nextDataRecord(prev, { ...opts, kind: 'fresh', fields: plan.fields });
@@ -671,13 +698,24 @@
       // 'lossy' / 'shell': a new chain from the normalized (or default) fields.
       const { record } = R.nextDataRecord(prev, { ...opts, kind: 'rebuild', fields: plan.fields });
       set = { [KEYS.data]: record };
-      quarantine = { droppedCount: plan.droppedCount, backup: plan.backup };
+      quarantine = { droppedCount: plan.droppedCount, backup: plan.backup, hasBackup: plan.row === 'lossy' || plan.hasBackup };
     }
     let quarantineRecord = plan.quarantineRecord;
     if (quarantine) {
-      const { key, ms } = await allocBackupKeyLocked(area);
-      const stored = { origin: 'local', droppedCount: quarantine.droppedCount, backupKey: key, consent: null, at: ms };
-      set[key] = quarantine.backup === undefined ? null : quarantine.backup;
+      let backupKey = null;
+      let at;
+      if (quarantine.hasBackup) {
+        const { key, ms } = await allocBackupKeyLocked(area);
+        set[key] = quarantine.backup;
+        backupKey = key;
+        at = ms;
+      } else {
+        at = nextBackupStamp();
+      }
+      const stored = {
+        origin: 'local', droppedCount: quarantine.droppedCount, backupKey, consent: null, at,
+        cloudBackupKeys: inheritedCloudBackupKeys(plan.quarantineRecord),
+      };
       set[KEYS.quarantine] = stored;
       quarantineRecord = parseQuarantine(stored);
     }
@@ -687,7 +725,7 @@
   // The private, lock-holding initialization: re-read under the lock, re-decide, write.
   // `reuse`: a pending plan whose fields stay valid while row and rawKey are unchanged.
   // Resolves an outcome { kind: 'ok' | 'fresh' | 'read-failed' | 'unsupported-schema' |
-  // 'lock-lost', ... }; nothing is written for read-failed / unsupported-schema / lock-lost.
+  // 'lock-lost' | 'page-failed', ... }; only 'ok' / 'fresh' may have written.
   async function initLocked(grant, reuse) {
     const area = getArea();
     let read;
@@ -698,6 +736,7 @@
       return { kind: 'read-failed' };
     }
     let plan = planLoad(read);
+    if (plan.row === 'read-failed') return { kind: 'read-failed' };
     if (reuse && reuse.row === plan.row && reuse.rawKey === plan.rawKey) {
       plan = { ...plan, fields: reuse.fields, view: reuse.view };
     }
@@ -706,6 +745,8 @@
       return { kind: 'ok', fields: plan.fields, record: plan.record, quarantineRecord: plan.quarantineRecord, newQuarantine: false };
     }
     const write = await buildInitWrite(area, read, plan, grant);
+    // The page failed closed while this ran (review Minor 1): a page-failed store writes nothing.
+    if (state.readOnlyReason === 'page-failed') return { kind: 'page-failed' };
     try {
       await getLockClient().guardedWrite([grant], () => area.set(write.set));
     } catch (err) {
@@ -798,6 +839,8 @@
         return enterReadOnly('read-failed', 'read-failed', null);
       case 'unsupported-schema':
         return enterReadOnly('unsupported-schema', 'unsupported-schema', outcome.fields);
+      case 'page-failed':
+        return [];
       case 'lock-lost':
         // Nothing was written; wait and retry like a lock-timeout.
         if (state.pendingInit !== null) {
@@ -893,6 +936,7 @@
     }
     // The read outside the lock only decides whether the lock is needed.
     const plan = planLoad(read);
+    if (plan.row === 'read-failed') return enterReadOnly('read-failed', 'read-failed', null);
     if (plan.row === 'unsupported-schema') return enterReadOnly('unsupported-schema', 'unsupported-schema', plan.fields);
     if (plan.row === 'ok') {
       return applyLoaded({ kind: 'ok', fields: plan.fields, record: plan.record, quarantineRecord: plan.quarantineRecord });

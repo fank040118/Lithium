@@ -207,9 +207,12 @@
   function v1State(read) {
     const baseline = v1Baseline(read[META.cloudUpdateTime], read[META.cloudSyncTs]);
     const hasEditRev = read[META.editRev] !== undefined && read[META.editRev] !== null;
-    const edit = hasEditRev ? toRev(read[META.editRev]) : 0;
     const synced = hasEditRev ? toRev(read[META.syncedRev]) : 0;
-    const dirty = hasEditRev ? synced !== edit : toTs(read[META.legacyLocalTs]) > baseline.ms;
+    // Pre-rev installs: v1 mapped "dirty" to editRev 1 (firebase _loadRevState), so such data is
+    // neither clean nor pristine here either.
+    const legacyDirty = !hasEditRev && toTs(read[META.legacyLocalTs]) > baseline.ms;
+    const edit = hasEditRev ? toRev(read[META.editRev]) : (legacyDirty ? 1 : 0);
+    const dirty = hasEditRev ? synced !== edit : legacyDirty;
     const uid = read[META.uid];
     const uidOk = typeof uid === 'string' && uid !== '' && read[META.baselineUid] === uid;
     return {
