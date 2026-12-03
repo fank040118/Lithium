@@ -205,6 +205,33 @@ describe('account deletion on a read-only page', () => {
     expect(fb.fbIsSignedIn()).toBe(true);
   });
 
+  // Addendum A delete-account row (review I7, ruling F12): fbDeleteAccount itself refuses on every
+  // stage-2 read-only reason, before it clears the queue or sets the deleting flag.
+  it.each(['read-failed', 'page-failed', 'lock-unavailable', 'unsupported-schema'])(
+    'delete account is refused with readOnlyAction for every stage-2 read-only reason (%s)',
+    async (reason) => {
+      const { showToast } = installUiMocks();
+      await boot();
+      mountAuthDom();
+      globalThis._updateSyncUI = vi.fn();
+      globalThis._showDeleteAccountConfirm = vi.fn(async () => true);
+      const store = stubStore({ readOnly: true });
+      store.status = () => ({ load: reason === 'page-failed' ? 'read-failed' : reason, readOnly: true, readOnlyReason: reason, quarantined: false });
+      await fb.markLocalCloudDataChanged(); // a debounced upload is pending
+      const timers = vi.getTimerCount();
+
+      await expect(fb.fbDeleteAccount()).rejects.toThrow('storage-read-only');
+
+      expect(fb._getSyncDebugState().accountDeleting).toBe(false);
+      expect(vi.getTimerCount()).toBe(timers); // the pending upload was not dropped
+      expect(fb.fbIsSignedIn()).toBe(true);
+
+      await fb._handleDeleteAccount();
+      expect(globalThis._showDeleteAccountConfirm).not.toHaveBeenCalled();
+      expect(showToast).toHaveBeenCalledWith('store.toast.readOnlyAction', 'error');
+    },
+  );
+
   it('a refusal from the queue shows the same message', async () => {
     const { showToast } = installUiMocks();
     await boot();

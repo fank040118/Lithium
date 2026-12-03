@@ -360,6 +360,10 @@ async function fbDeleteAccount() {
   // From the signed-in check to setting the flag is one synchronous block
   // (no await): a signed-out caller never sets the flag or queues anything.
   if (!fbIsSignedIn()) throw new Error('NOT_SIGNED_IN');
+  // Addendum A delete-account row (review I7, ruling F12): a read-only page (any stage-2 reason:
+  // read-failed, page-failed, lock-unavailable, unsupported-schema) is refused before the queue is
+  // touched or the flag is set. Task 13 adds the store-initializing check in front of this one.
+  if (_storeReadOnly()) throw new Error('storage-read-only');
   _accountDeleting = true;
   _dropQueuedSyncTasks('session-changed');
   clearTimeout(_syncTimer);
