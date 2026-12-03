@@ -2,15 +2,15 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { loadAppModule } from './helpers/loadAppModule.js';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 
-// Batch 2, Task 1: storage/state — markSyncedDataChanged,
-// migrateLegacyLocalStorage, loadAll.
+// Batch 2, Task 1: storage/state — markSyncedDataChanged, loadAll, save*.
 //
 // Closure-private `let` state (items/customEngines/...) cannot be set
 // externally, so loadAll() is the state-populator: we mock
-// chrome.storage.local BEFORE loadAppModule() (the closure `storage` const
-// is built at eval time from globalThis.chrome.storage.local), then
-// `await app.loadAll()` to drive state, and observe via save* probes or
-// the batch-1 no-arg probe getMainGridMaxWidth().
+// chrome.storage.local BEFORE loadAppModule() (which also re-evaluates the
+// real store.js, so every call starts with a fresh LithiumStore; the store
+// reads chrome.storage lazily), then `await app.loadAll()` to drive state, and
+// observe via save* probes or the batch-1 no-arg probe getMainGridMaxWidth().
+// Stage 1 Task 4: app.js persists through LithiumStore only (spec §9 stage 1).
 
 describe('app.js storage/state (batch 2, task 1)', () => {
   let app;
@@ -51,6 +51,19 @@ describe('app.js storage/state (batch 2, task 1)', () => {
       expect(mock).toHaveBeenCalledWith({ reason: 'edit' });
     });
 
+    // §9 stage 1 / D11: the check is the store's read-only status now, not the old storageLoadFailed flag.
+    it('returns early without marking when the store is read-only (failed read)', async () => {
+      vi.spyOn(cs.storage.local, 'get').mockRejectedValue(new Error('read failed'));
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const mock = vi.fn().mockResolvedValue();
+      globalThis.markLocalCloudDataChanged = mock;
+      await app.loadAll();
+
+      await app.markSyncedDataChanged({ reason: 'edit' });
+
+      expect(mock).not.toHaveBeenCalled();
+    });
+
     it('propagates rejection from markLocalCloudDataChanged', async () => {
       const mock = vi.fn().mockRejectedValue(new Error('sync failed'));
       globalThis.markLocalCloudDataChanged = mock;
@@ -60,82 +73,9 @@ describe('app.js storage/state (batch 2, task 1)', () => {
     });
   });
 
-  describe('migrateLegacyLocalStorage', () => {
-    describe('without chrome storage', () => {
-      // Override the shared setup: load app.js with no chrome so
-      // extensionStorageArea is null and migrateLegacyLocalStorage early-returns.
-      let appNoChrome;
-      beforeEach(() => {
-        delete globalThis.chrome;
-        appNoChrome = loadAppModule();
-      });
-
-      it('early-returns undefined and does not touch localStorage', async () => {
-        localStorage.setItem('sp_startpage_items', '[{"id":"1"}]');
-        const before = localStorage.getItem('sp_startpage_items');
-
-        await expect(appNoChrome.migrateLegacyLocalStorage()).resolves.toBeUndefined();
-        // Legacy key left intact (no migration ran).
-        expect(localStorage.getItem('sp_startpage_items')).toBe(before);
-      });
-    });
-
-    it('early-returns when localStorage has no legacy keys (no storage.set)', async () => {
-      const setSpy = vi.spyOn(cs.storage.local, 'set');
-
-      await app.migrateLegacyLocalStorage();
-
-      expect(setSpy).not.toHaveBeenCalled();
-    });
-
-    it('migrates a legacy key missing from chrome storage, then removes it from localStorage', async () => {
-      const setSpy = vi.spyOn(cs.storage.local, 'set');
-      localStorage.setItem(
-        'sp_startpage_items',
-        JSON.stringify([{ id: '1', size: '1x1' }]),
-      );
-
-      await app.migrateLegacyLocalStorage();
-
-      expect(setSpy).toHaveBeenCalledWith({ startpage_items: [{ id: '1', size: '1x1' }] });
-      expect(cs._data.startpage_items).toEqual([{ id: '1', size: '1x1' }]);
-      expect(localStorage.getItem('sp_startpage_items')).toBeNull();
-    });
-
-    it('does not overwrite a key already present in chrome storage, but still removes the legacy localStorage key', async () => {
-      // Pre-populate chrome storage with existing data.
-      cs._data.startpage_items = [{ id: 'existing', size: '1x1' }];
-      const setSpy = vi.spyOn(cs.storage.local, 'set');
-      localStorage.setItem(
-        'sp_startpage_items',
-        JSON.stringify([{ id: 'legacy', size: '1x1' }]),
-      );
-
-      await app.migrateLegacyLocalStorage();
-
-      expect(setSpy).not.toHaveBeenCalled();
-      // Existing chrome data untouched.
-      expect(cs._data.startpage_items).toEqual([{ id: 'existing', size: '1x1' }]);
-      // Legacy key still removed.
-      expect(localStorage.getItem('sp_startpage_items')).toBeNull();
-    });
-
-    it('migrates the legacy weather-cities key even though it is not in STORAGE_KEYS', async () => {
-      const setSpy = vi.spyOn(cs.storage.local, 'set');
-      localStorage.setItem(
-        'sp_startpage_weather_cities',
-        JSON.stringify([{ name: 'x', lat: 1, lon: 2 }]),
-      );
-
-      await app.migrateLegacyLocalStorage();
-
-      expect(setSpy).toHaveBeenCalledWith({
-        startpage_weather_cities: [{ name: 'x', lat: 1, lon: 2 }],
-      });
-      expect(cs._data.startpage_weather_cities).toEqual([{ name: 'x', lat: 1, lon: 2 }]);
-      expect(localStorage.getItem('sp_startpage_weather_cities')).toBeNull();
-    });
-  });
+  // migrateLegacyLocalStorage moved into LithiumStore.load() (stage 1 Task 4, spec §8.1); its cases (migrate
+  // when absent, never overwrite, weather-cities key, removal after a successful write, no-op without extension
+  // storage) are covered in test/store.load.test.js ("sp_ localStorage migration (§8.1)").
 
   describe('loadAll', () => {
     it('empty storage -> defaults: 3 default engines, selectedEngineId="google", mainGridColumns=8, no storage.set', async () => {
@@ -184,22 +124,38 @@ describe('app.js storage/state (batch 2, task 1)', () => {
       expect(app.getSelectedEngine().id).toBe('google');
     });
 
-    it('loads wallpaper without throwing and saveWallpaper persists it', async () => {
-      cs._data.startpage_wallpaper = { data: 'abc' };
+    // Wallpaper is a preference now (P-L3): loaded by loadPrefs(), not by loadAll(); a stored string only.
+    it('loads the wallpaper through loadPrefs and saveWallpaper persists it', async () => {
+      cs._data.startpage_wallpaper = 'data:image/png;base64,abc';
 
       await app.loadAll();
+      await app.loadPrefs();
       await app.saveWallpaper();
 
-      expect(cs._data.startpage_wallpaper).toEqual({ data: 'abc' });
+      expect(cs._data.startpage_wallpaper).toBe('data:image/png;base64,abc');
     });
 
-    it('migrates legacy clock entries (strips city, infers key) and saveClocks persists migrated shape', async () => {
+    it('loadPrefs clamps blur/dim and ignores a non-string wallpaper', async () => {
+      cs._data.startpage_wallpaper = { data: 'abc' };
+      cs._data.startpage_wallpaper_blur = 99;
+      cs._data.startpage_wallpaper_dim = 'x';
+
+      await app.loadPrefs();
+
+      await app.saveWallpaperEffects();
+      expect(cs._data.startpage_wallpaper_blur).toBe(20);
+      expect(cs._data.startpage_wallpaper_dim).toBe(0);
+    });
+
+    // The store's normalization (overview P1: legacy `{ tz, city }` is a shape-only change, a missing id is
+    // generated) now produces the persisted shape, so the clock carries an id.
+    it('migrates legacy clock entries (strips city, infers key, adds an id) and saveClocks persists migrated shape', async () => {
       cs._data.startpage_clocks = [{ tz: 'Asia/Shanghai', city: '上海' }];
 
       await app.loadAll();
       await app.saveClocks();
 
-      expect(cs._data.startpage_clocks).toEqual([{ tz: 'Asia/Shanghai', key: 'beijing' }]);
+      expect(cs._data.startpage_clocks).toEqual([{ id: expect.any(String), tz: 'Asia/Shanghai', key: 'beijing' }]);
     });
 
     it('mainGridColumns=10 -> getMainGridMaxWidth===944', async () => {
@@ -300,14 +256,15 @@ describe('app.js storage/state (batch 2, task 1)', () => {
 
   describe('saveWallpaper', () => {
     it('when wallpaper is truthy, persists it and does NOT call markSyncedDataChanged', async () => {
-      cs._data.startpage_wallpaper = { data: 'abc' };
+      cs._data.startpage_wallpaper = 'data:image/png;base64,abc';
       const markMock = vi.fn().mockResolvedValue();
       globalThis.markLocalCloudDataChanged = markMock;
 
       await app.loadAll();
+      await app.loadPrefs();
       await app.saveWallpaper();
 
-      expect(cs._data.startpage_wallpaper).toEqual({ data: 'abc' });
+      expect(cs._data.startpage_wallpaper).toBe('data:image/png;base64,abc');
       expect(markMock).not.toHaveBeenCalled();
     });
 
@@ -354,7 +311,8 @@ describe('app.js storage/state (batch 2, task 1)', () => {
       await app.loadAll();
       await app.saveClocks();
 
-      expect(cs._data.startpage_clocks).toEqual([{ tz: 'Asia/Tokyo', key: 'tokyo' }]);
+      // The store adds the id the legacy shape lacked (overview P1).
+      expect(cs._data.startpage_clocks).toEqual([{ id: expect.any(String), tz: 'Asia/Tokyo', key: 'tokyo' }]);
       expect(markMock).toHaveBeenCalledTimes(1);
     });
   });
@@ -619,23 +577,35 @@ describe('app.js storage/state (batch 2, task 1)', () => {
     });
   });
 
-  // ---- P2 residual hardening, Task 3: storage failure firewall ----
-  // When the initial read fails, loadAll() rejects and init() falls back to
-  // in-memory defaults. To keep those defaults from overwriting the real
-  // stored data on the next edit, loadAll() raises the module-level
-  // `storageLoadFailed` flag on a read failure (rethrowing the original error)
-  // and lowers it again on the next successful read. While raised, storage.set
-  // refuses to write and markSyncedDataChanged() refuses to mark/upload.
+  // ---- Storage failure firewall, rewritten for stage 1 (spec §9 stage 1, §10.4, D11) ----
+  // P2 Task 3 used to raise `storageLoadFailed` in loadAll(), rethrow the error and let init() fall back
+  // to in-memory defaults. Stage 1 removes both the flag and the fallback: LithiumStore.load() never
+  // rejects, a failed read leaves the store read-only (§4.3 read-failed), loadAll() resolves with the
+  // globals left empty (no default shortcuts), and every save is refused with a once-per-page toast.
+  // A read-only page is never lifted by firebase.js (D11), so markStorageLoadRecovered is a no-op.
 
-  describe('storage failure firewall (P2 task 3)', () => {
+  describe('storage failure firewall (stage 1: read-failed)', () => {
+    it('loadAll resolves with empty globals and no defaults after a failed read', async () => {
+      vi.spyOn(cs.storage.local, 'get').mockRejectedValue(new Error('read failed'));
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      await expect(app.loadAll()).resolves.toBeUndefined();
+
+      expect(globalThis.LithiumStore.status()).toMatchObject({ load: 'read-failed', readOnly: true });
+      expect(app.getAllEngines()).toHaveLength(3); // only the built-in engines
+      expect(app.getMainGridMaxWidth()).toBe(752); // default column count, nothing taken from storage
+      expect(app.getDisplayClocks()).toHaveLength(1); // Q14: display-time default only; the page tests cover items
+    });
+
     it('blocks storage writes and sync marking after a failed loadAll()', async () => {
       vi.spyOn(cs.storage.local, 'get').mockRejectedValue(new Error('read failed'));
       const setSpy = vi.spyOn(cs.storage.local, 'set');
       const markMock = vi.fn().mockResolvedValue();
       globalThis.markLocalCloudDataChanged = markMock;
       vi.spyOn(console, 'warn').mockImplementation(() => {});
+      vi.spyOn(globalThis, 'showToast').mockImplementation(() => {});
 
-      await expect(app.loadAll()).rejects.toThrow('read failed');
+      await app.loadAll();
 
       await app.saveItems();
       await app.saveClocks();
@@ -645,22 +615,22 @@ describe('app.js storage/state (batch 2, task 1)', () => {
       expect(markMock).not.toHaveBeenCalled();
     });
 
-    it('clears the block once a later loadAll() read succeeds', async () => {
+    it('a later loadAll() whose read succeeds makes the store writable again', async () => {
       vi.spyOn(cs.storage.local, 'get').mockRejectedValueOnce(new Error('read failed'));
       const setSpy = vi.spyOn(cs.storage.local, 'set');
       const markMock = vi.fn().mockResolvedValue();
       globalThis.markLocalCloudDataChanged = markMock;
       vi.spyOn(console, 'warn').mockImplementation(() => {});
+      vi.spyOn(globalThis, 'showToast').mockImplementation(() => {});
 
-      await expect(app.loadAll()).rejects.toThrow('read failed');
+      await app.loadAll();
 
       // Still blocked right after the failed load.
       await app.saveItems();
       expect(setSpy).not.toHaveBeenCalled();
       expect(markMock).not.toHaveBeenCalled();
 
-      // The once-mock is consumed; this call falls through to the real mock
-      // implementation and must lift the firewall.
+      // The once-mock is consumed; this load falls through to the real mock implementation.
       await expect(app.loadAll()).resolves.toBeUndefined();
       await app.saveItems();
 
@@ -675,9 +645,9 @@ describe('app.js storage/state (batch 2, task 1)', () => {
       const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
       const toastSpy = vi.spyOn(globalThis, 'showToast').mockImplementation(() => {});
 
-      await expect(app.loadAll()).rejects.toThrow('read failed');
+      await app.loadAll();
 
-      // Cross-module hook firebase.js reads to gate cloud uploads.
+      // Cross-module hook firebase.js reads to gate cloud uploads (Task 5 removes it).
       expect(globalThis.isStorageLoadFailed()).toBe(true);
 
       await app.saveItems();
@@ -685,30 +655,42 @@ describe('app.js storage/state (batch 2, task 1)', () => {
 
       expect(setSpy).not.toHaveBeenCalled();
       expect(warnSpy).toHaveBeenCalledWith(
-        '[Lithium] Storage write skipped: load failed, not overwriting stored data.',
+        '[Lithium] Storage write skipped: the store is read-only, not overwriting stored data.',
       );
       // The user-visible warning fires once; a second blocked write stays quiet.
       expect(toastSpy).toHaveBeenCalledTimes(1);
       expect(toastSpy).toHaveBeenCalledWith('toast.syncStorageReadOnly', 'error');
     });
 
-    it('lifts the firewall via markStorageLoadRecovered so later edits persist again', async () => {
+    // D11: the old hook lifted the firewall after a cloud landing; a read-only page never lands, so it is a no-op.
+    it('markStorageLoadRecovered no longer lifts the firewall', async () => {
       vi.spyOn(cs.storage.local, 'get').mockRejectedValue(new Error('read failed'));
       vi.spyOn(console, 'warn').mockImplementation(() => {});
       vi.spyOn(globalThis, 'showToast').mockImplementation(() => {});
 
-      await expect(app.loadAll()).rejects.toThrow('read failed');
+      await app.loadAll();
       expect(globalThis.isStorageLoadFailed()).toBe(true);
 
-      // firebase.js calls this after a successful cloud pull has repopulated
-      // the in-memory state with the real data.
       globalThis.markStorageLoadRecovered();
 
-      expect(globalThis.isStorageLoadFailed()).toBe(false);
+      expect(globalThis.isStorageLoadFailed()).toBe(true);
       const setSpy = vi.spyOn(cs.storage.local, 'set');
       await app.saveItems();
-      expect(setSpy).toHaveBeenCalledTimes(1);
-      expect(cs._data.startpage_items).toBeDefined();
+      expect(setSpy).not.toHaveBeenCalled();
+    });
+
+    it('a rejected write toasts store.toast.writeFailed and does not mark a sync change', async () => {
+      const markMock = vi.fn().mockResolvedValue();
+      globalThis.markLocalCloudDataChanged = markMock;
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const toastSpy = vi.spyOn(globalThis, 'showToast').mockImplementation(() => {});
+      await app.loadAll();
+      vi.spyOn(cs.storage.local, 'set').mockRejectedValue(new Error('quota'));
+
+      await app.saveItems();
+
+      expect(toastSpy).toHaveBeenCalledWith('store.toast.writeFailed', 'error');
+      expect(markMock).not.toHaveBeenCalled();
     });
 
     describe('localStorage branch (no chrome.storage)', () => {
@@ -718,20 +700,24 @@ describe('app.js storage/state (batch 2, task 1)', () => {
         appNoChrome = loadAppModule();
       });
 
-      it('blocks localStorage writes after a failed loadAll()', async () => {
+      // The sp_ adapter treats an unreadable key as absent (store.js), so a read cannot fail here; what can
+      // fail is the write, which must surface as write-failed instead of throwing out of saveItems().
+      it('a localStorage write failure toasts write-failed and marks nothing', async () => {
+        const markMock = vi.fn().mockResolvedValue();
+        globalThis.markLocalCloudDataChanged = markMock;
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const toastSpy = vi.spyOn(globalThis, 'showToast').mockImplementation(() => {});
+        await appNoChrome.loadAll();
         // jsdom's localStorage is a Proxy: spying on the instance does not
         // intercept, so target the shared Storage prototype instead.
-        vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
-          throw new Error('legacy read failed');
+        vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+          throw new Error('quota');
         });
-        const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
-        vi.spyOn(console, 'warn').mockImplementation(() => {});
-
-        await expect(appNoChrome.loadAll()).rejects.toThrow('legacy read failed');
 
         await appNoChrome.saveItems();
 
-        expect(setItemSpy).not.toHaveBeenCalled();
+        expect(toastSpy).toHaveBeenCalledWith('store.toast.writeFailed', 'error');
+        expect(markMock).not.toHaveBeenCalled();
       });
     });
   });

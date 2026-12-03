@@ -14,24 +14,28 @@ const toastOf = (page) => page.document.getElementById('app-toast');
 describe('read-only firewall (current behavior)', () => {
   afterEach(() => S.assertWorldsClean());
 
-  // 阶段 1 起：不再显示默认数据，按 §4.3 read-failed；只读页不写入、不同步（D11），提示文案与触发点随之改变
-  it('load failure keeps defaults in memory and blocks writes', async () => {
+  // §9 stage 1 / §4.3 read-failed / D11: the page no longer shows the defaults it used to fall back to. It renders
+  // empty with a persistent notice; a read-only page writes nothing and marks no sync change (the toast text is
+  // unchanged, its trigger is now the store's 'read-only' answer instead of app.js's own flag).
+  it('load failure renders an empty page with a persistent notice and blocks writes', async () => {
     const world = S.newWorld();
     const doc = world.cloud.setDoc(S.UID, S.docFields(S.CLOUD_ITEMS));
     // Signed in with a baseline equal to the cloud: the startup pull takes the fast path, so nothing
-    // lands and the firewall stays up.
+    // lands and the page stays read-only.
     const seed = S.signedInSeed({ baselineTime: doc.updateTime });
     world.storage.seed(seed);
     world.storage.failNext('get', new Error('storage read failed'), { keys: ['startpage_items'] });
     const page = await world.openPage();
-    // The fast path: token + GET only, so nothing landed and the firewall was not lifted.
+    // The fast path: token + GET only, so nothing landed.
     expect(S.requestOps(world.cloud).filter(Boolean)).toEqual(['token', 'GET']);
 
-    // The page shows the defaults it fell back to, not the stored items.
-    const defaults = page.run('getDefaultData().map((i) => i.name)');
-    expect(defaults.length).toBeGreaterThan(0);
-    expect(S.gridNames(page)).toEqual(defaults);
+    // The page is empty (no defaults, no stored items) and says why, persistently (not a toast).
+    expect(S.gridNames(page)).toEqual([]);
+    expect(page.run("LithiumStore.status().load")).toBe('read-failed');
     expect(page.run('isStorageLoadFailed()')).toBe(true);
+    const hint = page.document.getElementById('store-read-failed-hint');
+    expect(hint.classList.contains('hidden')).toBe(false);
+    expect(hint.textContent).toBe(page.run("t('store.notice.readFailed')"));
     expect(startpageWrites(world)).toEqual([]);
     expect(world.storage.dump().startpage_items).toEqual(S.LOCAL_ITEMS);
 
@@ -56,6 +60,8 @@ describe('read-only firewall (current behavior)', () => {
     expect(toastOf(page).classList.contains('hidden')).toBe(true);
     expect(toastOf(page).textContent).toBe('');
     expect(startpageWrites(world)).toEqual([]);
+    // The notice outlives the toast.
+    expect(hint.classList.contains('hidden')).toBe(false);
     expect(world.storage.listenerErrors).toEqual([]);
   });
 

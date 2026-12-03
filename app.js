@@ -34,14 +34,6 @@ const MAIN_GRID_GAP = 16;
 const MAIN_CONTENT_SIDE_PADDING = 48;
 const WALLPAPER_MAX_WIDTH = 2560;
 const WALLPAPER_MAX_HEIGHT = 1440;
-const STORAGE_KEYS = [
-  'startpage_items',
-  'startpage_engines',
-  'startpage_selected_engine',
-  'startpage_wallpaper',
-  'startpage_clocks',
-  'startpage_grid_columns',
-];
 
 const ICON_STYLE = 'width:100%;height:100%;display:block;object-fit:cover;pointer-events:none';
 
@@ -52,7 +44,6 @@ let wallpaper = null;
 let wallpaperBlur = 0;
 let wallpaperDim = 0;
 let clocks = [];
-let legacyWeatherCities = [];
 let mainGridColumns = DEFAULT_MAIN_GRID_COLUMNS;
 let currentFolderId = null;
 let dragState = null;
@@ -63,113 +54,46 @@ let pendingIcon = '';
 let tempClocks = [];
 let toastTimer = null;
 
-const extensionStorageArea = globalThis.browser?.storage?.local
-  || globalThis.chrome?.storage?.local
-  || null;
-
-function readLegacyLocalStorage(keys) {
-  if (typeof localStorage === 'undefined') return {};
-  const result = {};
-  const ks = Array.isArray(keys) ? keys : [keys];
-  for (const k of ks) {
-    const v = localStorage.getItem('sp_' + k);
-    if (v !== null) {
-      try { result[k] = JSON.parse(v); } catch { result[k] = v; }
-    }
-  }
-  return result;
-}
-
-function removeLegacyLocalStorage(keys) {
-  if (typeof localStorage === 'undefined') return;
-  const ks = Array.isArray(keys) ? keys : [keys];
-  for (const k of ks) localStorage.removeItem('sp_' + k);
-}
-
-// Raised when loadAll() fails to read from storage. While set, writes and
-// sync marking are blocked so the in-memory default values that init() falls
-// back to can never overwrite the real data that failed to load.
-let storageLoadFailed = false;
-
-// Cross-module hooks for firebase.js: it reads the firewall state to block
-// cloud uploads, and clears it once a successful cloud pull has replaced the
-// in-memory defaults with the real (cloud) data.
-globalThis.isStorageLoadFailed = () => storageLoadFailed;
-globalThis.markStorageLoadRecovered = () => { storageLoadFailed = false; };
+// Data persistence goes through LithiumStore only (D1: the store is the single
+// writer of the synced fields and the wallpaper prefs).
 
 // Set after the first blocked write so the read-only toast is shown only once
 // per page session; repeated edits must not spam the user.
 let _storageReadOnlyToastShown = false;
 
-// Shared guard for every storage.set implementation below. Returns true when
-// the write must be skipped because loadAll() never got a valid read.
-function _storageWriteBlocked() {
-  if (!storageLoadFailed) return false;
-  console.warn('[Lithium] Storage write skipped: load failed, not overwriting stored data.');
-  if (!_storageReadOnlyToastShown) {
-    _storageReadOnlyToastShown = true;
-    showToast(t('toast.syncStorageReadOnly'), 'error');
-  }
-  return true;
-}
-
-const storage = extensionStorageArea
-  ? {
-      async get(keys) { return extensionStorageArea.get(keys); },
-      async set(obj) {
-        if (_storageWriteBlocked()) return;
-        return extensionStorageArea.set(obj);
-      },
-      async remove(key) { return extensionStorageArea.remove(key); },
-    }
-  : {
-      async get(keys) { return readLegacyLocalStorage(keys); },
-      async set(obj) {
-        if (_storageWriteBlocked()) return;
-        for (const [k, v] of Object.entries(obj)) {
-          localStorage.setItem('sp_' + k, JSON.stringify(v));
-        }
-      },
-      async remove(key) {
-        removeLegacyLocalStorage(key);
-      },
-    };
+// Task 5 removes: firebase.js still gates its upload paths on these two hooks.
+// A read-only store never lifts (D11, spec 9 stage 1): the page holds no real
+// data, so a cloud landing must not turn its empty state into an upload.
+globalThis.isStorageLoadFailed = () => LithiumStore.status().readOnly;
+globalThis.markStorageLoadRecovered = () => {};
 
 async function markSyncedDataChanged(options = {}) {
-  // A failed load leaves defaults in memory; marking them as a local change
-  // would upload those defaults and overwrite the real cloud data.
-  if (storageLoadFailed) return;
+  // A read-only page (failed read) holds an empty view; marking it as a local
+  // change would upload that and overwrite the real cloud data.
+  if (LithiumStore.status().readOnly) return;
   if (typeof globalThis.markLocalCloudDataChanged !== 'function') return;
   await globalThis.markLocalCloudDataChanged(options);
 }
 
-async function migrateLegacyLocalStorage() {
-  if (!extensionStorageArea || typeof localStorage === 'undefined') return;
-  const legacyData = readLegacyLocalStorage(STORAGE_KEYS);
-  const legacyKeys = Object.keys(legacyData);
-
-  // Also migrate legacy weather cities key even though it's no longer in STORAGE_KEYS
-  const weatherLegacy = readLegacyLocalStorage(['startpage_weather_cities']);
-  if (weatherLegacy.startpage_weather_cities !== undefined) {
-    legacyData.startpage_weather_cities = weatherLegacy.startpage_weather_cities;
-    legacyKeys.push('startpage_weather_cities');
+// Writes the given synced fields through the store. Marks a sync change only
+// when the store accepted the write; otherwise tells the user (read-only: once
+// per page, write failure: every time). Resolves true when persisted.
+async function persistFields(partial) {
+  const result = await LithiumStore.saveFields(partial);
+  if (result === 'ok') {
+    await markSyncedDataChanged();
+    return true;
   }
-
-  if (legacyKeys.length === 0) return;
-
-  const currentData = await storage.get(legacyKeys);
-  const migratedData = {};
-  for (const key of legacyKeys) {
-    if (typeof currentData[key] === 'undefined') {
-      migratedData[key] = legacyData[key];
+  if (result === 'read-only') {
+    console.warn('[Lithium] Storage write skipped: the store is read-only, not overwriting stored data.');
+    if (!_storageReadOnlyToastShown) {
+      _storageReadOnlyToastShown = true;
+      showToast(t('toast.syncStorageReadOnly'), 'error');
     }
+  } else {
+    showToast(t('store.toast.writeFailed'), 'error');
   }
-
-  if (Object.keys(migratedData).length > 0) {
-    await storage.set(migratedData);
-  }
-
-  removeLegacyLocalStorage(legacyKeys);
+  return false;
 }
 
 const $ = (sel) => document.querySelector(sel);
@@ -304,8 +228,7 @@ function applyMainGridColumns() {
 }
 
 async function saveMainGridColumns() {
-  await storage.set({ startpage_grid_columns: mainGridColumns });
-  await markSyncedDataChanged();
+  await persistFields({ grid_columns: mainGridColumns });
 }
 
 function setMainGridColumns(value, persist = false) {
@@ -331,10 +254,10 @@ function normalizeFolderChildItemSizes(list, insideFolder = false) {
   return LithiumNormalize.normalizeFolderChildItemSizes(list, insideFolder);
 }
 
-// Items-field wrapper over LithiumNormalize.normalize for call sites that have
-// not moved to the store yet. Returns { items, changed }; `changed` also covers
-// dropped entries (unknown types, invalid weather, ...), which no longer get
-// coerced into links (§9 stage 1). Never mutates the input.
+// Items-field wrapper over LithiumNormalize.normalize, still used by firebase.js
+// (Task 5 moves it to the store). Returns { items, changed }; `changed` also
+// covers dropped entries (unknown types, invalid weather, ...), which no longer
+// get coerced into links (§9 stage 1). Pure: never mutates the input, persists nothing.
 function sanitizeItemsShape(list) {
   const result = LithiumNormalize.normalize({ items: list }, 'local');
   return { items: result.fields.items, changed: result.changed };
@@ -395,100 +318,56 @@ function insertOrCombineItem(list, targetId, action, itemObj) {
   return false;
 }
 
+// Maps the store's frozen snapshot onto the mutable globals. The snapshot is
+// deep-frozen but this file mutates items/engines/clocks in place (non-strict
+// mode would silently ignore writes to frozen objects, `push`/`splice` throw),
+// so everything is deep-cloned (review I4). A failed read leaves the globals
+// empty: no default fallback (spec 9 stage 1), the page is read-only (D11).
 async function loadAll() {
-  let data;
-  try {
-    data = await storage.get(STORAGE_KEYS);
-  } catch (err) {
-    // The caller may fall back to defaults; block writes until a later load
-    // succeeds so those defaults cannot overwrite the real stored data.
-    storageLoadFailed = true;
-    throw err;
+  await LithiumStore.load();
+  const fields = LithiumStore.snapshot().fields;
+  if (fields === null) {
+    items = [];
+    customEngines = [];
+    selectedEngineId = 'google';
+    clocks = [];
+    mainGridColumns = DEFAULT_MAIN_GRID_COLUMNS;
+    return;
   }
-  storageLoadFailed = false;
-  const itemResult = sanitizeItemsShape(data.startpage_items || getDefaultData());
-  items = itemResult.items;
-  customEngines = data.startpage_engines || [];
-  selectedEngineId = data.startpage_selected_engine || 'google';
-  wallpaper = data.startpage_wallpaper || null;
-  clocks = migrateClocks(data.startpage_clocks || deepClone(DEFAULT_CLOCKS));
-  let legacyRaw = {};
-  try {
-    legacyRaw = await storage.get(['startpage_weather_cities']);
-  } catch (err) {
-    console.warn('[Lithium] Failed to read legacy weather cities:', err);
-  }
-  legacyWeatherCities = Array.isArray(legacyRaw.startpage_weather_cities)
-    ? legacyRaw.startpage_weather_cities
-    : [];
-  mainGridColumns = clampMainGridColumns(data.startpage_grid_columns);
-  if (itemResult.changed) {
-    await storage.set({ startpage_items: items });
-    // Schema normalization is not a user edit; do not advance local sync timestamp.
-  }
-  // Intentional: the UI has no empty-clock state, so an empty stored list is
-  // reset to defaults here. This deliberately differs from the cloud path,
-  // where an empty array is a real remote state and must land as-is.
-  if (clocks.length === 0) clocks = deepClone(DEFAULT_CLOCKS);
-  if (legacyWeatherCities.length > 0) {
-    let migrated = false;
-    for (const c of legacyWeatherCities) {
-      const exists = getWeatherCitiesFromItems(items).some(
-        existing => Math.abs(existing.lat - c.lat) < 0.0001 && Math.abs(existing.lon - c.lon) < 0.0001
-      );
-      if (!exists) {
-        items.push({
-          id: generateId(),
-          type: 'weather',
-          name: c.name,
-          size: '1x2',
-          city: {
-            name: c.name,
-            lat: c.lat,
-            lon: c.lon,
-            tz: c.tz || 'auto',
-            country: c.country || '',
-            admin1: c.admin1 || '',
-          },
-        });
-        migrated = true;
-      }
-    }
-    if (migrated) {
-      await storage.set({ startpage_items: items });
-      // One-time migration is not a user edit; do not advance local sync timestamp.
-    }
-    await storage.remove(['startpage_weather_cities']);
-    legacyWeatherCities = [];
-  }
+  items = deepClone(fields.items);
+  customEngines = deepClone(fields.engines);
+  selectedEngineId = fields.selected_engine;
+  clocks = deepClone(fields.clocks);
+  mainGridColumns = clampMainGridColumns(fields.grid_columns);
+}
+
+// Wallpaper and its blur/dim effects are preferences, independent of the data
+// status (P-L3): they load even when the data read failed.
+async function loadPrefs() {
+  const prefs = await LithiumStore.prefs.get();
+  wallpaper = prefs.wallpaper;
+  wallpaperBlur = prefs.blur;
+  wallpaperDim = prefs.dim;
 }
 
 async function saveItems() {
-  await storage.set({ startpage_items: items });
-  await markSyncedDataChanged();
+  await persistFields({ items });
 }
 
 async function saveEngines() {
-  await storage.set({
-    startpage_engines: customEngines,
-    startpage_selected_engine: selectedEngineId,
-  });
-  await markSyncedDataChanged();
+  await persistFields({ engines: customEngines, selected_engine: selectedEngineId });
 }
 
 async function saveWallpaper() {
-  if (wallpaper) {
-    await storage.set({ startpage_wallpaper: wallpaper });
-  } else {
-    await storage.remove('startpage_wallpaper');
-  }
+  const result = await LithiumStore.prefs.set({ wallpaper });
+  // The message names the storage so getWallpaperUploadErrorMessage() reports
+  // the usual cause (the quota) to the user.
+  if (result !== 'ok') throw new Error('Wallpaper storage write failed');
 }
 
 async function saveWallpaperEffects() {
-  await storage.set({
-    startpage_wallpaper_blur: wallpaperBlur,
-    startpage_wallpaper_dim: wallpaperDim,
-  });
+  const result = await LithiumStore.prefs.set({ blur: wallpaperBlur, dim: wallpaperDim });
+  if (result !== 'ok') showToast(t('store.toast.writeFailed'), 'error');
 }
 
 function applyWallpaperEffects() {
@@ -512,8 +391,7 @@ function applyWallpaperEffects() {
 }
 
 async function saveClocks() {
-  await storage.set({ startpage_clocks: clocks });
-  await markSyncedDataChanged();
+  await persistFields({ clocks });
 }
 
 function bindCityToItem(item, location) {
@@ -666,11 +544,19 @@ function addEngine() {
   $('#add-engine-form').classList.add('hidden');
 }
 
+// Q14: an empty stored list is a real state the store keeps as-is; only the
+// display (and the settings panel's starting point) falls back to the default
+// clock. `clocks` itself is never assigned from here, so nothing is written back.
+function getDisplayClocks() {
+  return clocks.length === 0 ? DEFAULT_CLOCKS : clocks;
+}
+
 function updateClock() {
   const now = new Date();
   const wrap = $('#clocks-wrap');
   if (!wrap) return;
-  const count = clocks.length;
+  const displayClocks = getDisplayClocks();
+  const count = displayClocks.length;
   wrap.setAttribute('data-count', count);
 
   const existingContainers = wrap.querySelectorAll('.clock-container');
@@ -693,7 +579,7 @@ function updateClock() {
   }
 
   for (let i = 0; i < count; i++) {
-    const c = clocks[i];
+    const c = displayClocks[i];
     const timeEl = wrap.querySelector(`.clock-text[data-clock-idx="${i}"]`);
     const dateEl = wrap.querySelector(`.date-text[data-clock-idx="${i}"]`);
     const tzEl = wrap.querySelector(`.tz-label[data-clock-idx="${i}"]`);
@@ -1976,7 +1862,7 @@ function renderClockSettings() {
 }
 
 function showClockSettings() {
-  tempClocks = deepClone(clocks);
+  tempClocks = deepClone(getDisplayClocks());
   renderClockSettings();
   $('#clock-overlay').classList.remove('hidden');
 }
@@ -2498,24 +2384,28 @@ function setupEventListeners() {
   window.addEventListener('resize', updateGridItemSizes);
 }
 
+// Persistent read-failed notice at the sync hint's position (stage-1 temporary
+// UI, overview P9). Not a toast: a toast fades while the page stays empty and
+// read-only (review m11).
+function syncReadFailedNotice() {
+  const { load } = LithiumStore.status();
+  $('#store-read-failed-hint')?.classList.toggle('hidden', load === 'ok' || load === 'fresh');
+}
+
 async function init() {
   try {
-    await migrateLegacyLocalStorage();
     await loadAll();
-  } catch {
-    items = getDefaultData();
-    clocks = deepClone(DEFAULT_CLOCKS);
-    mainGridColumns = DEFAULT_MAIN_GRID_COLUMNS;
+  } catch (err) {
+    // The store never rejects; if it somehow does, the page stays empty and the
+    // notice below explains it. No default fallback (spec 9 stage 1).
+    console.error('[Lithium] Failed to load data:', err);
   }
   try {
-    const effectsData = await storage.get(['startpage_wallpaper_blur', 'startpage_wallpaper_dim']);
-    if (typeof effectsData.startpage_wallpaper_blur === 'number') {
-      wallpaperBlur = Math.max(0, Math.min(20, effectsData.startpage_wallpaper_blur));
-    }
-    if (typeof effectsData.startpage_wallpaper_dim === 'number') {
-      wallpaperDim = Math.max(0, Math.min(80, effectsData.startpage_wallpaper_dim));
-    }
-  } catch {}
+    await loadPrefs();
+  } catch (err) {
+    console.warn('[Lithium] Failed to load preferences:', err);
+  }
+  syncReadFailedNotice();
   // Preload favicon cache before first render so renderIcon can look it up synchronously.
   try {
     if (window.iconCache) await window.iconCache.loadCache();

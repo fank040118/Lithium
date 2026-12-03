@@ -14,10 +14,6 @@ import * as S from './characterization/support.js';
 // Stage-1 allow-list. Later stages shrink it: stage 2 Task 14 leaves only auth-key writes in
 // firebase.js, 3a removes firebase.js, 3b ends with the store module and the two caches.
 const ALLOWED = ['store.js', 'firebase.js', 'iconCache.js', 'weather.js'];
-// app.js still owns the legacy `storage` adapter until stage 1 Task 4 switches it to LithiumStore.
-// TASK-4 MARKER: Task 4 deletes this constant and turns the two `it.todo`s below into real assertions
-// (app.js must then have zero references and zero writes).
-const PENDING_TASK4 = ['app.js'];
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const STORAGE_REF = /storage\s*\.\s*local|\b_fbStore\b|\bextensionStorageArea\b/;
@@ -47,7 +43,7 @@ describe('storage.local writers (D1)', () => {
     const files = readdirSync(ROOT).filter((f) => f.endsWith('.js') && f !== 'vitest.config.js');
     expect(files).toEqual(expect.arrayContaining(ALLOWED));
     const offenders = files
-      .filter((f) => !ALLOWED.includes(f) && !PENDING_TASK4.includes(f))
+      .filter((f) => !ALLOWED.includes(f))
       .filter((f) => storageReferences(readFileSync(path.join(ROOT, f), 'utf8')).length > 0);
     expect(offenders).toEqual([]);
   });
@@ -88,11 +84,37 @@ describe('storage.local writers (D1)', () => {
     // Guard sanity: the scenario really exercised the writers it is meant to watch.
     expect(writers).toContain('firebase.js');
     expect(writers.has(null)).toBe(false);
-    const unexpected = [...writers].filter((f) => !ALLOWED.includes(f) && !PENDING_TASK4.includes(f));
+    const unexpected = [...writers].filter((f) => !ALLOWED.includes(f));
     expect(unexpected).toEqual([]);
   });
 
-  // Task 4 turns these on (app.js writes through LithiumStore only) and drops PENDING_TASK4.
-  it.todo('app.js has zero storage.local / _fbStore / extensionStorageArea references (Task 4)');
-  it.todo('app.js performs zero storage.local writes in the lifecycle scenario (Task 4)');
+  // Stage 1 Task 4: app.js writes through LithiumStore only.
+  it('app.js has zero storage.local / _fbStore / extensionStorageArea references', () => {
+    const source = readFileSync(path.join(ROOT, 'app.js'), 'utf8');
+    expect(storageReferences(source)).toEqual([]);
+  });
+
+  it('app.js performs zero storage.local writes in the lifecycle scenario', async () => {
+    const world = S.newWorld();
+    world.cloud.setDoc(S.UID, S.docFields(S.CLOUD_ITEMS));
+    const page = await world.openPage();
+    await S.signInThroughForm(world, page, 'user@example.com');
+    // Every app.js save path: items, engines, clocks, grid columns, wallpaper prefs.
+    page.run("items.push({ id: 'w1', type: 'link', name: 'W', url: 'https://w.example/', size: '1x1' })");
+    await page.run('saveItems()');
+    page.run("customEngines.push({ id: 'e1', name: 'E1', url: 'https://e1.example/?q=%s' }); selectedEngineId = 'e1'");
+    await page.run('saveEngines()');
+    page.run("clocks = [{ id: 'c9', tz: 'Asia/Tokyo', key: 'tokyo' }]");
+    await page.run('saveClocks()');
+    page.run('setMainGridColumns(10, true)');
+    page.run('wallpaperBlur = 4');
+    await page.run('saveWallpaperEffects()');
+    await page.run('removeWallpaperAction()');
+    await world.clock.advance(S.DEBOUNCE_MS + 100);
+
+    const writes = localWrites(world);
+    expect(writes.length).toBeGreaterThan(0);
+    expect(writes.filter((w) => w.file === 'app.js')).toEqual([]);
+    expect(writes.some((w) => w.file === 'store.js')).toBe(true);
+  });
 });

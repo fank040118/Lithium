@@ -70,6 +70,14 @@
     },
 
     store: {
+      notice: {
+        readFailed: 'Local data could not be read. This page is read-only and will not sync; reload to try again.',
+      },
+
+      toast: {
+        writeFailed: 'Could not save your changes. Please try again.',
+      },
+
       quarantine: {
         title: 'Some data was not recognized',
         body: '{count} item(s) could not be recognized and were backed up. Continuing to sync will remove them from the cloud.',

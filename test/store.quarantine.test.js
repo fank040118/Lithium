@@ -318,7 +318,7 @@ describe('quarantine prompt (app.js, temporary UI)', () => {
 
   function bootApp(initial) {
     boot(initial);
-    app = loadAppModule(); // after the store: shares chrome.storage and the real i18n
+    app = loadAppModule({ keepStore: true }); // after the store: shares chrome.storage and the real i18n
   }
 
   it('quarantine prompt shows dropped count in both locales', async () => {
@@ -389,7 +389,7 @@ describe('quarantine prompt (app.js, temporary UI)', () => {
 
   it('a failed continue keeps the prompt and shows an error toast', async () => {
     boot(lossyData(), { failSet: (obj) => 'lithium_quarantine' in obj && obj.lithium_quarantine.consent !== null });
-    app = loadAppModule();
+    app = loadAppModule({ keepStore: true });
     app.setupQuarantineUi();
     await store.load();
     document.getElementById('store-quarantine-continue').click();

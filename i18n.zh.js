@@ -70,6 +70,14 @@
     },
 
     store: {
+      notice: {
+        readFailed: '本地数据读取失败，页面为只读且不同步；请刷新页面后重试。',
+      },
+
+      toast: {
+        writeFailed: '保存失败，请重试。',
+      },
+
       quarantine: {
         title: '有数据无法识别',
         body: '{count} 条数据无法识别，已备份。继续同步会从云端移除它们。',
