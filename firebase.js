@@ -876,12 +876,6 @@ function _storeSnapshot() {
 // Dirty against this page's copy of the synced cid (scheduling checks).
 function _isDirty() { return _isDirtyAgainst(_storeSnapshot(), _syncedCid); }
 
-// Dirty against a fresh read of the synced cid (decisions before an upload).
-async function _isDirtyFresh() {
-  const syncedCid = await _refreshSyncedCid();
-  return _isDirtyAgainst(_storeSnapshot(), syncedCid);
-}
-
 // ── Store gate (stage 1; spec §9 stage 1, §4.6, §6.7, D11, D12) ──
 // newtab.html loads store.js before firebase.js, so LithiumStore is always
 // there on the page; unit tests that load firebase.js alone run without it,
