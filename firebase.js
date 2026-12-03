@@ -2459,11 +2459,11 @@ function _onStoreEvent(event) {
       _refreshSyncedCid();
       break;
     case 'quarantine': {
-      const quarantined = _storeQuarantined();
-      const lifted = _wasQuarantined && !quarantined;
-      _wasQuarantined = quarantined;
-      // Ruling R-T13e: only the page that wrote the consent (its own event) uploads.
-      if (lifted && event.source === 'self') _afterQuarantineLifted();
+      // Ruling R-T13e: only the page that wrote the consent (its own event) uploads. The store
+      // sends that event once per consent write, so it decides on its own, not as a quarantined
+      // -> lifted transition (ruling R-FIN6): an unlocked refresh may have adopted the consent
+      // first and sent its own, untagged event.
+      if (event.source === 'self' && !_storeQuarantined()) _afterQuarantineLifted();
       break;
     }
     case 'fork':
@@ -2479,14 +2479,11 @@ let _storeSubscribed = false;
 // read of the sync view; a page that never ran fbInit (unit tests) is ready.
 let _syncViewReady = true;
 let _rejudgeAfterReady = false;
-// The store's quarantined status as of the last quarantine event this page saw.
-let _wasQuarantined = false;
 
 function _subscribeStore() {
   const store = globalThis.LithiumStore;
   if (_storeSubscribed || !store || typeof store.subscribe !== 'function') return;
   _storeSubscribed = true;
-  _wasQuarantined = _storeQuarantined();
   store.subscribe(_onStoreEvent);
 }
 

@@ -651,6 +651,29 @@ describe('review I9: synthetic-cloud landing and quarantine consent each schedul
     expect(fb._isDirty()).toBe(false);
   });
 
+  // Ruling R-FIN6 (13a m2): an unlocked refresh adopting the consent record before the consenting
+  // page's own adoption still leaves that page the one upload.
+  it('consent adopted first by an unlocked refresh still schedules the upload', async () => {
+    vi.useFakeTimers();
+    const seed = seedStoreRecords(fields([...LOCAL_ITEMS, { id: 'x', type: 'mystery', name: 'Future' }]), { dirty: true });
+    const { fb, net, store, storage } = await boot({ seed, baseline: 'absent' });
+    expect(store.status().quarantined).toBe(true);
+    const local = storage.storage.local;
+    const realSet = local.set;
+    local.set = async (values) => {
+      await realSet(values);
+      if (values && 'lithium_quarantine' in values) await store.refresh();
+    };
+
+    expect(await store.quarantine.resolve('continue')).toBe('ok');
+    local.set = realSet;
+
+    await until(() => scheduled(fb), 'the upload to be scheduled');
+    await runDebounced(fb);
+    expect(net.log).toEqual(['GET', 'PATCH']);
+    expect(fb._isDirty()).toBe(false);
+  });
+
   // Ruling R-T13c: a cloud lossy landing is the synced record (no resync before consent, spec §17
   // row 27). Consent re-lands it as a dirty descendant so its normalized form is uploaded once and
   // the cloud no longer keeps the entries this version cannot read.

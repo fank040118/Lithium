@@ -103,6 +103,19 @@ describe("resolve('continue') against the locked re-read", () => {
     expect(h.eventNames()).toEqual(['quarantine:self']); // the consenting page's own event (R-T13e)
   });
 
+  // Ruling R-FIN6 (13a m2): an unlocked refresh that adopts the consent record while the consent
+  // write is still settling must not swallow the consenting page's own event.
+  it('resolve continue still emits the self event when a refresh adopted the consent first', async () => {
+    const store = await loaded(withPending());
+    h.setSpy.mockImplementation(async (obj) => {
+      await h.cs.storage.local.set(obj);
+      if (obj && 'lithium_quarantine' in obj) await store.refresh();
+    });
+    expect(await store.quarantine.resolve('continue', { prompted: store.quarantine.get() })).toBe('ok');
+    expect(store.status().quarantined).toBe(false);
+    expect(h.eventNames()).toContain('quarantine:self');
+  });
+
   it('resolve continue after another page consented writes nothing', async () => {
     const store = await loaded(withPending());
     h.cs._data.lithium_quarantine = pending({ consent: { at: 5, rawHash: 'abc' } });
