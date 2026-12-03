@@ -359,18 +359,34 @@ describe('R-LOCK8: a set that never settles (spec §11)', () => {
     expect(json(b, '__forks')).toEqual([expect.objectContaining({ overwrittenCid: rb.cid, mine: true })]);
   });
 
-  // Spec §11 R-LOCK8 says the broker hands the lock on after the lease expires plus Q, but a LIVE
-  // page keeps listing its grant in every heartbeat (rule 3) while its set hangs, so the lease never
-  // expires and every other page's write waits out waitTimeout (lock-timeout) for as long as the
-  // page stays open. Reported to the controller (Task 15 report); kept as an expected failure until
-  // the spec / lock client decide how a live page gives up a hung write's grant.
-  it.fails('a live holder whose set hangs: the next page still gets the lock after L + Q', async () => {
+  // A LIVE holder keeps heartbeating, so its lease would never run out at the broker: once its set
+  // has been in flight for L - delta the lock client stops renewing that grant (ruling R-T15a), the
+  // broker expires it L after the last heartbeat that listed it (sent before L - delta) and hands
+  // the lock on Q later.
+  it('a live holder whose set hangs stops renewing; the next page writes after L + Q, the late landing is a fork', async () => {
     const { world, pages: [a, b] } = await newtabPages();
-    world.storage.hangNext('set');
-    await issueCommit(world, a, editItem('l1', { name: 'FromA' }));
+    const { L_MS, Q_MS, DELTA_MS } = params(a);
+    const hung = world.storage.hangNext('set');
+    const start = world.clock.now();
+    const { result: late } = await issueCommit(world, a, editItem('l1', { name: 'FromA' }));
 
     const [rb] = await settle(world, [b.run(editItem('l1', { name: 'FromB' }))], { stepMs: 250 });
 
     expect(rb.status).toBe('ok');
+    const waited = world.clock.now() - start;
+    expect(waited).toBeGreaterThanOrEqual(L_MS + Q_MS);
+    expect(waited).toBeLessThan(L_MS - DELTA_MS + L_MS + Q_MS);
+    expect(item(world, 'l1').name).toBe('FromB');
+    hung.commit(); // the hung write lands after all
+    await world.clock.advance(10);
+    expect(item(world, 'l1').name).toBe('FromA');
+    expect(json(b, '__forks')).toEqual([expect.objectContaining({ overwrittenCid: rb.cid, mine: true })]);
+    // When it finally resolves, A's commit (grant lost meanwhile) goes through the lost-grant
+    // verdict: its record is the current one, so ok; B is the page told of the fork.
+    hung.resolve();
+    const [ra] = await settle(world, [late]);
+    expect(ra.status).toBe('ok');
+    expect(ra.cid).toEqual(expect.any(String));
+    expect(stored(world).cid).toBe(ra.cid);
   });
 });

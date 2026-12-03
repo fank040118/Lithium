@@ -362,12 +362,16 @@ describe('degradation (spec 4.4 降级)', () => {
     const b = await openClientPage();
     const t0 = world.clock.now();
     await acquire(a, 'd', 'data', 'ha');
-    await write(a, 'w', ['d']); // in flight
     const grantId = result(a, 'd').grantId;
 
     // M acks lost: unavailable at the heartbeat after the M-th miss window; the client closes its
-    // own port and, because a write is in flight, says hello again in the same instant.
+    // own port and, because a write is in flight, says hello again in the same instant. The write
+    // goes out at 2H, so it is younger than L - delta at downAt (an older one would already have
+    // taken its grant out of the heartbeats, R-T15a, and no miss would be counted).
     world.runtime.dropNext('toPage', M_MISSES);
+    await advanceTo(t0 + 2 * H_MS);
+    await write(a, 'w', ['d']); // in flight
+    expect(calls(a)).toEqual(['w']);
     const downAt = t0 + (M_MISSES + 1) * H_MS;
     await advanceTo(downAt);
     expect(get(a, 'T.states')).toContain('unavailable');
@@ -644,6 +648,99 @@ describe('unsettled writes (rule 6, n3)', () => {
     await finish(a, 'w');
     expect(sent(a, 'settled').map((m) => m.at)).toEqual([settledAt]);
     expect(result(b, 'gb')).toMatchObject({ status: 'granted', at: settledAt });
+  });
+});
+
+describe('R-LOCK8: a write in flight past L - delta stops renewing its grants (ruling R-T15a)', () => {
+  it('the grant leaves the heartbeats at L - delta of the write, the broker hands the lock on after L + Q, release waits for the write', async () => {
+    startWorld('rlock8-stop');
+    const { H_MS, L_MS, DELTA_MS, Q_MS } = params();
+    const a = await openClientPage();
+    const b = await openClientPage();
+    const t0 = world.clock.now();
+    await acquire(a, 'g', 'data', 'ha');
+    const grantId = result(a, 'g').grantId;
+    await write(a, 'w', ['g']); // hangs until finish()
+    const issuedAt = get(a, 'T.calls')[0].at;
+    await acquire(b, 'gb', 'data', 'hb');
+
+    // Renewed while the write is younger than L - delta (the page is alive and acked).
+    await advanceTo(issuedAt + L_MS - DELTA_MS - 1);
+    expect(a.run('G.g.invalidated')).toBe(false);
+    const listing = sent(a, 'heartbeat').filter((m) => m.grantIds.includes(grantId));
+    expect(listing.map((m) => m.at)).toEqual([t0 + H_MS, t0 + 2 * H_MS, t0 + 3 * H_MS]);
+
+    // At L - delta it is lost locally: no further write goes out on it.
+    await advanceTo(issuedAt + L_MS - DELTA_MS);
+    expect(a.run('G.g.invalidated')).toBe(true);
+    expect(await write(a, 'w2', ['g'])).toEqual({ status: 'rejected', code: 'lock-lost' });
+    expect(calls(a)).toEqual(['w']);
+
+    // No heartbeat lists it again; the broker's lease runs out L after the last one that did and
+    // the lock goes to B Q later, while A's write is still in flight.
+    const lastListed = listing.at(-1).at;
+    await advanceTo(lastListed + L_MS + Q_MS - 1);
+    expect(result(b, 'gb').status).toBe('pending');
+    await advanceTo(lastListed + L_MS + Q_MS);
+    expect(result(b, 'gb')).toMatchObject({ status: 'granted', at: lastListed + L_MS + Q_MS });
+    expect(sent(a, 'heartbeat').filter((m) => m.grantIds.includes(grantId))).toHaveLength(3);
+    expect(sent(a, 'release')).toEqual([]);
+
+    // The write lands; only now is the grant given back (the broker ignores it).
+    await finish(a, 'w');
+    expect(result(a, 'w')).toEqual({ status: 'done' });
+    expect(sent(a, 'release').map((m) => m.grantId)).toEqual([grantId]);
+    expect(holders().data).toBe(result(b, 'gb').grantId);
+  });
+
+  it('a slow write that settles before L - delta keeps its grant renewed', async () => {
+    startWorld('rlock8-slow-ok');
+    const { H_MS, L_MS, DELTA_MS } = params();
+    const a = await openClientPage();
+    const t0 = world.clock.now();
+    await acquire(a, 'g', 'data', 'ha');
+    const grantId = result(a, 'g').grantId;
+    await write(a, 'w', ['g']);
+    const issuedAt = get(a, 'T.calls')[0].at;
+
+    await advanceTo(issuedAt + L_MS - DELTA_MS - 1000);
+    await finish(a, 'w');
+    expect(result(a, 'w')).toEqual({ status: 'done' });
+    expect(a.run('G.g.isValid()')).toBe(true);
+
+    // Long after the write's L - delta, the grant is still renewed and usable.
+    await advanceTo(t0 + 2 * L_MS);
+    expect(a.run('G.g.isValid()')).toBe(true);
+    expect(sent(a, 'heartbeat').at(-1)).toMatchObject({ at: t0 + 8 * H_MS, grantIds: [grantId] });
+    expect(await write(a, 'w2', ['g'])).toEqual({ status: 'pending' });
+    await finish(a, 'w2');
+    expect(result(a, 'w2')).toEqual({ status: 'done' });
+    expect(sent(a, 'release')).toEqual([]);
+    expect(holders().data).toBe(grantId);
+  });
+
+  it('a write overdue past L - delta is still reported unsettled on a reconnect, then settled', async () => {
+    startWorld('rlock8-unsettled');
+    const { L_MS, DELTA_MS } = params();
+    const a = await openClientPage();
+    await acquire(a, 'd', 'data', 'ha');
+    const { grantId, instanceId } = result(a, 'd');
+    await write(a, 'w', ['d']);
+    const issuedAt = get(a, 'T.calls')[0].at;
+    await advanceTo(issuedAt + L_MS - DELTA_MS);
+    expect(a.run('G.d.invalidated')).toBe(true);
+
+    const killedAt = world.clock.now();
+    world.killBackground();
+    await flush();
+    const hellos = sent(a, 'hello');
+    expect(hellos).toHaveLength(2);
+    expect(hellos[1]).toMatchObject({ at: killedAt, unsettled: true, unsettledGrant: { instanceId, grantId } });
+    expect(sent(a, 'settled')).toEqual([]);
+
+    await finish(a, 'w');
+    expect(sent(a, 'settled')).toHaveLength(1);
+    expect(sent(a, 'settled')[0].conn).toBe(hellos[1].conn);
   });
 });
 

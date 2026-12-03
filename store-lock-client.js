@@ -8,6 +8,10 @@
 //  - Invalidation is one-way: onDisconnect, an ack that leaves out a grant its heartbeat listed, an
 //    ack from another instance, or a failed local lease check. Invalid grants leave the heartbeats
 //    and are released once their writes have settled (rule 2).
+//  - A write in flight for L - delta (from its issue) loses its grants: they stop being renewed, so
+//    the broker's lease runs out L after the last heartbeat that listed them and the lock moves on
+//    Q later even though this page is alive (R-LOCK8, ruling R-T15a). They are still released
+//    only after the write settles.
 //  - A write still in flight when the port drops is reported in the next hello (rule 6, n3), and
 //    `settled` follows when it lands.
 // Degradation (spec 4.4 降级): context invalidated -> 'terminal'; connect failure, no welcome in W,
@@ -61,7 +65,7 @@
     // caller only sees their facades.
     const grants = new Map();
     const recordOf = new WeakMap(); // facade -> record
-    // Writes issued through guardedWrite and not yet settled: { recs, dataRec }.
+    // Writes issued through guardedWrite and not yet settled: { recs, dataRec, issuedAt, ... }.
     const inflight = new Set();
     // guardedWrite calls waiting for the ack of their pre-write heartbeat.
     const waiters = new Set();
@@ -448,13 +452,18 @@
         && rec.instanceId === current.instanceId;
     }
 
+    function since(mono, wall) {
+      const ms = now() - mono;
+      return checkWall ? Math.max(ms, wallNow() - wall) : ms;
+    }
+
     function elapsed(rec) {
-      const mono = now() - rec.lastSentAt;
-      return checkWall ? Math.max(mono, wallNow() - rec.lastSentAtWall) : mono;
+      return since(rec.lastSentAt, rec.lastSentAtWall);
     }
 
     // Rule 1 local lease check; a failure marks the grant invalid for good.
     function checkLease(rec) {
+      expireOverdueWrites();
       if (!usable(rec)) return false;
       if (elapsed(rec) < L_MS - DELTA_MS) return true;
       invalidate(rec, 'lease expired locally');
@@ -525,6 +534,7 @@
     // n7: an ack still missing when the next heartbeat is due is one miss; M in a row is unavailable.
     function onHeartbeatTick() {
       hbTimer = null;
+      expireOverdueWrites();
       if (!needsHeartbeats()) return;
       if (lastRegularHb && !lastRegularHb.acked) {
         misses += 1;
@@ -538,6 +548,7 @@
     }
 
     function sendHeartbeat() {
+      expireOverdueWrites();
       const conn = current;
       const hb = {
         seq: ++hbSeq, hbId: hbSeq, sentAt: now(), sentAtWall: wallNow(), grantIds: listedGrantIds(conn), acked: false,
@@ -592,6 +603,7 @@
         if (!rec) throw new TypeError('guardedWrite: not a grant of this client');
         return rec;
       });
+      expireOverdueWrites();
       if (!recs.every(usable)) throw lockLost();
       if (recs.some(nearExpiry)) await prewriteHeartbeat(recs);
       // Rule 1: checked synchronously right before the write is issued, every grant of the chain.
@@ -602,7 +614,13 @@
 
     function issueWrite(recs, fn) {
       const dataRec = recs.find((r) => r.lock === 'data') || null;
-      const write = { recs, dataRec, rushed: false };
+      const write = {
+        recs, dataRec, rushed: false, issuedAt: now(), issuedAtWall: wallNow(), timer: null,
+      };
+      write.timer = setTimeout(() => {
+        write.timer = null;
+        expireOverdueWrites();
+      }, L_MS - DELTA_MS);
       inflight.add(write);
       for (const rec of recs) rec.writes += 1;
       let result;
@@ -616,8 +634,22 @@
       return result;
     }
 
+    // R-LOCK8 (ruling R-T15a): a write in flight for L - delta loses every grant it was issued
+    // under, so they leave the heartbeats and the broker's lease runs out even on a live page. The
+    // write stays in `inflight` (still reported unsettled on a reconnect, release after it settles);
+    // its caller finds the grant lost when it resolves. Run from the write's own timer, and before
+    // every heartbeat and lease check in case timers are throttled (hidden tab).
+    function expireOverdueWrites() {
+      for (const write of inflight) {
+        if (since(write.issuedAt, write.issuedAtWall) < L_MS - DELTA_MS) continue;
+        for (const rec of write.recs) invalidate(rec, 'write in flight past L - delta');
+      }
+    }
+
     function writeSettled(write) {
       inflight.delete(write);
+      if (write.timer !== null) clearTimeout(write.timer);
+      write.timer = null;
       for (const rec of write.recs) {
         rec.writes -= 1;
         if (rec.writes > 0) continue;
