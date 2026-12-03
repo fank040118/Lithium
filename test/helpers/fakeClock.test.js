@@ -259,4 +259,113 @@ describe('createFakeClock', () => {
     expect(vm.runInContext('new Date() instanceof Date', sandbox)).toBe(true);
     expect(vm.runInContext('new Date().getTime()', sandbox)).toBe(clock.wall());
   });
+
+  it('clearTimeout from a thaw-drained callback cancels the already re-queued timer run (I2)', async () => {
+    const clock = createFakeClock();
+    const log = [];
+    const id = clock.setTimeout(() => log.push('heartbeat-fired'), 10, 'p');
+    clock.freeze('p');
+    clock.deliver('p', 'port-disconnect', () => { log.push('disconnect'); clock.clearTimeout(id); });
+    await clock.advance(50);
+    await clock.thaw('p', { order: ['port-disconnect', 'timer'] });
+    await clock.flush();
+    expect(log).toEqual(['disconnect']);
+  });
+
+  it('clearInterval from a thaw-drained callback cancels the re-queued interval run', async () => {
+    const clock = createFakeClock();
+    const log = [];
+    const id = clock.setInterval(() => log.push('tick'), 10, 'p');
+    clock.freeze('p');
+    clock.deliver('p', 'port-disconnect', () => { log.push('disconnect'); clock.clearInterval(id); });
+    await clock.advance(50);
+    await clock.thaw('p', { order: ['port-disconnect'] });
+    await clock.advance(50);
+    expect(log).toEqual(['disconnect']);
+  });
+
+  it('an infinite delay is rejected by clock.setTimeout; later(fn, Infinity) never runs (I4)', async () => {
+    const clock = createFakeClock();
+    expect(() => clock.setTimeout(() => {}, Infinity)).toThrow(/never/);
+    let ran = false;
+    expect(clock.later(() => { ran = true; }, Infinity)).toBeNull();
+    await clock.advance(1e9);
+    expect(ran).toBe(false);
+    clock.later(() => { ran = true; }, 0);
+    expect(ran).toBe(true); // zero delay runs synchronously
+  });
+
+  it('page-facing timers follow browsers: Infinity / negative / > 2^31-1 run as 0', async () => {
+    const clock = createFakeClock();
+    const g = {};
+    clock.installInto(g, 'p');
+    const log = [];
+    g.setTimeout(() => log.push('inf'), Infinity);
+    g.setTimeout(() => log.push('neg'), -5);
+    g.setTimeout(() => log.push('big'), 2 ** 31);
+    g.setTimeout(() => log.push('ok'), 5);
+    await clock.flush();
+    expect(log).toEqual(['inf', 'neg', 'big']);
+    await clock.advance(5);
+    expect(log).toEqual(['inf', 'neg', 'big', 'ok']);
+  });
+
+  it('quiesce throws a clear error instead of spinning on a never-settling tracked promise (m2)', async () => {
+    const clock = createFakeClock();
+    const forever = () => clock.track(new Promise((r) => setImmediate(r)).then(forever));
+    forever();
+    await expect(clock.flush()).rejects.toThrow(/not quiescent/);
+  }, 30000);
+
+  it('discard drops queued, held and future deliveries and timers of a dead context (I1)', async () => {
+    const clock = createFakeClock();
+    const log = [];
+    clock.deliver('p', 'port-message', () => log.push('queued'));
+    clock.setTimeout(() => log.push('timer'), 10, 'p');
+    clock.freeze('q');
+    clock.deliver('q', 'port-message', () => log.push('held'));
+    clock.discard('p');
+    clock.discard('q');
+    clock.deliver('p', 'port-message', () => log.push('later'));
+    clock.setTimeout(() => log.push('later-timer'), 5, 'p');
+    await clock.thaw('q');
+    await clock.advance(100);
+    expect(log).toEqual([]);
+    expect(clock.isDiscarded('p')).toBe(true);
+  });
+
+  it('settle hands the outcome to the context through deliver and is held while frozen (C1)', async () => {
+    const clock = createFakeClock();
+    const log = [];
+    clock.freeze('p');
+    clock.settle('p', 'fetch-resolve', Promise.resolve('ok')).then((v) => log.push(v));
+    clock.settle('p', 'fetch-resolve', Promise.reject(new Error('net'))).catch((e) => log.push(e.message));
+    await clock.flush();
+    expect(log).toEqual([]);
+    expect(clock.heldLabels('p')).toEqual(['fetch-resolve', 'fetch-resolve']);
+    await clock.thaw('p');
+    expect(log).toEqual(['ok', 'net']);
+  });
+
+  it('flush waits for the tracked backend behind settle', async () => {
+    const clock = createFakeClock();
+    const log = [];
+    const slow = new Promise((r) => setTimeout(() => r('late'), 20));
+    clock.settle('p', 'fetch-resolve', clock.track(slow)).then((v) => log.push(v));
+    await clock.flush();
+    expect(log).toEqual(['late']);
+  });
+
+  it('a throwing delivery is recorded and does not abort the drain or reject flush (I6)', async () => {
+    const clock = createFakeClock();
+    const log = [];
+    clock.deliver('p', 'port-message', () => { throw new Error('boom'); });
+    clock.deliver('p', 'port-message', () => log.push('next'));
+    clock.setTimeout(() => { throw new Error('timer-boom'); }, 0, 'p');
+    await clock.flush();
+    expect(log).toEqual(['next']);
+    expect(clock.errors.map((e) => [e.ctxId, e.source, e.error.message])).toEqual([
+      ['p', 'port-message', 'boom'], ['p', 'timer', 'timer-boom'],
+    ]);
+  });
 });

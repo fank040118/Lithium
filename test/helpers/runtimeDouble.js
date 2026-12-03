@@ -7,6 +7,9 @@
 //    disconnected itself, like Chrome.
 // Connecting while no background is registered calls onWake once; the pending ports are
 // established when the background registers onConnect.
+// Listener exceptions are isolated per listener (like Chrome) and reported to clock.errors; they
+// never abort the other listeners or reject clock.flush(). delayMessages / delayDisconnect accept
+// Infinity: that lane never delivers again (order on a lane is kept, so nothing overtakes it).
 
 const DEFAULT_URL = 'chrome-extension://lithium-test/newtab.html';
 const EXTENSION_ID = 'lithium-test';
@@ -31,6 +34,17 @@ function createEvent() {
 }
 
 const DIRECTIONS = ['toPage', 'toBackground'];
+
+// Calls every listener with its own try/catch: one throwing listener must not skip the next.
+function callEach(clock, ctxId, source, fns, ...args) {
+  for (const fn of fns) {
+    try {
+      fn(...args);
+    } catch (err) {
+      clock.reportError(ctxId, source, err);
+    }
+  }
+}
 
 function assertDirection(dir) {
   if (!DIRECTIONS.includes(dir)) throw new Error(`runtimeDouble: unknown direction ${dir}`);
@@ -64,6 +78,10 @@ export function createRuntime({ clock } = {}) {
     const lane = link.lanes[dir];
     const delay = Math.max(0, messageDelay[dir] + extra);
     const due = Math.max(clock.now() + delay, lane.lastDue);
+    if (due === Infinity) {
+      lane.lastDue = Infinity; // "never": this lane is closed for good
+      return;
+    }
     if (due <= clock.now() && lane.pending === 0) {
       fn();
       return;
@@ -137,7 +155,7 @@ export function createRuntime({ clock } = {}) {
     schedule(link, dir, 0, () => {
       clock.deliver(ctxOf(link, to), 'port-message', () => {
         if (to.disconnected) return;
-        for (const fn of to.onMessage.list()) fn(clone(payload), to.port);
+        callEach(clock, ctxOf(link, to), 'port-listener', to.onMessage.list(), clone(payload), to.port);
       });
     });
   }
@@ -147,7 +165,7 @@ export function createRuntime({ clock } = {}) {
       clock.deliver(ctxOf(link, to), 'port-disconnect', () => {
         if (to.disconnected) return;
         to.disconnected = true;
-        for (const fn of to.onDisconnect.list()) fn(to.port);
+        callEach(clock, ctxOf(link, to), 'port-listener', to.onDisconnect.list(), to.port);
       });
     };
     // delayDisconnect only postpones the page -> background direction, on top of message delay.
@@ -171,7 +189,7 @@ export function createRuntime({ clock } = {}) {
     const bgEnd = link.ends.background;
     clock.deliver(link.bgCtx, 'port-connect', () => {
       if (bgEnd.disconnected) return;
-      for (const fn of bgConnect.list()) fn(bgEnd.port);
+      callEach(clock, link.bgCtx, 'port-listener', bgConnect.list(), bgEnd.port);
     });
     for (const q of link.queued) sendMessage(link, q.dir, q.payload);
     link.queued = [];

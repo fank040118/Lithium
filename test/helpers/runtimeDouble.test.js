@@ -355,4 +355,67 @@ describe('runtimeDouble', () => {
     expect(events).toEqual(['bg-disconnect', 'page-disconnect']);
     expect(() => port.postMessage({})).toThrow(/disconnected/i);
   });
+
+  it('a throwing port listener is isolated: the others still run and flush resolves (I6)', async () => {
+    const { clock, runtime, accepted } = setup();
+    const port = runtime.pageApi('p1').connect({ name: 'x' });
+    await clock.flush();
+    const got = [];
+    accepted[0].onMessage.addListener(() => { throw new Error('boom'); });
+    accepted[0].onMessage.addListener((m) => got.push(m));
+    port.onDisconnect.addListener(() => { throw new Error('dc-boom'); });
+    port.onDisconnect.addListener(() => got.push('dc'));
+    port.postMessage(1);
+    await clock.flush();
+    accepted[0].disconnect();
+    await clock.flush();
+    expect(got).toEqual([1, 'dc']);
+    expect(clock.errors.map((e) => [e.ctxId, e.source, e.error.message])).toEqual([
+      ['bg', 'port-listener', 'boom'], ['p1', 'port-listener', 'dc-boom'],
+    ]);
+  });
+
+  it('delayMessages(dir, Infinity) never delivers on that lane, nor anything queued behind it (I4)', async () => {
+    const { clock, runtime, accepted } = setup();
+    const port = runtime.pageApi('p1').connect({ name: 'x' });
+    await clock.flush();
+    const got = [];
+    accepted[0].onMessage.addListener((m) => got.push(m));
+    accepted[0].onDisconnect.addListener(() => got.push('dc'));
+    runtime.delayMessages('toBackground', Infinity);
+    port.postMessage(1);
+    runtime.delayMessages('toBackground', 0);
+    port.postMessage(2);
+    port.disconnect();
+    await clock.advance(1e9);
+    expect(got).toEqual([]);
+  });
+
+  it('kill then reconnect: the new background gets the new port and the old ctx hears nothing more', async () => {
+    const clock = createFakeClock();
+    const runtime = createRuntime({ clock });
+    const wakes = [];
+    runtime.onWake(() => wakes.push(clock.now()));
+    const old = [];
+    runtime.backgroundApi('bg#1').onConnect.addListener((p) => {
+      old.push('connect');
+      p.onMessage.addListener((m) => old.push(m));
+    });
+    const p1 = runtime.pageApi('p1').connect({ name: 'a' });
+    await clock.flush();
+    const pageLog = [];
+    p1.onDisconnect.addListener(() => pageLog.push('dc'));
+    runtime.killBackground();
+    clock.discard('bg#1');
+    await clock.flush();
+    expect(pageLog).toEqual(['dc']);
+    const p2 = runtime.pageApi('p1').connect({ name: 'b' });
+    p2.postMessage('hello');
+    expect(wakes).toHaveLength(1);
+    const fresh = [];
+    runtime.backgroundApi('bg#2').onConnect.addListener((p) => p.onMessage.addListener((m) => fresh.push(m)));
+    await clock.flush();
+    expect(fresh).toEqual(['hello']);
+    expect(old).toEqual(['connect']);
+  });
 });
