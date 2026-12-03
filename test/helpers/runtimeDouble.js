@@ -118,6 +118,7 @@ export function createRuntime({ clock } = {}) {
   }
 
   function post(link, from, message) {
+    if (link.state === 'closed') return;
     const dir = from.side === 'page' ? 'toBackground' : 'toPage';
     const payload = clone(message);
     if (messageDrops[dir] > 0) {
@@ -250,6 +251,17 @@ export function createRuntime({ clock } = {}) {
         if (link.pageCtx !== ctxId) continue;
         link.ends.page.disconnected = true;
         closeLink(link, link.ends.page);
+      }
+    },
+
+    // The browser closes a page's ports itself (bfcache entry): the background is notified at once,
+    // the page only gets its onDisconnect through clock.deliver (held while frozen, runs on thaw)
+    // and its end stays usable until then, unlike closePage where the page is the initiator.
+    evictPage(ctxId) {
+      for (const link of [...links]) {
+        if (link.pageCtx !== ctxId) continue;
+        closeLink(link, link.ends.page); // notifies the background end only
+        deliverDisconnect(link, link.ends.page);
       }
     },
 

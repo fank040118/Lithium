@@ -337,4 +337,22 @@ describe('runtimeDouble', () => {
       expect(log).toEqual([['m', 'x'], ['d']]);
     });
   });
+
+  it('evictPage notifies the background now and the frozen page only on thaw', async () => {
+    const { clock, runtime, accepted } = setup();
+    const port = runtime.pageApi('p1').connect({ name: 'lock' });
+    await clock.flush();
+    const events = [];
+    accepted[0].onDisconnect.addListener(() => events.push('bg-disconnect'));
+    port.onDisconnect.addListener(() => events.push('page-disconnect'));
+    clock.freeze('p1');
+    runtime.evictPage('p1');
+    await clock.flush();
+    expect(events).toEqual(['bg-disconnect']);
+    expect(() => port.postMessage({})).not.toThrow(); // page has not been told yet
+    expect(clock.heldLabels('p1')).toEqual(['port-disconnect']);
+    await clock.thaw('p1');
+    expect(events).toEqual(['bg-disconnect', 'page-disconnect']);
+    expect(() => port.postMessage({})).toThrow(/disconnected/i);
+  });
 });

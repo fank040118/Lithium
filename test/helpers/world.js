@@ -224,11 +224,13 @@ export function createWorld({ storageMode = 'chrome', cloud = null, coldStartMs 
       thaw: (opts) => clock.thaw(id, opts),
       hide: () => setVisibility('hidden'),
       show: () => setVisibility('visible'),
-      // Chrome drops a page's extension ports on bfcache entry (E3 decides Firefox: pass false).
+      // Chrome closes a page's extension ports on bfcache entry: the background hears at once, the
+      // page only on restore (E3 decides Firefox: pass false).
       bfcacheLeave({ disconnectPorts = true } = {}) {
         pageTransition('pagehide');
-        if (disconnectPorts) runtime.closePage(id);
+        // Frozen first so the page's own onDisconnect is held and runs on thaw, before pageshow.
         clock.freeze(id);
+        if (disconnectPorts) runtime.evictPage(id);
       },
       async bfcacheRestore(opts) {
         await clock.thaw(id, opts);

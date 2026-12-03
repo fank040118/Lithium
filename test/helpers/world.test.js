@@ -5,6 +5,7 @@ const BG_STUB = `
 const api = globalThis.browser ?? globalThis.chrome;
 globalThis.bootCount = (globalThis.bootCount || 0) + 1;
 api.runtime.onConnect.addListener((port) => {
+  port.onDisconnect.addListener(() => { (globalThis.discs = globalThis.discs || []).push('disconnect'); });
   port.onMessage.addListener(async () => {
     const cur = (await api.storage.session.get('n')).n || 0;
     await api.storage.session.set({ n: cur + 1 });
@@ -44,7 +45,14 @@ describe('world', () => {
     const page = await world.openPage();
     expect(page.errors).toEqual([]);
     expect(page.run("typeof items !== 'undefined' && typeof fbInit === 'function'")).toBe(true);
-    expect(world.storage.writes.every((w) => w.file === null || /\.js$/.test(w.file))).toBe(true);
+    // Init's own writes must be attributed to the repo script that made them (vm filename).
+    const writes = world.storage.writes.filter((w) => w.area === 'local' && w.op === 'set');
+    expect(writes.length).toBeGreaterThan(0);
+    const editRev = writes.find((w) => w.keys.includes('_fb_edit_rev'));
+    expect(editRev).toBeDefined();
+    expect(editRev.file).toBe('firebase.js');
+    expect(editRev.ctxId).toBe(page.id);
+    expect(world.storage.writes.every((w) => /^[\w.-]+\.js$/.test(w.file))).toBe(true);
   });
 
   it('classic scripts share top-level let across files', async () => {
@@ -88,14 +96,20 @@ describe('world', () => {
     await world.clock.flush();
     expect(page.run('JSON.stringify(got)')).toBe('[{"n":1}]');
 
+    page.run('port.onDisconnect.addListener(() => log.push("port-disconnect"));');
     page.bfcacheLeave();
     expect(world.clock.isFrozen(page.id)).toBe(true);
-    // Chrome drops the page's ports when it enters bfcache.
-    expect(() => page.run('port.postMessage({})')).toThrow(/disconnected/i);
+    await world.clock.flush();
+    // Chrome closes the ports on bfcache entry: the background hears now, the frozen page does not.
+    expect(world.backgroundContext.discs).toEqual(['disconnect']);
+    expect(page.run('JSON.stringify(log)')).toBe('["pagehide:true"]');
+    expect(() => page.run('port.postMessage({})')).not.toThrow();
 
     await page.bfcacheRestore();
     expect(world.clock.isFrozen(page.id)).toBe(false);
-    expect(page.run('JSON.stringify(log)')).toBe('["pagehide:true","pageshow:true"]');
+    // The held onDisconnect runs on thaw, before pageshow; only then is the port dead.
+    expect(page.run('JSON.stringify(log)')).toBe('["pagehide:true","port-disconnect","pageshow:true"]');
+    expect(() => page.run('port.postMessage({})')).toThrow(/disconnected/i);
   });
 
   it('bfcacheLeave can keep ports (Firefox)', async () => {
