@@ -92,7 +92,7 @@ describe('app.js on LithiumStore', () => {
     await world.clock.advance(100);
     expect(toastOf(page).textContent).toBe(message);
     expect(toastOf(page).classList.contains('hidden')).toBe(false);
-    page.run('items.push({ id: "n1", type: "link", name: "New", url: "https://n.example/", size: "1x1" }); saveItems()');
+    page.run('runCommit(LithiumMutations.addItem({ id: "n1", type: "link", name: "New", url: "https://n.example/", size: "1x1" }))');
     await world.clock.advance(S.DEBOUNCE_MS * 3);
 
     expect(keysWritten(world)).toEqual([]);
@@ -115,7 +115,7 @@ describe('app.js on LithiumStore', () => {
     const page = await world.openPage();
     const revBefore = editRev(world);
     world.storage.failNext('set', new Error('quota'), { keys: ['lithium_data'] });
-    await S.runSettled(world, page, 'items.push({ id: "n1", type: "link", name: "New", url: "https://n.example/", size: "1x1" }); saveItems()');
+    await S.runSettled(world, page, 'runCommit(LithiumMutations.addItem({ id: "n1", type: "link", name: "New", url: "https://n.example/", size: "1x1" }))');
     await world.clock.advance(100);
 
     expect(toastOf(page).textContent).toBe(page.run("t('store.toast.writeFailed')"));
@@ -126,7 +126,8 @@ describe('app.js on LithiumStore', () => {
     expect(S.gridNames(page)).not.toContain('New');
   });
 
-  // Review I4: the snapshot is deeply frozen but app.js mutates its globals in place.
+  // Review I4: the snapshot is deeply frozen; the mirror the page maps from it stays a plain copy, and
+  // the item edits (by id since stage 2 Task 12) land over it.
   it('rename, add and delete work on globals mapped from a frozen snapshot', async () => {
     const world = seededWorld();
     const page = await world.openPage();
@@ -134,16 +135,14 @@ describe('app.js on LithiumStore', () => {
     expect(page.run('Object.isFrozen(items) || Object.isFrozen(items[items.length - 1])')).toBe(false);
     expect(page.run('Object.isFrozen(items.find((i) => i.id === "f1").children)')).toBe(false);
 
-    // Rename in place, add to the folder (push), delete from the folder (splice), add and delete at top level.
-    page.run(`
-      const folder = findItem(items, 'f1');
-      folder.name = 'Renamed';
-      folder.children.push({ id: 'k3', type: 'link', name: 'Kid3', url: 'https://kid3.example/', size: '1x1' });
-      removeItem(items, 'k1');
-      items.push({ id: 'n1', type: 'link', name: 'New', url: 'https://n.example/', size: '1x1' });
-      removeItem(items, 'l1');
-    `);
-    await S.runSettled(world, page, 'saveItems()');
+    // Rename, add to the folder, delete from the folder, add and delete at top level.
+    for (const code of [
+      "setItemFields('f1', { name: 'Renamed' })",
+      "addItem({ id: 'k3', type: 'link', name: 'Kid3', url: 'https://kid3.example/', size: '1x1' }, { parentId: 'f1' })",
+      "removeItemById('k1')",
+      "addItem({ id: 'n1', type: 'link', name: 'New', url: 'https://n.example/', size: '1x1' })",
+      "removeItemById('l1')",
+    ]) await S.runSettled(world, page, `runCommit(LithiumMutations.${code})`);
 
     const items = stored(world).items;
     expect(items.map((i) => i.id)).toEqual(['f1', 'n1']);
@@ -339,7 +338,7 @@ describe('load fails closed on a real page (review I1)', () => {
     expect(keysWritten(world)).toEqual([]);
 
     page.run('setMainGridColumns(10, true)');
-    page.run('items.push({ id: "n1", type: "link", name: "New", url: "https://n.example/", size: "1x1" }); saveItems()');
+    page.run('runCommit(LithiumMutations.addItem({ id: "n1", type: "link", name: "New", url: "https://n.example/", size: "1x1" }))');
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     expect(keysWritten(world)).toEqual([]);
     expect(stored(world).items).toEqual(S.LOCAL_ITEMS);

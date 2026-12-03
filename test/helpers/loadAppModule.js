@@ -42,7 +42,7 @@ const EXPORTED_NAMES = [
   // (markSyncedDataChanged, migrateLegacyLocalStorage, loadAll); Task 2/3
   // use the rest — listed up front so neither task needs to modify this helper.
   'markSyncedDataChanged', 'loadAll', 'loadPrefs', 'getDisplayClocks',
-  'saveItems', 'saveWallpaper', 'saveWallpaperEffect', 'pruneWeatherCache',
+  'saveWallpaper', 'saveWallpaperEffect', 'pruneWeatherCache',
   'fetchWeatherForAllCities', 'getAllEngines', 'getSelectedEngine',
   'updateGridColumnsControls', 'setMainGridColumns',
   // Batch 3: render/dom-light functions (41 total across Tasks 1-5), added

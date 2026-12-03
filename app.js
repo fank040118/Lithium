@@ -47,9 +47,12 @@ let clocks = [];
 let mainGridColumns = DEFAULT_MAIN_GRID_COLUMNS;
 let currentFolderId = null;
 let dragState = null;
-let editingItem = null;
-let itemToDelete = null;
-let contextTarget = null;
+// UI state about items holds ids only (spec §4.7): the item is resolved from the mirror when it is
+// needed, and a write names the id, so another page's edits to other items are never carried back.
+let editingItemId = null;   // the item the edit modal edits; null while adding one
+let editingItemType = null; // its type, fixed while the modal is open (the form's draft is the DOM)
+let itemToDeleteId = null;
+let contextTargetId = null;
 let pendingIcon = '';
 let tempClocks = [];
 let toastTimer = null;
@@ -59,10 +62,8 @@ let toastTimer = null;
 // (items, customEngines, selectedEngineId, clocks, mainGridColumns) are a
 // mirror of the store snapshot (D9), assigned by applySnapshot() from the
 // store's events. Write entries submit a LithiumMutations mutator through
-// runCommit(); what the page then shows comes back as a `data` event.
-// Transitional until stage 2 Task 12: the item entries still edit `items` in
-// place before committing the whole list (saveItems); a write that does not
-// land puts the mirror back (reportCommitResult).
+// runCommit(); what the page then shows comes back as a `data` event. No
+// entry edits the mirror in place: items are changed by id (spec §4.7, D13).
 
 // Read-only notices already shown on this page (one per notice key): repeated
 // blocked edits must not spam the user.
@@ -137,9 +138,9 @@ function showReadOnlyNotice(status) {
 }
 
 // Tells the user about a non-ok write result (ruling F22) and puts the page
-// back on what the store holds: write entries may have touched the mirror
-// before committing (the transitional whole-items commits), and a write that
-// did not land must not stay on screen. Accepts a status string (prefs.set) or
+// back on what the store holds: what an entry showed ahead of the commit (a
+// slider value, a dropped item) must not stay on screen when the write did not
+// land. Accepts a status string (prefs.set) or
 // a result object. `onRetry`: re-runs the write (offered for write-unknown);
 // `onPreconditionFailed`: see runCommit.
 function reportCommitResult(result, { onRetry = null, onPreconditionFailed = null } = {}) {
@@ -546,6 +547,7 @@ function resyncFromStore({ force = false } = {}) {
   if (!force && snapshot === _appliedSnapshot) return;
   try {
     applySnapshot(snapshot);
+    closeUiOnMissingTargets();
   } catch (err) {
     console.error('[Lithium] Failed to apply the stored data, page is read-only:', err);
     LithiumStore.failClosed();
@@ -554,11 +556,33 @@ function resyncFromStore({ force = false } = {}) {
   renderDataViews();
 }
 
+// Q10 (spec §4.7, §6.2): what is open on an item that is gone from the mirror
+// (removed by another page) closes with a notice, its edit discarded; an open
+// folder that is gone returns the page to the main grid. Only over data the
+// store holds: a page emptied by a failed read is read-only, nothing was removed.
+function closeUiOnMissingTargets() {
+  if (!LithiumStore.snapshot()?.fields) return;
+  const gone = (id) => id !== null && !findItem(items, id);
+  let targetGone = false;
+  if (gone(editingItemId)) { hideEditModal(); targetGone = true; }
+  if (gone(itemToDeleteId)) { hideDeleteConfirm(); targetGone = true; }
+  if (gone(contextTargetId)) { hideContextMenu(); targetGone = true; }
+  if (currentFolderId !== null && findItem(items, currentFolderId)?.type !== 'folder') {
+    currentFolderId = null;
+    showToast(t('store.toast.folderDeleted'), 'error');
+  } else if (targetGone) {
+    showToast(t('store.toast.targetMissing'), 'error');
+  }
+}
+
 // Store events (spec §4.4 "通知"): `data` from any source and `status` (a
 // recovery load or a read-only transition may change the snapshot without a
 // data event) re-sync the page; `prefs` re-reads the wallpaper (cross-page).
+// Another page's change (or a refresh) during a drag cancels the drag (§6.2):
+// the drop would be planned on a grid the user no longer sees.
 function handleStoreEvent(event) {
   if (event.type === 'fork') handleForkEvent(event);
+  if (event.type === 'data' && dragState && (event.source === 'other-page' || event.source === 'refresh')) handleDragEnd();
   if (event.type === 'data' || event.type === 'status') resyncFromStore();
   if (event.type === 'status') syncReadFailedNotice();
   if (event.type === 'prefs') {
@@ -599,12 +623,6 @@ async function loadPrefs() {
   wallpaperBlur = prefs.blur;
   wallpaperDim = prefs.dim;
   updateEffectSlidersEnabled();
-}
-
-// Transitional (stage 2 Task 11; Task 12 replaces it with per-item mutators):
-// the item entries edit the mirror in place and commit the whole list.
-function saveItems() {
-  return runCommit(LithiumMutations.setWholeField('items', items));
 }
 
 // A wallpaper changed by another page (or by this one) is applied without a
@@ -1568,6 +1586,8 @@ function enterFolderRenameMode() {
   if (!currentFolderId) return;
   const folder = findItem(items, currentFolderId);
   if (!folder) return;
+  const folderId = folder.id;
+  const originalName = folder.name;
   const display = $('#folder-title .folder-name-display');
   const renameBtn = $('#folder-title .folder-rename-btn');
   if (!display || !renameBtn) return;
@@ -1575,7 +1595,7 @@ function enterFolderRenameMode() {
   const input = document.createElement('input');
   input.type = 'text';
   input.className = 'folder-name-input';
-  input.value = folder.name;
+  input.value = originalName;
   input.maxLength = FOLDER_NAME_MAX_LEN;
   input.setAttribute('aria-label', t('folder.renameTitle'));
 
@@ -1587,11 +1607,9 @@ function enterFolderRenameMode() {
   const commit = () => {
     if (!input.isConnected) return;
     const next = input.value.trim().slice(0, FOLDER_NAME_MAX_LEN);
-    if (next && next !== folder.name) {
-      folder.name = next;
-      saveItems();   // markSyncedDataChanged() inside saveItems handles cloud sync
-    }
-    render();   // restores display span + rename button
+    // By id (spec §6.2): applied to the folder as stored; one removed meanwhile aborts (Q10).
+    if (next && next !== originalName) runCommit(LithiumMutations.setItemFields(folderId, { name: next }));
+    render();   // restores display span + rename button; the data event shows the new name
   };
   const cancel = () => {
     if (!input.isConnected) return;
@@ -1617,7 +1635,8 @@ function setUrlFieldVisible(visible) {
 }
 
 function showEditModal(item, isInsideFolder) {
-  editingItem = item;
+  editingItemId = item ? item.id : null;
+  editingItemType = item ? item.type : null;
   pendingIcon = '';
   const overlay = $('#edit-overlay');
   overlay.classList.remove('hidden');
@@ -1650,7 +1669,8 @@ function showEditModal(item, isInsideFolder) {
 }
 
 function hideEditModal() {
-  editingItem = null;
+  editingItemId = null;
+  editingItemType = null;
   pendingIcon = '';
   $('#edit-overlay').classList.add('hidden');
   resetTypeToggle();
@@ -1778,7 +1798,7 @@ function setupQuarantineUi() {
 }
 
 function openDeleteConfirm(id) {
-  itemToDelete = id;
+  itemToDeleteId = id;
   $('#delete-overlay').classList.remove('hidden');
 }
 
@@ -1791,72 +1811,46 @@ function isEscapeBlockedByModal() {
 }
 
 function hideDeleteConfirm() {
-  itemToDelete = null;
+  itemToDeleteId = null;
   $('#delete-overlay').classList.add('hidden');
 }
 
+// Resolves the CommitResult (undefined when nothing was to delete). A target
+// already removed elsewhere aborts as target-missing (Q10).
 function confirmDelete() {
-  if (!itemToDelete) return;
-  const removeFromList = (list) => {
-    for (let i = list.length - 1; i >= 0; i--) {
-      if (list[i].id === itemToDelete) {
-        list.splice(i, 1);
-        return true;
-      }
-      if (list[i].children) removeFromList(list[i].children);
-    }
-    return false;
-  };
-  removeFromList(items);
-  saveItems();
+  if (!itemToDeleteId) return undefined;
+  const pending = runCommit(LithiumMutations.removeItemById(itemToDeleteId));
   hideDeleteConfirm();
-  render();
-  if (window.iconCache) {
-    Promise.resolve().then(() => window.iconCache.pruneOrphans(items).catch(() => {}));
-  }
+  return pending.then((result) => {
+    // The data event has re-assigned the mirror by now: prune against what is stored.
+    if (result.status === 'ok' && window.iconCache) window.iconCache.pruneOrphans(items).catch(() => {});
+    return result;
+  });
 }
 
 function handleSaveItem(e) {
   e.preventDefault();
   const name = $('#edit-name').value.trim();
-  if (!name) return;
+  if (!name) return undefined;
 
-  const isExisting = !!editingItem;
+  const isExisting = editingItemId !== null;
   const isInsideFolder = !!currentFolderId && !isExisting;
-  const type = isExisting ? editingItem.type : (isInsideFolder ? 'link' : getCurrentType());
+  const type = isExisting ? editingItemType : (isInsideFolder ? 'link' : getCurrentType());
   const url = type === 'link' ? $('#edit-url').value.trim() : undefined;
   const icon = pendingIcon || '';
 
-  if (type === 'link' && (!url || !isValidUrl(url))) return;
+  if (type === 'link' && (!url || !isValidUrl(url))) return undefined;
 
-  if (isExisting) {
-    const updateList = (list) => list.map(item => {
-      if (item.id === editingItem.id) return { ...item, name, url, icon };
-      if (item.children) return { ...item, children: updateList(item.children) };
-      return item;
-    });
-    items = updateList(items);
-  } else {
-    const newItem = {
-      id: generateId(),
-      type,
-      name,
-      url,
-      icon,
-      size: '1x1',
-      ...(type === 'folder' ? { children: [] } : {}),
-    };
-    if (currentFolderId && isInsideFolder) {
-      const folder = findItem(items, currentFolderId);
-      if (folder) folder.children.push(newItem);
-    } else {
-      items.push(newItem);
-    }
-  }
-
-  saveItems();
+  // An edit names the item's id and the form's fields only (spec §4.7): other items and fields
+  // changed elsewhere survive, a target removed meanwhile aborts as target-missing (Q10). A new
+  // item gets its id here, so a "save again" of it cannot add a second copy (ruling R-T11h).
+  const pending = isExisting
+    ? runCommit(LithiumMutations.setItemFields(editingItemId, type === 'link' ? { name, url, icon } : { name, icon }))
+    : runCommit(LithiumMutations.addItem(
+      { id: generateId(), type, name, url, icon, size: '1x1', ...(type === 'folder' ? { children: [] } : {}) },
+      isInsideFolder ? { parentId: currentFolderId } : {},
+    ));
   hideEditModal();
-  render();
 
   // For links without a user-uploaded custom icon, fetch the favicon. On edit
   // we force a re-fetch so the user can use "edit → save" to refresh a stale
@@ -1869,6 +1863,7 @@ function handleSaveItem(e) {
       } catch {}
     });
   }
+  return pending;
 }
 
 // --- FLIP drag animation helpers ---
@@ -1907,6 +1902,16 @@ function animateGridFlip(oldPositions) {
     el.addEventListener('transitionend', cleanup, { once: true });
     setTimeout(cleanup, DURATION + 60);
   });
+}
+
+// Commits a mutator that moves grid items and, once it lands (its data event has
+// re-rendered the grid), animates the moves from the positions before. Resolves
+// the CommitResult.
+async function commitWithFlip(mutator, opts) {
+  const flipSnap = captureGridPositions();
+  const result = await runCommit(mutator, opts);
+  if (result.status === 'ok') animateGridFlip(flipSnap);
+  return result;
 }
 
 function clearDragVisuals() {
@@ -1949,8 +1954,10 @@ function applyDragVisuals() {
   }
 }
 
+// The drag records the rev it started on: the drop commits with it as expectRev
+// (spec §4.7), so a drop planned on a grid changed since writes nothing (stale).
 function handleDragStart(e, id) {
-  dragState = { activeId: id, overId: null, action: null };
+  dragState = { activeId: id, overId: null, action: null, rev: LithiumStore.snapshot()?.rev };
   e.dataTransfer.setData('text/plain', id);
   e.dataTransfer.effectAllowed = 'move';
   requestAnimationFrame(() => applyDragVisuals());
@@ -2016,6 +2023,10 @@ function getGridDropTargetAtPoint(target, clientX, clientY) {
   return closest;
 }
 
+// Where a drop over an item puts the dragged one (updateDragStateForTarget).
+const DROP_ACTIONS = Object.freeze(['before', 'after', 'combine']);
+
+// Resolves the CommitResult (undefined when nothing was dropped).
 function handleDrop(e, targetId) {
   e.preventDefault();
   e.stopPropagation();
@@ -2023,23 +2034,15 @@ function handleDrop(e, targetId) {
   if (!dragState || !resolvedTargetId || dragState.activeId === resolvedTargetId) {
     dragState = null;
     clearDragVisuals();
-    return;
+    return undefined;
   }
 
-  const { activeId, action } = dragState;
+  const { activeId, action, rev } = dragState;
   dragState = null;
   clearDragVisuals();
+  if (!DROP_ACTIONS.includes(action)) return undefined;
 
-  const newItems = deepClone(items);
-  const activeItemObj = removeItem(newItems, activeId);
-  if (!activeItemObj) { render(); return; }
-
-  insertOrCombineItem(newItems, resolvedTargetId, action, activeItemObj);
-  items = newItems;
-  saveItems();
-  const flipSnap = captureGridPositions();
-  render();
-  animateGridFlip(flipSnap);
+  return commitWithFlip(LithiumMutations.moveItem(activeId, resolvedTargetId, action), { expectRev: rev });
 }
 
 function handleDragEnd() {
@@ -2062,23 +2065,14 @@ function handleDragOverFolderBg(e) {
   }
 }
 
+// Resolves the CommitResult (undefined when nothing was dropped).
 function handleDropFolderBg(e) {
   e.preventDefault();
-  if (!dragState || dragState.action !== 'move-to-main') return;
-  const { activeId } = dragState;
+  if (!dragState || dragState.action !== 'move-to-main') return undefined;
+  const { activeId, rev } = dragState;
   dragState = null;
   clearDragVisuals();
-
-  const newItems = deepClone(items);
-  const activeItemObj = removeItem(newItems, activeId);
-  if (activeItemObj) {
-    newItems.push(activeItemObj);
-    items = newItems;
-    saveItems();
-  }
-  const flipSnap = captureGridPositions();
-  render();
-  animateGridFlip(flipSnap);
+  return commitWithFlip(LithiumMutations.moveItemToMain(activeId), { expectRev: rev });
 }
 
 // Continent grouping for the timezone picker. Order = the order optgroups
@@ -2239,6 +2233,7 @@ function showContextMenu(e) {
   let html = '';
 
   if (clockArea) {
+    contextTargetId = null;
     html += `<div class="ctx-item" data-ctx="clock-settings">${SVG_EDIT} ${escapeHtml(t('contextMenu.clockSettings'))}</div>`;
   } else if (gridItem) {
     const id = gridItem.dataset.id;
@@ -2247,7 +2242,7 @@ function showContextMenu(e) {
       : findItem(items, id);
     if (!item) return;
 
-    contextTarget = item;
+    contextTargetId = item.id;
 
     if (item.type === 'link') {
       html += `<div class="ctx-item" data-ctx="open-new-tab">${SVG_EXTERNAL_LINK} ${escapeHtml(t('contextMenu.openInNewTab'))}</div>`;
@@ -2266,7 +2261,7 @@ function showContextMenu(e) {
     html += `<div class="ctx-item ctx-danger" data-ctx="delete">${SVG_TRASH} ${escapeHtml(t('contextMenu.delete'))}</div>`;
   } else {
     if (currentFolderId) return;
-    contextTarget = null;
+    contextTargetId = null;
     html += `<div class="ctx-item" data-ctx="add">${SVG_PLUS} ${escapeHtml(t('contextMenu.addShortcut'))}</div>`;
     html += `<div class="ctx-item" data-ctx="wallpaper">${SVG_IMAGE} ${escapeHtml(t('contextMenu.changeWallpaper'))}</div>`;
     if (wallpaper) {
@@ -2292,27 +2287,19 @@ function showContextMenu(e) {
 
 function hideContextMenu() {
   $('#context-menu').classList.add('hidden');
-  contextTarget = null;
+  contextTargetId = null;
 }
 
+// Resolves the CommitResult of a size change (undefined for the other actions).
 function handleContextAction(action) {
-  const item = contextTarget;
+  const id = contextTargetId;
   hideContextMenu();
+  const item = id === null ? null : findItem(items, id);
 
   if (action.startsWith('size-')) {
     const newSize = action.slice(5);
-    if (currentFolderId || !SIZES.includes(newSize) || !item) return;
-    const updateSize = (list) => list.map(it => {
-      if (it.id === item.id) return { ...it, size: newSize };
-      if (it.children) return { ...it, children: updateSize(it.children) };
-      return it;
-    });
-    items = updateSize(items);
-    saveItems();
-    const flipSnap = captureGridPositions();
-    render();
-    animateGridFlip(flipSnap);
-    return;
+    if (currentFolderId || !SIZES.includes(newSize) || !item) return undefined;
+    return commitWithFlip(LithiumMutations.setItemSize(item.id, newSize));
   }
 
   switch (action) {
@@ -2853,7 +2840,7 @@ window.addEventListener('lithium:langchange', () => {
   const editOverlay = $('#edit-overlay');
   if (editOverlay && !editOverlay.classList.contains('hidden')) {
     const titleEl = $('#edit-title');
-    if (titleEl) titleEl.textContent = editingItem ? t('dialog.edit.edit') : t('dialog.edit.add');
+    if (titleEl) titleEl.textContent = editingItemId !== null ? t('dialog.edit.edit') : t('dialog.edit.add');
     const iconBtn = $('#icon-upload-btn');
     if (iconBtn) {
       iconBtn.textContent = pendingIcon ? t('dialog.edit.iconUploadDone') : t('dialog.edit.iconUpload');

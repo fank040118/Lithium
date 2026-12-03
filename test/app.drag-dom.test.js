@@ -510,7 +510,7 @@ describe('app.js drag/dom-heavy layer', () => {
   });
 
   // ── Task 2: handleDrop ──────────────────────────────────────────────────
-  // handleDrop persists items via saveItems() → storage.set, which requires
+  // handleDrop commits a per-id move (moveItem with expectRev) → storage.set, which requires
   // createMockChromeStorage attached to globalThis.chrome BEFORE loadAppModule
   // (the closure `storage` const captures extensionStorageArea at eval time).
   // The outer beforeEach already ran loadAppModule without chrome, so this
@@ -533,16 +533,18 @@ describe('app.js drag/dom-heavy layer', () => {
       app = loadAppModule();
     });
 
-    // Drain the async saveItems() chain (handleDrop does not await it): a commit under the data
-    // lock takes several macrotasks with the in-process lock double (stage 2 Task 11).
+    // Drain the async commit chain (the tests do not await handleDrop's promise): a commit under
+    // the data lock takes several macrotasks with the in-process lock double (stage 2 Task 11).
     const flushAsync = async () => { for (let i = 0; i < 20; i += 1) await new Promise((r) => setTimeout(r, 0)); };
     let dataWrites;
 
     // Real-DOM setup: load items from storage then render the grid so the
     // .grid-item-wrap[data-id] elements exist for updateDragStateForTarget.
     // Writes of lithium_data after the load are counted (a "storage unchanged" case must see none).
+    // The page is subscribed like init(): the grid is re-rendered by the store's data event.
     async function bootstrap() {
       await app.loadAll();
+      globalThis.LithiumStore.subscribe(app.handleStoreEvent);
       app.render();
       dataWrites = 0;
       const realSet = cs.storage.local.set;
@@ -609,7 +611,7 @@ describe('app.js drag/dom-heavy layer', () => {
       expect(ids).toEqual(['x2', 'x1']);
     });
 
-    it('case 4: activeItem not found in items (removeItem returns falsy) triggers the render()-only branch; storage unchanged, no throw', async () => {
+    it('case 4: activeItem not found in items: the move aborts (target-missing); storage unchanged, no throw', async () => {
       await bootstrap();
       // 'ghost' is not in items but handleDragStart only needs an id string.
       app.handleDragStart({ dataTransfer: { setData: vi.fn() } }, 'ghost');
@@ -624,8 +626,7 @@ describe('app.js drag/dom-heavy layer', () => {
       };
       expect(() => app.handleDrop(e)).not.toThrow();
       await flushAsync();
-      // removeItem returned null → handleDrop did `render(); return;` before
-      // touching items or saveItems.
+      // moveItem found no 'ghost' under the lock → aborted, nothing written.
       expect(dataWrites).toBe(0);
       expect(cs._data.lithium_data.fields.items.map((i) => i.id)).toEqual(['x1', 'x2']);
     });
@@ -774,7 +775,7 @@ describe('app.js drag/dom-heavy layer', () => {
   // 'after' (set by updateDragStateForTarget) — never 'move-to-main'.
   // Therefore `if (!dragState || dragState.action !== 'move-to-main') return;`
   // always early-returns, and the "move item out of folder to main grid"
-  // body (deepClone + removeItem + push + saveItems + captureGridPositions
+  // body (moveItemToMain commit with expectRev + captureGridPositions
   // + render + animateGridFlip) is unreachable. Full move-out-to-main
   // coverage is left for batch 6. This batch asserts the three early-return
   // shapes: all call e.preventDefault() once, none throw, none touch

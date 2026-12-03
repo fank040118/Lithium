@@ -81,6 +81,7 @@
         readOnlyAction: 'Local data could not be read, so this action is unavailable. Reload the page and try again.',
         busy: 'Another tab is saving. Please try again in a moment.',
         targetMissing: 'This item was changed or removed in another tab, so your edit was not saved.',
+        folderDeleted: 'This folder was deleted in another tab.',
         forked: 'Your last change was overwritten by a save in another tab. The page shows the latest content; make the change again if needed.',
         lockUnavailable: 'The extension background is unavailable right now. This page is read-only and changes are not saved; reload the page later.',
         reloadRequired: 'The extension was updated or reloaded, so this page can no longer save. Reload the page.',

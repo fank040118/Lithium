@@ -46,17 +46,17 @@ describe('non-item write entries keep another page\'s concurrent change (spec §
   it('select/add/delete engine on page A keeps page B\'s concurrent clock change', async () => {
     const { world, a, b } = await twoPages({ engines: [ENGINE_X], clocks: [CLOCK_A] });
 
-    await runConcurrently(world, [[a, "selectEngine('x')"], [b, `runCommit(LithiumMutations.setWholeField('clocks', [${JSON.stringify(CLOCK_B)}]))`]]);
+    await runConcurrently(world, [[a, "selectEngine('x')"], [b, `runCommit(LithiumMutations.setClocks(clocks, [${JSON.stringify(CLOCK_B)}]))`]]);
     expect(stored(world)).toMatchObject({ selected_engine: 'x', clocks: [CLOCK_B] });
 
     await runConcurrently(world, [
       [a, "runCommit(LithiumMutations.addEngine({ id: 'y', name: 'Y', url: 'https://y.example/?q=%s' }))"],
-      [b, `runCommit(LithiumMutations.setWholeField('clocks', [${JSON.stringify(CLOCK_A)}]))`],
+      [b, `runCommit(LithiumMutations.setClocks(clocks, [${JSON.stringify(CLOCK_A)}]))`],
     ]);
     expect(stored(world).engines.map((e) => e.id)).toEqual(['x', 'y']);
     expect(stored(world).clocks).toEqual([CLOCK_A]);
 
-    await runConcurrently(world, [[a, "deleteEngine('x')"], [b, `runCommit(LithiumMutations.setWholeField('clocks', [${JSON.stringify(CLOCK_B)}]))`]]);
+    await runConcurrently(world, [[a, "deleteEngine('x')"], [b, `runCommit(LithiumMutations.setClocks(clocks, [${JSON.stringify(CLOCK_B)}]))`]]);
     expect(stored(world)).toMatchObject({ selected_engine: 'google', clocks: [CLOCK_B] });
     expect(stored(world).engines.map((e) => e.id)).toEqual(['y']);
 
@@ -112,7 +112,7 @@ describe('the page follows the store (D9)', () => {
     const { world, a, b } = await twoPages();
     const newItem = { id: 'n1', type: 'link', name: 'RemoteNew', url: 'https://n.example/', size: '1x1' };
 
-    await S.runSettled(world, a, `runCommit(LithiumMutations.setWholeField('items', [...items, ${JSON.stringify(newItem)}]))`);
+    await S.runSettled(world, a, `runCommit(LithiumMutations.addItem(${JSON.stringify(newItem)}))`);
     await S.runSettled(world, a, "runCommit(LithiumMutations.addEngine({ id: 'e1', name: 'EngineOne', url: 'https://e.example/?q=%s' }))");
     await S.runSettled(world, a, "selectEngine('e1')");
     await S.runSettled(world, a, 'setMainGridColumns(10, true)');
@@ -137,15 +137,14 @@ describe('the page follows the store (D9)', () => {
     expect(b.document.getElementById('wallpaper-bg').style.backgroundImage).toContain('BBBB');
   });
 
-  it('edits on globals mapped from a frozen snapshot take effect', async () => {
+  it('edits after a remote data event take effect (the mirror is a copy of the frozen snapshot)', async () => {
     const { world, a, b } = await twoPages();
     // A remote data event re-assigns the mirror from a new (deep-frozen) snapshot.
     await S.runSettled(world, b, 'setMainGridColumns(9, true)');
     await world.clock.advance(100);
     expect(a.run('Object.isFrozen(items) || Object.isFrozen(items[0]) || Object.isFrozen(customEngines) || Object.isFrozen(clocks)')).toBe(false);
 
-    a.run("findItem(items, 'l1').name = 'EditedInPlace'");
-    await S.runSettled(world, a, 'saveItems()');
+    await S.runSettled(world, a, "runCommit(LithiumMutations.setItemFields('l1', { name: 'EditedInPlace' }))");
 
     expect(stored(world).items.find((i) => i.id === 'l1').name).toBe('EditedInPlace');
     expect(stored(world).grid_columns).toBe(9);
@@ -166,7 +165,7 @@ describe('the page follows the store (D9)', () => {
 
     // The item entries of the failed page write nothing and queue no sync work.
     const before = JSON.stringify(world.storage.dump());
-    await S.runSettled(world, a, "items.push({ id: 'z', type: 'link', name: 'Z', url: 'https://z.example/', size: '1x1' }); saveItems()");
+    await S.runSettled(world, a, "runCommit(LithiumMutations.addItem({ id: 'z', type: 'link', name: 'Z', url: 'https://z.example/', size: '1x1' }))");
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     expect(JSON.stringify(world.storage.dump())).toBe(before);
     expect(S.requestOps(world.cloud).filter(Boolean)).toEqual([]);
@@ -219,7 +218,7 @@ describe('cloud landing through replace (D10, review I2)', () => {
     a.window.fetch = (url, options) => {
       if (armed && url.includes('/documents/users/') && (!options || !options.method || options.method === 'GET')) {
         armed = false;
-        const edit = b.run("findItem(items, 'l1').name = 'EditedOnB'; saveItems()");
+        const edit = b.run("runCommit(LithiumMutations.setItemFields('l1', { name: 'EditedOnB' }))");
         return Promise.resolve(edit).then(() => realFetch(url, options));
       }
       return realFetch(url, options);
@@ -236,7 +235,7 @@ describe('cloud landing through replace (D10, review I2)', () => {
   // The common timing: A has already applied B's data event when it pulls.
   it('another page\'s edit already applied on this page is not landed over by its pull', async () => {
     const { world, pages: [a, b] } = await syncedWorld({ pages: 2 });
-    await S.runSettled(world, b, "findItem(items, 'l1').name = 'EditedOnB'; saveItems()");
+    await S.runSettled(world, b, "runCommit(LithiumMutations.setItemFields('l1', { name: 'EditedOnB' }))");
     await world.clock.advance(50);
     expect(a.run("findItem(items, 'l1').name")).toBe('EditedOnB');
     expect(a.run('_isDirty()')).toBe(false); // A's own counters never saw the edit
@@ -289,7 +288,7 @@ describe('cloud landing through replace (D10, review I2)', () => {
     page.window.fetch = (url, options) => {
       if (armed && url.includes('/documents/users/') && (!options || !options.method || options.method === 'GET')) {
         armed = false;
-        const edit = page.run("findItem(items, 'l1').name = 'EditedAfterClick'; saveItems()");
+        const edit = page.run("runCommit(LithiumMutations.setItemFields('l1', { name: 'EditedAfterClick' }))");
         return Promise.resolve(edit).then(() => realFetch(url, options));
       }
       return realFetch(url, options);
@@ -498,10 +497,10 @@ describe('Task 11b fix round: save again only for idempotent mutators (ruling R-
     };
   }
 
-  it('a whole-field write-unknown offers no Save again', async () => {
-    const { app } = await bootUnit();
+  it('a last-writer-wins (non-idempotent) write-unknown offers no Save again', async () => {
+    const { app } = await bootUnit({ seed: seedStoreRecords({ items: [{ id: 'l1', type: 'link', name: 'L', url: 'https://l.test/', size: '1x1' }] }) });
     landedButUnknown();
-    await app.runCommit(globalThis.LithiumMutations.setWholeField('clocks', []));
+    await app.runCommit(globalThis.LithiumMutations.setItemFields('l1', { name: 'Renamed' }));
     expect(dialogOpen()).toBe(true);
     expect(document.querySelector('#store-dialog-actions [data-action="resave"]')).toBeNull();
     expect(document.querySelector('#store-dialog-actions [data-action="ignore"]')).not.toBeNull();
@@ -511,6 +510,10 @@ describe('Task 11b fix round: save again only for idempotent mutators (ruling R-
     ['setGridColumns', () => globalThis.LithiumMutations.setGridColumns(10), (f) => f.grid_columns === 10],
     ['addEngine', () => globalThis.LithiumMutations.addEngine({ id: 'e1', name: 'E', url: 'https://e.test/?q=%s' }), (f) => f.engines.length === 1],
     ['selectEngine', () => globalThis.LithiumMutations.selectEngine('bing'), (f) => f.selected_engine === 'bing'],
+    // Task 12 (R-T11h hand-off): a re-run after a landed add adds no duplicate.
+    ['addItem', () => globalThis.LithiumMutations.addItem({ id: 'n1', type: 'link', name: 'N', url: 'https://n.test/', size: '1x1' }),
+      // normalize would re-id a duplicate, so count by content as well as by id
+      (f) => f.items.filter((i) => i.id === 'n1').length === 1 && f.items.filter((i) => i.url === 'https://n.test/').length === 1],
   ])('idempotent re-run after a landed first write changes nothing (%s)', async (_name, make, check) => {
     const { app, cs, toastSpy } = await bootUnit();
     landedButUnknown();
@@ -592,7 +595,7 @@ describe('Task 11b: clock panel question (Q5)', () => {
     const { world, a, b } = await twoPages({ clocks: [CLOCK_A] });
     a.run('showClockSettings()');
     a.document.getElementById('clock-list').innerHTML = '<select class="clock-tz-select"><option value="Europe/London" data-key="london" selected></option></select>';
-    await S.runSettled(world, b, `runCommit(LithiumMutations.setWholeField('clocks', [${JSON.stringify(CLOCK_B)}]))`);
+    await S.runSettled(world, b, `runCommit(LithiumMutations.setClocks(clocks, [${JSON.stringify(CLOCK_B)}]))`);
     await world.clock.advance(50);
     await S.runSettled(world, a, 'saveClockSettings()');
     const overlay = a.document.getElementById('store-dialog-overlay');

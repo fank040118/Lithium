@@ -162,6 +162,26 @@ describe('addItem', () => {
     expect(d.items[0].name).toBe('renamed elsewhere');
     expect(d.grid_columns).toBe(4);
   });
+
+  // Ruling R-T11h: a re-run after a landed first add ("save again") must not add a second copy.
+  it('is a no-op when an item with that id is already stored, at any depth and whatever its content', () => {
+    for (const [id, opts] of [['b', {}], ['c', {}], ['c', { parentId: 'f' }], ['b', { targetId: 'a', action: 'after' }]]) {
+      const d = draftOf();
+      const before = JSON.stringify(d);
+      expect(apply(M().addItem(link({ id, name: 'other content' }), opts), d).verdict).toBeUndefined();
+      expect(JSON.stringify(d)).toBe(before);
+    }
+  });
+
+  it('a re-run on the draft its first run produced changes nothing', () => {
+    const mutator = M().addItem(link({ id: 'n' }), { parentId: 'f' });
+    const d = draftOf();
+    apply(mutator, d);
+    const once = JSON.stringify(d);
+    apply(mutator, d);
+    expect(JSON.stringify(d)).toBe(once);
+    expect(ids(d.items[2].children)).toEqual(['c', 'n']);
+  });
 });
 
 describe('removeItemById', () => {
@@ -384,35 +404,6 @@ describe('setGridColumns', () => {
   });
 });
 
-describe('setWholeField (transitional)', () => {
-  it('replaces the named synced field with a copy', () => {
-    const d = draftOf();
-    const items = [link({ id: 'only' })];
-    apply(M().setWholeField('items', items), d);
-    expect(ids(d.items)).toEqual(['only']);
-    expect(d.items).not.toBe(items);
-  });
-
-  it('refuses a name outside the synced fields (programming error)', () => {
-    expect(() => M().setWholeField('wallpaper', 1)).toThrow(TypeError);
-  });
-
-  it('preserves a concurrent change to another item or field', () => {
-    const d = draftOf();
-    d.grid_columns = 4;
-    apply(M().setWholeField('items', []), d);
-    expect(d.grid_columns).toBe(4);
-  });
-
-  it('setWholeField with null is treated as missing', () => {
-    const d = draftOf();
-    apply(M().setWholeField('items', null), d);
-    const n = globalThis.LithiumNormalize.normalize(d, 'local');
-    expect(n.lossy).toBe(false);
-    expect(n.fields.items).toEqual(globalThis.LithiumNormalize.getDefaultData());
-  });
-});
-
 describe('through LithiumStore.commit', () => {
   let h;
   afterEach(() => { vi.useRealTimers(); });
@@ -433,14 +424,17 @@ describe('through LithiumStore.commit', () => {
 // Ruling R-T11h: only mutators whose re-run on a fresh snapshot is harmless are marked idempotent
 // (the page offers "save again" after a write of unknown outcome only for those).
 describe('idempotent marks', () => {
-  it('marks setGridColumns, selectEngine, addEngine and setClocks; never setWholeField or the item and delete mutators', () => {
+  it('marks setGridColumns, selectEngine, addEngine, setClocks and addItem; never the last-writer-wins item edits, moves or deletes', () => {
     expect(M().setGridColumns(9).idempotent).toBe(true);
     expect(M().selectEngine('bing').idempotent).toBe(true);
     expect(M().addEngine({ id: 'e9', name: 'E', url: 'u' }).idempotent).toBe(true);
     expect(M().setClocks([], []).idempotent).toBe(true);
-    expect(M().setWholeField('items', []).idempotent).toBeUndefined();
+    expect(M().addItem(link()).idempotent).toBe(true);
     expect(M().deleteEngine('e1').idempotent).toBeUndefined();
-    expect(M().addItem(link()).idempotent).toBeUndefined();
+    expect(M().setItemFields('a', { name: 'x' }).idempotent).toBeUndefined();
+    expect(M().setItemSize('a', '2x2').idempotent).toBeUndefined();
+    expect(M().moveItem('a', 'b', 'after').idempotent).toBeUndefined();
+    expect(M().moveItemToMain('a').idempotent).toBeUndefined();
     expect(M().removeItemById('x').idempotent).toBeUndefined();
   });
 });

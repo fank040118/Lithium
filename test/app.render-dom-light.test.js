@@ -87,7 +87,7 @@ describe('app.js render/dom-light layer', () => {
       app.hideContextMenu();
       expect(menu.classList.contains('hidden')).toBe(true);
     });
-    // contextTarget is a private closure variable with no public getter;
+    // contextTargetId is a private closure variable with no public getter;
     // only the DOM side effect is verifiable from this test file.
   });
 
@@ -1362,7 +1362,8 @@ describe('app.js render/dom-light layer', () => {
 
   // Batch 3, Task 5 (final task of this batch): delete confirm + form save +
   // context menu — 4 functions. confirmDelete/handleSaveItem write through
-  // chrome.storage (via saveItems), so per Global Constraint 7 those
+  // chrome.storage (per-id commits; the grid is re-rendered by the store's data
+  // event, so those tests subscribe handleStoreEvent like init()). Per Global Constraint 7 those
   // describes attach createMockChromeStorage to globalThis.chrome BEFORE
   // loadAppModule() re-evaluates app.js. showContextMenu/handleContextAction
   // need a synchronous requestAnimationFrame stub (showContextMenu's
@@ -1382,13 +1383,16 @@ describe('app.js render/dom-light layer', () => {
   //    `currentFolderId || ...` can never be the reason for the early return
   //    here.
   describe('confirmDelete', () => {
-    it('removes the target item from `items`, persists via saveItems, hides the delete overlay, and re-renders', async () => {
+    it('removes the target item from `items`, persists by id, hides the delete overlay, and re-renders', async () => {
       const cs = createMockChromeStorage({
         startpage_items: [{ id: 'a', type: 'link', name: 'A', url: 'https://a', size: '1x1' }],
       });
       globalThis.chrome = { storage: { local: cs.storage.local } };
       const localApp = loadAppModule();
       await localApp.loadAll();
+      globalThis.LithiumStore.subscribe(localApp.handleStoreEvent);
+      localApp.render();
+      expect(document.getElementById('grid-container').querySelector('[data-id="a"]')).not.toBeNull();
       localApp.openDeleteConfirm('a');
       const overlay = document.getElementById('delete-overlay');
       expect(overlay.classList.contains('hidden')).toBe(false);
@@ -1410,25 +1414,25 @@ describe('app.js render/dom-light layer', () => {
       expect(overlay.classList.contains('hidden')).toBe(true);
     });
 
-    it('fire-and-forget prunes orphans via window.iconCache.pruneOrphans(items) once the microtask queue flushes', async () => {
+    it('prunes orphans via window.iconCache.pruneOrphans(items) once the delete has landed', async () => {
       const cs = createMockChromeStorage({
         startpage_items: [{ id: 'a', type: 'link', name: 'A', url: 'https://a', size: '1x1' }],
       });
       globalThis.chrome = { storage: { local: cs.storage.local } };
       const localApp = loadAppModule();
       await localApp.loadAll();
+      globalThis.LithiumStore.subscribe(localApp.handleStoreEvent);
       localApp.openDeleteConfirm('a');
       const pruneOrphans = vi.fn().mockResolvedValue();
       window.iconCache = { pruneOrphans };
 
-      localApp.confirmDelete();
-      await Promise.resolve();
+      const result = await localApp.confirmDelete();
 
+      expect(result.status).toBe('ok');
+      expect(cs._data.lithium_data.fields.items).toEqual([]); // the commit has landed
       expect(pruneOrphans).toHaveBeenCalledTimes(1);
-      // 'a' was already spliced out of the closure's `items` array by the
-      // time the fire-and-forget .then() callback runs.
+      // The store's data event re-assigned the mirror before the commit resolved: 'a' is gone.
       expect(pruneOrphans).toHaveBeenCalledWith([]);
-      await vi.waitFor(() => expect(cs._data.lithium_data.fields.items).toEqual([])); // the commit has landed
     });
 
     it('does not throw when window.iconCache is undefined (no prune attempted)', async () => {
@@ -1452,11 +1456,12 @@ describe('app.js render/dom-light layer', () => {
       delete globalThis.render;
     });
 
-    it('adds a new top-level link item, persists via saveItems, hides the modal, and re-renders (currentFolderId is always null here, so only the top-level-add path is reachable — Known Limitation)', async () => {
+    it('adds a new top-level link item, persists it by id, hides the modal, and re-renders (currentFolderId is always null here, so only the top-level-add path is reachable — Known Limitation)', async () => {
       const cs = createMockChromeStorage({ startpage_items: [] });
       globalThis.chrome = { storage: { local: cs.storage.local } };
       const localApp = loadAppModule();
       await localApp.loadAll();
+      globalThis.LithiumStore.subscribe(localApp.handleStoreEvent);
       localApp.showEditModal(null, false); // getCurrentType() -> 'link' (fixture default active type-btn)
       document.getElementById('edit-name').value = 'X';
       document.getElementById('edit-url').value = 'https://x.com';
@@ -1508,7 +1513,7 @@ describe('app.js render/dom-light layer', () => {
       await localApp.loadAll();
       // showEditModal's `item` argument only needs to be shaped like the
       // real item (matched by id, not by reference) to drive
-      // editingItem/pendingIcon.
+      // editingItemId/editingItemType/pendingIcon.
       localApp.showEditModal({ id: 'e1', type: 'link', name: 'Old', url: 'https://old.com', icon: 'data:existing' }, false);
       document.getElementById('edit-name').value = 'New';
       document.getElementById('edit-url').value = 'https://new.com';
@@ -1522,7 +1527,7 @@ describe('app.js render/dom-light layer', () => {
       expect(cs._data.lithium_data.fields.items).toHaveLength(1); // no new item added
     });
 
-    it('fetches the favicon via window.iconCache.ensureIconForUrl for a new icon-less link, then fire-and-forget re-renders a second time once it resolves', async () => {
+    it('fetches the favicon via window.iconCache.ensureIconForUrl for a new icon-less link, then fire-and-forget re-renders once it resolves', async () => {
       const cs = createMockChromeStorage({});
       globalThis.chrome = { storage: { local: cs.storage.local } };
       const localApp = loadAppModule();
@@ -1531,9 +1536,9 @@ describe('app.js render/dom-light layer', () => {
       document.getElementById('edit-name').value = 'Y';
       document.getElementById('edit-url').value = 'https://y.com';
       // Intercept every unqualified render() call (the classic-script
-      // globalThis trick) so the synchronous call and the later
-      // fire-and-forget call can be told apart by count, since the DOM's
-      // final state looks identical either way.
+      // globalThis trick) so the fire-and-forget call can be counted, since
+      // the DOM's final state looks identical either way. The entry itself
+      // does not render (the store's data event does; not subscribed here).
       const renderSpy = vi.fn();
       globalThis.render = renderSpy;
       const ensureIconForUrl = vi.fn().mockResolvedValue('data:image/png;base64,ZZZ');
@@ -1542,7 +1547,7 @@ describe('app.js render/dom-light layer', () => {
 
       localApp.handleSaveItem(e);
 
-      expect(renderSpy).toHaveBeenCalledTimes(1); // the synchronous call
+      expect(renderSpy).not.toHaveBeenCalled(); // no synchronous render: the data event renders
       // ensureIconForUrl is only invoked inside the fire-and-forget
       // .then(async () => ...) callback, so it has not run yet synchronously.
       expect(ensureIconForUrl).not.toHaveBeenCalled();
@@ -1552,7 +1557,7 @@ describe('app.js render/dom-light layer', () => {
       await Promise.resolve();
 
       expect(ensureIconForUrl).toHaveBeenCalledWith('https://y.com', { force: false });
-      expect(renderSpy).toHaveBeenCalledTimes(2); // the fire-and-forget async call after dataURL resolves
+      expect(renderSpy).toHaveBeenCalledTimes(1); // the fire-and-forget async call after dataURL resolves
       await vi.waitFor(() => expect(cs._data.lithium_data.fields.items.map((i) => i.name)).toContain('Y')); // commits landed
     });
 
@@ -1725,7 +1730,7 @@ describe('app.js render/dom-light layer', () => {
       delete globalThis.animateGridFlip;
     });
 
-    it('updates the item size to 2x2, drives the intercepted B-group functions (captureGridPositions/animateGridFlip), and persists via saveItems', async () => {
+    it('updates the item size to 2x2 by id, drives the intercepted B-group functions (captureGridPositions/animateGridFlip), and persists it', async () => {
       const cs = createMockChromeStorage({
         startpage_items: [{ id: 'ct1', type: 'link', name: 'CT', url: 'https://ct.com', size: '1x1' }],
       });
@@ -1739,7 +1744,7 @@ describe('app.js render/dom-light layer', () => {
       await localApp.loadAll();
       localApp.render();
       const card = document.querySelector('.grid-item-wrap[data-id="ct1"] .grid-item-card');
-      // contextTarget has no independent setter; it can only be set by a
+      // contextTargetId has no independent setter; it can only be set by a
       // real showContextMenu() call on a real grid-item-card.
       localApp.showContextMenu({ preventDefault: vi.fn(), target: card, clientX: 0, clientY: 0 });
 
@@ -1751,7 +1756,7 @@ describe('app.js render/dom-light layer', () => {
       expect(globalThis.animateGridFlip).toHaveBeenCalledWith([]);
     });
 
-    it('returns early (no size change, B-group functions untouched) when action is size-* but contextTarget was never set via showContextMenu', () => {
+    it('returns early (no size change, B-group functions untouched) when action is size-* but contextTargetId was never set via showContextMenu', () => {
       globalThis.captureGridPositions = vi.fn().mockReturnValue([]);
       globalThis.animateGridFlip = vi.fn();
 
@@ -1778,7 +1783,7 @@ describe('app.js render/dom-light layer', () => {
       localApp.handleContextAction('size-bogus');
       for (let i = 0; i < 20; i += 1) await new Promise((r) => setTimeout(r, 0)); // a commit would land by now
 
-      expect(setSpy).not.toHaveBeenCalled(); // saveItems() never reached
+      expect(setSpy).not.toHaveBeenCalled(); // no commit was made
       expect(cs._data.lithium_data.fields.items[0].size).toBe('1x1');
       expect(globalThis.captureGridPositions).not.toHaveBeenCalled();
     });

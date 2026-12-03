@@ -210,15 +210,15 @@ describe('app.js storage/state (batch 2, task 1)', () => {
   // Closure state is populated via loadAll() (see file header note). saveWallpaper and
   // saveWallpaperEffect deliberately do NOT call markSyncedDataChanged.
 
-  describe('saveItems', () => {
-    it('an unchanged mirror commits nothing and marks nothing (D3)', async () => {
+  describe('item commits', () => {
+    it('an item edit that changes nothing commits nothing and marks nothing (D3)', async () => {
       seed({ items: [{ id: '1', type: 'link', name: '', size: '1x1' }] });
       const markMock = vi.fn().mockResolvedValue();
       globalThis.markLocalCloudDataChanged = markMock;
       await app.loadAll();
       const setSpy = vi.spyOn(cs.storage.local, 'set');
 
-      expect((await app.saveItems()).status).toBe('unchanged');
+      expect((await app.runCommit(globalThis.LithiumMutations.setItemFields('1', { name: '' }))).status).toBe('unchanged');
 
       expect(setSpy).not.toHaveBeenCalled();
       expect(markMock).not.toHaveBeenCalled();
@@ -604,7 +604,7 @@ describe('app.js storage/state (batch 2, task 1)', () => {
 
       await app.loadAll();
 
-      await app.saveItems();
+      await app.runCommit(globalThis.LithiumMutations.setItemFields('1', { name: 'x' }));
       await app.setMainGridColumns(10, true);
       await app.markSyncedDataChanged({ reason: 'edit' });
 
@@ -648,8 +648,8 @@ describe('app.js storage/state (batch 2, task 1)', () => {
       // The state firebase.js reads to gate every sync task (stage 1 Task 5: status().readOnly).
       expect(globalThis.LithiumStore.status().readOnly).toBe(true);
 
-      await app.saveItems();
-      await app.saveItems();
+      await app.runCommit(globalThis.LithiumMutations.setItemFields('1', { name: 'x' }));
+      await app.runCommit(globalThis.LithiumMutations.setItemFields('1', { name: 'x' }));
 
       expect(setSpy).not.toHaveBeenCalled();
       expect(warnSpy).toHaveBeenCalledWith(
@@ -675,7 +675,7 @@ describe('app.js storage/state (batch 2, task 1)', () => {
 
       expect(globalThis.LithiumStore.status().readOnly).toBe(true);
       const setSpy = vi.spyOn(cs.storage.local, 'set');
-      await app.saveItems();
+      await app.runCommit(globalThis.LithiumMutations.setItemFields('1', { name: 'x' }));
       expect(setSpy).not.toHaveBeenCalled();
     });
 
@@ -717,7 +717,7 @@ describe('app.js storage/state (batch 2, task 1)', () => {
         await appNoChrome.loadAll();
         expect(globalThis.LithiumStore.status()).toMatchObject({ load: 'read-failed', readOnly: true });
 
-        await appNoChrome.saveItems();
+        await appNoChrome.runCommit(globalThis.LithiumMutations.setItemFields('1', { name: 'x' }));
 
         expect(setItemSpy).not.toHaveBeenCalled();
       });

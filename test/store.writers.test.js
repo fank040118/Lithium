@@ -101,11 +101,10 @@ describe('storage.local writers (D1)', () => {
     await S.signInThroughForm(world, page, 'user@example.com');
     // Every app.js save path: items, engines, clocks, grid columns, wallpaper prefs (stage 2
     // Task 11: commits under the data lock, so each is driven on the world clock).
-    page.run("items.push({ id: 'w1', type: 'link', name: 'W', url: 'https://w.example/', size: '1x1' })");
-    await S.runSettled(world, page, 'saveItems()');
+    await S.runSettled(world, page, "runCommit(LithiumMutations.addItem({ id: 'w1', type: 'link', name: 'W', url: 'https://w.example/', size: '1x1' }))");
     await S.runSettled(world, page, "runCommit(LithiumMutations.addEngine({ id: 'e1', name: 'E1', url: 'https://e1.example/?q=%s' }))");
     await S.runSettled(world, page, "selectEngine('e1')");
-    await S.runSettled(world, page, "runCommit(LithiumMutations.setWholeField('clocks', [{ id: 'c9', tz: 'Asia/Tokyo', key: 'tokyo' }]))");
+    await S.runSettled(world, page, "runCommit(LithiumMutations.setClocks(clocks, [{ id: 'c9', tz: 'Asia/Tokyo', key: 'tokyo' }]))");
     await S.runSettled(world, page, 'setMainGridColumns(10, true)');
     page.run('wallpaperBlur = 4');
     await S.runSettled(world, page, "saveWallpaperEffect('blur')");
