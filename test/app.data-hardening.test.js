@@ -55,9 +55,24 @@ describe('app.js data-hardening layer', () => {
       expect('id' in input[2]).toBe(false);
     });
 
-    it('sanitizeItemsShape coerces unknown types to link and strips stray children', () => {
+    // §9 stage 1: unknown types are no longer coerced into links; the entry is
+    // dropped and the loss is reported (lossy) so the caller can quarantine.
+    it('sanitizeItemsShape drops unknown types (lossy) instead of coercing them to link', () => {
+      const raw = [{ id: 'a', type: 'banana', children: [{ id: 'b' }] }];
+      const result = app.sanitizeItemsShape(raw);
+
+      expect(result.items).toEqual([]);
+      expect(result.changed).toBe(true);
+
+      const detail = globalThis.LithiumNormalize.normalize({ items: raw }, 'local');
+      expect(detail.lossy).toBe(true);
+      expect(detail.droppedCount).toBe(1);
+      expect(detail.notes).toContain('items.unknown-type');
+    });
+
+    it('sanitizeItemsShape strips stray children from links', () => {
       const result = app.sanitizeItemsShape([
-        { id: 'a', type: 'banana', children: [{ id: 'b' }] },
+        { id: 'a', type: 'link', name: 'A', children: [{ id: 'b' }] },
       ]);
 
       expect(result.items[0].type).toBe('link');

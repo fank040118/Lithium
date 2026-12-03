@@ -1,58 +1,16 @@
-const DEFAULT_ENGINES = [
-  { id: 'google',     name: 'Google',     url: 'https://www.google.com/search?q=%s' },
-  { id: 'bing',       name: 'Bing',       url: 'https://www.bing.com/search?q=%s' },
-  { id: 'duckduckgo', name: 'DuckDuckGo', url: 'https://duckduckgo.com/?q=%s' },
-];
+// Pure data helpers (defaults, normalization, size authority) live in
+// store-normalize.js (LithiumNormalize); the names below are thin aliases so
+// existing call sites keep working.
+const DEFAULT_ENGINES = LithiumNormalize.DEFAULT_ENGINES;
+const TIMEZONE_CITIES = LithiumNormalize.TIMEZONE_CITIES;
+const DEFAULT_CLOCKS = LithiumNormalize.DEFAULT_CLOCKS;
+const DEFAULT_MAIN_GRID_COLUMNS = LithiumNormalize.DEFAULT_MAIN_GRID_COLUMNS;
+const MIN_MAIN_GRID_COLUMNS = LithiumNormalize.MIN_MAIN_GRID_COLUMNS;
+const MAX_MAIN_GRID_COLUMNS = LithiumNormalize.MAX_MAIN_GRID_COLUMNS;
 
-// Build DEFAULT_DATA lazily so the folder name resolves through i18n at the time
-// of first use (after i18n.js has registered dictionaries).
 function getDefaultData() {
-  return [
-    { id: '1', type: 'link', name: 'GitHub', url: 'https://github.com', icon: '', size: '1x1' },
-    { id: '2', type: 'link', name: 'YouTube', url: 'https://youtube.com', icon: '', size: '1x1' },
-    {
-      id: '3', type: 'folder', name: t('defaults.folderName'), size: '1x1', children: [
-        { id: '3-1', type: 'link', name: 'Figma', url: 'https://figma.com', icon: '', size: '1x1' },
-        { id: '3-2', type: 'link', name: 'Dribbble', url: 'https://dribbble.com', icon: '', size: '1x1' },
-      ],
-    },
-  ];
+  return LithiumNormalize.getDefaultData();
 }
-
-const TIMEZONE_CITIES = [
-  { tz: 'Asia/Shanghai', key: 'beijing' },
-  { tz: 'Asia/Tokyo', key: 'tokyo' },
-  { tz: 'Asia/Seoul', key: 'seoul' },
-  { tz: 'Asia/Singapore', key: 'singapore' },
-  { tz: 'Asia/Hong_Kong', key: 'hongKong' },
-  { tz: 'Asia/Taipei', key: 'taipei' },
-  { tz: 'Asia/Kolkata', key: 'mumbai' },
-  { tz: 'Asia/Dubai', key: 'dubai' },
-  { tz: 'Asia/Bangkok', key: 'bangkok' },
-  { tz: 'Europe/London', key: 'london' },
-  { tz: 'Europe/Paris', key: 'paris' },
-  { tz: 'Europe/Berlin', key: 'berlin' },
-  { tz: 'Europe/Moscow', key: 'moscow' },
-  { tz: 'Europe/Rome', key: 'rome' },
-  { tz: 'Europe/Madrid', key: 'madrid' },
-  { tz: 'America/New_York', key: 'newYork' },
-  { tz: 'America/Chicago', key: 'chicago' },
-  { tz: 'America/Denver', key: 'denver' },
-  { tz: 'America/Los_Angeles', key: 'losAngeles' },
-  { tz: 'America/Sao_Paulo', key: 'saoPaulo' },
-  { tz: 'America/Vancouver', key: 'vancouver' },
-  { tz: 'America/Mexico_City', key: 'mexicoCity' },
-  { tz: 'Pacific/Auckland', key: 'auckland' },
-  { tz: 'Australia/Sydney', key: 'sydney' },
-  { tz: 'Australia/Melbourne', key: 'melbourne' },
-  { tz: 'Pacific/Honolulu', key: 'honolulu' },
-  { tz: 'Africa/Cairo', key: 'cairo' },
-  { tz: 'Africa/Johannesburg', key: 'johannesburg' },
-];
-
-const DEFAULT_CLOCKS = [
-  { id: 'c1', tz: 'Asia/Shanghai', key: 'beijing' },
-];
 
 // Helper: resolve a clock entry's localized display name. Prefers the i18n
 // `key` field; falls back to legacy `city` string for entries that haven't
@@ -63,33 +21,14 @@ function getClockCityName(entry) {
   return entry.city || '';
 }
 
-// Helper: find the i18n key for a given IANA timezone string.
 function getCityKeyForTz(tz) {
-  const found = TIMEZONE_CITIES.find(entry => entry.tz === tz);
-  return found ? found.key : null;
+  return LithiumNormalize.getCityKeyForTz(tz);
 }
 
-// Migrate legacy clock entries shaped as { tz, city } into { tz, key, city? }.
-// If the tz matches a known TIMEZONE_CITIES row we drop the stale `city`
-// string; otherwise we keep `city` as a fallback so the user doesn't lose
-// their label for an unknown zone.
 function migrateClocks(list) {
-  if (!Array.isArray(list)) return list;
-  return list.map(entry => {
-    if (!entry || typeof entry !== 'object') return entry;
-    if (entry.key) return entry;
-    const inferredKey = getCityKeyForTz(entry.tz);
-    if (inferredKey) {
-      const { city, ...rest } = entry;
-      return { ...rest, key: inferredKey };
-    }
-    return entry;
-  });
+  return LithiumNormalize.migrateClocks(list);
 }
 
-const DEFAULT_MAIN_GRID_COLUMNS = 8;
-const MIN_MAIN_GRID_COLUMNS = 6;
-const MAX_MAIN_GRID_COLUMNS = 12;
 const MAIN_GRID_TRACK_SIZE = 80;
 const MAIN_GRID_GAP = 16;
 const MAIN_CONTENT_SIDE_PADDING = 48;
@@ -309,11 +248,11 @@ function handleManagedImageError(img) {
 }
 
 function generateId() {
-  return Math.random().toString(36).substring(2, 11);
+  return LithiumNormalize.generateId();
 }
 
 function deepClone(obj) {
-  return JSON.parse(JSON.stringify(obj));
+  return LithiumNormalize.deepClone(obj);
 }
 
 function escapeHtml(s) {
@@ -339,9 +278,7 @@ function escapeSelectorValue(s) {
 }
 
 function clampMainGridColumns(value) {
-  const parsed = parseInt(value, 10);
-  if (Number.isNaN(parsed)) return DEFAULT_MAIN_GRID_COLUMNS;
-  return Math.max(MIN_MAIN_GRID_COLUMNS, Math.min(MAX_MAIN_GRID_COLUMNS, parsed));
+  return LithiumNormalize.clampMainGridColumns(value);
 }
 
 function getMainGridMaxWidth(columns = mainGridColumns) {
@@ -384,129 +321,23 @@ function setMainGridColumns(value, persist = false) {
   if (persist) saveMainGridColumns();
 }
 
-const SIZES = ['1x1', '1x2', '2x1', '2x2', '2x4', '4x2'];
+const SIZES = LithiumNormalize.SIZES;
 const SIZE_LABELS = { '1x1': '1×1', '1x2': '1×2', '2x1': '2×1', '2x2': '2×2', '2x4': '2×4', '4x2': '4×2' };
 function getItemSize(item) {
-  return SIZES.includes(item.size) ? item.size : '1x1';
+  return LithiumNormalize.getItemSize(item);
 }
 
 function normalizeFolderChildItemSizes(list, insideFolder = false) {
-  let changed = false;
-  const normalizedItems = list.map(item => {
-    let nextItem = item;
-    const normalizedSize = insideFolder ? '1x1' : getItemSize(item);
-
-    if (item.size !== normalizedSize) {
-      nextItem = { ...nextItem, size: normalizedSize };
-      changed = true;
-    }
-
-    if (Array.isArray(item.children)) {
-      const childResult = normalizeFolderChildItemSizes(item.children, true);
-      if (childResult.changed) {
-        nextItem = nextItem === item ? { ...nextItem } : nextItem;
-        nextItem.children = childResult.items;
-        changed = true;
-      }
-    }
-
-    return nextItem;
-  });
-
-  return { items: normalizedItems, changed };
+  return LithiumNormalize.normalizeFolderChildItemSizes(list, insideFolder);
 }
 
-// Shape sanitizer for item lists arriving from local storage or cloud
-// payloads: drops non-object entries, repairs id/name/type, guarantees an
-// array-valued `children` on every surviving item, then delegates size
-// normalization to normalizeFolderChildItemSizes (the single size authority).
-// Never mutates the input list or its entries; returns { items, changed }.
+// Items-field wrapper over LithiumNormalize.normalize for call sites that have
+// not moved to the store yet. Returns { items, changed }; `changed` also covers
+// dropped entries (unknown types, invalid weather, ...), which no longer get
+// coerced into links (§9 stage 1). Never mutates the input.
 function sanitizeItemsShape(list) {
-  function isPlainObject(value) {
-    return !!value && typeof value === 'object' && !Array.isArray(value);
-  }
-
-  function sanitizeEntry(entry) {
-    let changed = false;
-    let nextItem = entry;
-
-    if (typeof entry.id !== 'string' || entry.id === '') {
-      nextItem = { ...nextItem, id: generateId() };
-      changed = true;
-    }
-
-    if (typeof entry.name !== 'string') {
-      nextItem = { ...nextItem, name: String(entry.name ?? '') };
-      changed = true;
-    }
-
-    let type = entry.type;
-    if (type !== 'link' && type !== 'folder' && type !== 'weather') {
-      // Unknown or missing type: fall back to a link, the only type that
-      // needs no further shape guarantees to render.
-      type = 'link';
-    }
-    if (type !== entry.type) {
-      nextItem = { ...nextItem, type };
-      changed = true;
-    }
-
-    if (type === 'link') {
-      // Links never carry children; drop a stray field so it cannot be
-      // resurfaced by later renders or uploads.
-      if (entry.children !== undefined) {
-        nextItem = { ...nextItem };
-        delete nextItem.children;
-        changed = true;
-      }
-    } else if (type === 'folder') {
-      if (Array.isArray(entry.children)) {
-        const childResult = sanitizeList(entry.children);
-        if (childResult.changed) {
-          nextItem = { ...nextItem, children: childResult.items };
-          changed = true;
-        }
-      } else {
-        nextItem = { ...nextItem, children: [] };
-        changed = true;
-      }
-    } else if (entry.children !== undefined) {
-      if (Array.isArray(entry.children)) {
-        const childResult = sanitizeList(entry.children);
-        if (childResult.changed) {
-          nextItem = { ...nextItem, children: childResult.items };
-          changed = true;
-        }
-      } else {
-        // weather: a children field has no meaning; drop a malformed value
-        // so no surviving item exposes a non-array children field.
-        nextItem = { ...nextItem };
-        delete nextItem.children;
-        changed = true;
-      }
-    }
-
-    return { item: nextItem, changed };
-  }
-
-  function sanitizeList(entries) {
-    let changed = false;
-    const items = [];
-    for (const entry of entries) {
-      if (!isPlainObject(entry)) {
-        changed = true;
-        continue;
-      }
-      const result = sanitizeEntry(entry);
-      items.push(result.item);
-      if (result.changed) changed = true;
-    }
-    return { items, changed };
-  }
-
-  const shapeResult = sanitizeList(list);
-  const sizeResult = normalizeFolderChildItemSizes(shapeResult.items);
-  return { items: sizeResult.items, changed: shapeResult.changed || sizeResult.changed };
+  const result = LithiumNormalize.normalize({ items: list }, 'local');
+  return { items: result.fields.items, changed: result.changed };
 }
 
 // Slot layout for folder preview on large-size cards.

@@ -4,6 +4,9 @@ import path from 'node:path';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_SRC = readFileSync(path.join(__dirname, '../../app.js'), 'utf8');
+// app.js aliases LithiumNormalize at load, so it must be evaluated first (the
+// page loads store-normalize.js before app.js, see newtab.html).
+const NORMALIZE_SRC = readFileSync(path.join(__dirname, '../../store-normalize.js'), 'utf8');
 
 // Strip the trailing auto-invoked init() so loading in tests does not
 // kick off the startup chain (migrate→loadAll→render→fbInit...).
@@ -86,6 +89,7 @@ const EXPORTED_NAMES = [
 // end of app.js registers a harmless listener at load time; tests must NOT
 // dispatch that event.
 export function loadAppModule() {
+  (0, eval)(NORMALIZE_SRC);
   (0, eval)(APP_SRC_NO_INIT);
   const mod = {};
   for (const name of EXPORTED_NAMES) {
