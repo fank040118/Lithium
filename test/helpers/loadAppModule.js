@@ -16,6 +16,9 @@ const MIGRATE_SRC = readFileSync(path.join(__dirname, '../../store-migrate.js'),
 // app.js reads and writes through LithiumStore (stage 1 Task 4); store.js loads
 // right after store-normalize.js, like newtab.html.
 const STORE_SRC = readFileSync(path.join(__dirname, '../../store.js'), 'utf8');
+// The store's parts (stage 2 Task 11c) load right before store.js, like newtab.html.
+const STORE_PART_SRCS = ['store-events.js']
+  .map((name) => readFileSync(path.join(__dirname, '../../', name), 'utf8'));
 // The app-domain mutators (and the tree helpers app.js aliases) load right after store.js, like newtab.html (stage 2 Task 10).
 const MUTATIONS_SRC = readFileSync(path.join(__dirname, '../../mutations.js'), 'utf8');
 
@@ -122,6 +125,7 @@ export function loadAppModule({ keepStore = false, lockClient = null } = {}) {
     // background, so the store gets the in-process lock double (like loadStoreModule).
     globalThis.LithiumStoreBootConfig = { lockClient: lockClient || createInProcessLockClient() };
     try {
+      for (const src of STORE_PART_SRCS) (0, eval)(src);
       (0, eval)(STORE_SRC);
     } finally {
       delete globalThis.LithiumStoreBootConfig;
