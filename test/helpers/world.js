@@ -84,11 +84,14 @@ function define(target, name, value) {
   Object.defineProperty(target, name, { value, configurable: true, writable: true });
 }
 
-export function createWorld({ storageMode = 'chrome', cloud = null, coldStartMs = 0 } = {}) {
+// `cloud` is a cloud double, or a factory `(clock) => cloud` for doubles that need the world's clock
+// (createCloudDouble): the world creates the clock, so the factory is the way to share it.
+export function createWorld({ storageMode = 'chrome', cloud: cloudOrFactory = null, coldStartMs = 0 } = {}) {
   if (storageMode !== 'chrome' && storageMode !== 'firefox') {
     throw new Error(`createWorld: unknown storageMode "${storageMode}"`);
   }
   const clock = createFakeClock();
+  const cloud = typeof cloudOrFactory === 'function' ? cloudOrFactory(clock) : cloudOrFactory;
   const storage = createSharedStorage({ clock, sameValueEvents: storageMode });
   const session = storage.session;
   const runtime = createRuntime({ clock });
