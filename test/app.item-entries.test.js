@@ -300,6 +300,20 @@ describe('Q10: a target gone elsewhere (spec §4.7, §6.2)', () => {
     expect(toastText(a)).toBe(a.run("t('store.toast.targetMissing')"));
   });
 
+  // Ruling R-FIN6 (final review app m6): the icon cropper opened from the edit modal goes with it.
+  it('the icon cropper opened from the edit modal closes with it', async () => {
+    const { world, a, b } = await twoPages();
+    a.run("showEditModal(findItem(items, 'l1'), false); window._cropResult = 'open'; openIconCropper({ naturalWidth: 200, naturalHeight: 100, src: 'data:fake' }).then((r) => { window._cropResult = r; })");
+    expect(isHidden(a, 'icon-crop-overlay')).toBe(false);
+
+    await settle(world, b, "runCommit(LithiumMutations.removeItemById('l1'))");
+
+    expect(isHidden(a, 'edit-overlay')).toBe(true);
+    expect(isHidden(a, 'icon-crop-overlay')).toBe(true);
+    expect(a.run('window._cropResult')).toBeNull(); // cancelled: nothing reaches pendingIcon
+    expect(a.run('pendingIcon')).toBe('');
+  });
+
   it('edit modal stays open when another item changes elsewhere', async () => {
     const { world, a, b } = await twoPages();
     a.run("showEditModal(findItem(items, 'l1'), false)");

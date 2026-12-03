@@ -68,9 +68,17 @@ let toastTimer = null;
 // runCommit(); what the page then shows comes back as a `data` event. No
 // entry edits the mirror in place: items are changed by id (spec §4.7, D13).
 
-// Read-only notices already shown on this page (one per notice key): repeated
-// blocked edits must not spam the user.
+// Read-only notices already shown in the current outage (one per notice key):
+// repeated blocked edits must not spam the user. Re-armed once the store can
+// write again (rearmReadOnlyNotices), so a later outage is announced too
+// (ruling R-FIN6).
 const _readOnlyNoticesShown = new Set();
+
+// The store took a write, or says it can write again: the next refusal is a
+// new outage.
+function rearmReadOnlyNotices() {
+  _readOnlyNoticesShown.clear();
+}
 
 // Commits `mutator` (LithiumMutations) through the store; every result but
 // 'ok' is reported. The sync layer follows the store's own data event (the new
@@ -80,7 +88,9 @@ const _readOnlyNoticesShown = new Set();
 // question). Resolves the CommitResult.
 async function runCommit(mutator, opts, hooks = {}) {
   const result = await LithiumStore.commit(mutator, opts);
-  if (result.status !== 'ok') {
+  if (result.status === 'ok') {
+    rearmReadOnlyNotices();
+  } else {
     reportCommitResult(result, {
       // "Save again" re-runs the same mutator (a fresh commit at the queue tail), only for a mutator
       // declared idempotent (ruling R-T11h): a whole-field replay would revert other tabs' edits.
@@ -579,7 +589,10 @@ function handleStoreEvent(event) {
   if (event.type === 'fork') handleForkEvent(event);
   if (event.type === 'data' && dragState && (event.source === 'other-page' || event.source === 'refresh')) handleDragEnd();
   if (event.type === 'data' || event.type === 'status') resyncFromStore();
-  if (event.type === 'status') syncReadFailedNotice();
+  if (event.type === 'status') {
+    syncReadFailedNotice();
+    if (LithiumStore.status().canWrite) rearmReadOnlyNotices();
+  }
   if (event.type === 'prefs') {
     refreshPrefsFromStore().catch((err) => console.warn('[Lithium] Failed to apply preferences:', err));
   }
@@ -1681,6 +1694,9 @@ function showEditModal(item, isInsideFolder) {
 }
 
 function hideEditModal() {
+  // The icon cropper is only opened from this modal: it closes with it (cancelled), so a later
+  // confirm cannot set pendingIcon on a hidden modal (Q10, ruling R-FIN6).
+  _iconCropCancel?.();
   editingItemId = null;
   editingShown = null;
   editingParentId = null;

@@ -667,6 +667,39 @@ describe('Task 11b: read-only notices by reason', () => {
     expect(document.getElementById('store-read-failed-hint').classList.contains('hidden')).toBe(true);
   });
 
+  // Ruling R-FIN6 (final review app m2): a notice is shown once per outage, not once per page
+  // lifetime, so a second outage is not a silent rollback.
+  it('a read-only lock-unavailable page that recovers shows the notice again on the next outage', async () => {
+    const lockClient = createInProcessLockClient();
+    lockClient.setUnavailable(true);
+    // Empty storage: the load needs the lock to initialize, so it ends read-only lock-unavailable.
+    const { app, toastSpy } = await bootUnit({ seed: {}, lockClient });
+    expect(globalThis.LithiumStore.status().readOnlyReason).toBe('lock-unavailable');
+    await app.setMainGridColumns(10, true);
+    await app.setMainGridColumns(10, true);
+    expect(toastSpy.mock.calls).toEqual([['store.toast.lockUnavailable', 'error']]);
+
+    lockClient.setUnavailable(false);
+    await vi.waitFor(() => expect(globalThis.LithiumStore.status().canWrite).toBe(true));
+    lockClient.setUnavailable(true);
+    expect((await app.setMainGridColumns(11, true)).status).toBe('lock-unavailable');
+
+    expect(toastSpy.mock.calls).toEqual([['store.toast.lockUnavailable', 'error'], ['store.toast.lockUnavailable', 'error']]);
+  });
+
+  it('a writable page whose writes went through again shows the notice again on the next outage', async () => {
+    const lockClient = createInProcessLockClient();
+    const { app, toastSpy } = await bootUnit({ lockClient });
+    lockClient.setUnavailable(true);
+    expect((await app.setMainGridColumns(10, true)).status).toBe('lock-unavailable');
+    lockClient.setUnavailable(false);
+    expect((await app.setMainGridColumns(10, true)).status).toBe('ok');
+    lockClient.setUnavailable(true);
+    expect((await app.setMainGridColumns(11, true)).status).toBe('lock-unavailable');
+
+    expect(toastSpy.mock.calls).toEqual([['store.toast.lockUnavailable', 'error'], ['store.toast.lockUnavailable', 'error']]);
+  });
+
   it('a terminal lock client asks for a reload', async () => {
     const client = createInProcessLockClient();
     client.setUnavailable(true);
