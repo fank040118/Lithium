@@ -123,23 +123,107 @@ describe('events', () => {
     }
   });
 
-  it('delayNext lets event precede or follow resolve', async () => {
+  it('delayNext lets event precede or follow resolve, the write always committed first (T4)', async () => {
     const { clock, storage } = setup();
     const order = [];
     storage.api('o').local.onChanged.addListener(() => order.push('event'));
     await storage.api('w').local.set({ a: 1 }).then(() => order.push('resolve'));
     expect(order).toEqual(['event', 'resolve']); // default: event first
 
+    // Event before resolve: commit + event now, resolve at +50.
     order.length = 0;
-    storage.delayNext('set', { commitMs: 100, settleMs: 10 });
-    const p = storage.api('w').local.set({ a: 2 }).then(() => order.push('resolve'));
-    expect(storage.dump().a).toBe(1); // not committed yet
-    await clock.advance(10);
-    await p;
-    expect(order).toEqual(['resolve']);
-    await clock.advance(90);
-    expect(order).toEqual(['resolve', 'event']);
+    storage.delayNext('set', { settleMs: 50 });
+    let seen;
+    storage.api('w').local.set({ a: 2 }).then(async () => {
+      order.push('resolve');
+      seen = await storage.api('w').local.get('a');
+    });
+    await clock.flush();
+    expect(order).toEqual(['event']);
     expect(storage.dump().a).toBe(2);
+    await clock.advance(50);
+    expect(order).toEqual(['event', 'resolve']);
+    expect(seen).toEqual({ a: 2 });
+
+    // Resolve before event: commit + resolve now, event at +50; a get after the resolve sees the write.
+    order.length = 0;
+    seen = undefined;
+    storage.delayNext('set', { eventMs: 50 });
+    storage.api('w').local.set({ a: 3 }).then(async () => {
+      order.push('resolve');
+      seen = await storage.api('w').local.get('a');
+    });
+    await clock.flush();
+    expect(order).toEqual(['resolve']);
+    expect(seen).toEqual({ a: 3 });
+    await clock.advance(50);
+    expect(order).toEqual(['resolve', 'event']);
+  });
+
+  it('delayNext clamps settleMs below commitMs for writes: never resolved before committed', async () => {
+    const { clock, storage } = setup();
+    const order = [];
+    storage.api('o').local.onChanged.addListener(() => order.push('event'));
+    storage.delayNext('set', { commitMs: 100, settleMs: 10 });
+    let seen;
+    storage.api('w').local.set({ a: 1 }).then(async () => {
+      order.push('resolve');
+      seen = await storage.api('w').local.get('a');
+    });
+    await clock.advance(20);
+    expect(order).toEqual([]);
+    expect(storage.dump()).toEqual({});
+    await clock.advance(80);
+    expect(order).toEqual(['event', 'resolve']);
+    expect(seen).toEqual({ a: 1 });
+  });
+
+  it('delayNext eventMs with a slow commit: event at commit + eventMs, after the resolve', async () => {
+    const { clock, storage } = setup();
+    const order = [];
+    storage.api('o').local.onChanged.addListener(() => order.push(`event@${clock.now()}`));
+    storage.delayNext('set', { commitMs: 30, eventMs: 20 });
+    storage.api('w').local.set({ a: 1 }).then(() => order.push(`resolve@${clock.now()}`));
+    await clock.advance(100);
+    expect(order).toEqual(['resolve@1030', 'event@1050']);
+  });
+
+  it('oldValue is captured at commit time, not at call time (delayNext proof)', async () => {
+    const { clock, storage } = setup();
+    const events = listen(storage, 'o');
+    storage.delayNext('set', { commitMs: 100 });
+    storage.api('w').local.set({ a: 'late' });
+    await storage.api('x').local.set({ a: 'early' });
+    await clock.advance(100);
+    expect(events).toEqual([
+      { a: { newValue: 'early' } },
+      { a: { oldValue: 'early', newValue: 'late' } },
+    ]);
+  });
+
+  it('delayNext with Infinity never commits / never settles', async () => {
+    const { clock, storage } = setup();
+    storage.delayNext('set', { commitMs: Infinity });
+    let settled = false;
+    storage.api('w').local.set({ a: 1 }).then(() => { settled = true; });
+    await clock.advance(10 * 60 * 1000);
+    expect(storage.dump()).toEqual({});
+    expect(settled).toBe(false);
+
+    storage.delayNext('set', { settleMs: Infinity });
+    storage.api('w').local.set({ b: 1 }).then(() => { settled = true; });
+    await clock.advance(10 * 60 * 1000);
+    expect(storage.dump()).toEqual({ b: 1 });
+    expect(settled).toBe(false);
+  });
+
+  it('delayEvents(ctx, Infinity) means the context never hears the event', async () => {
+    const { clock, storage } = setup();
+    const o = listen(storage, 'o');
+    storage.delayEvents('o', Infinity);
+    await storage.api('w').local.set({ a: 1 });
+    await clock.advance(10 * 60 * 1000);
+    expect(o).toEqual([]);
   });
 
   it('delayNext with only commitMs resolves at commit, after the event', async () => {
@@ -191,6 +275,29 @@ describe('events', () => {
     expect(o).toHaveLength(3); // back to normal order afterwards
   });
 
+  it('releaseReordered delivers a lone held batch instead of dropping it silently', async () => {
+    const { storage } = setup();
+    const o = listen(storage, 'o');
+    storage.reorderEvents('o', 3);
+    await storage.api('w').local.set({ a: 1 });
+    await storage.api('w').local.set({ a: 2 });
+    expect(o).toEqual([]);
+    expect(storage.pendingReordered('o')).toBe(2);
+    storage.releaseReordered('o');
+    await storage.api('w').local.get(null);
+    expect(o).toEqual([{ a: { oldValue: 1, newValue: 2 } }, { a: { newValue: 1 } }]);
+    expect(storage.pendingReordered('o')).toBe(0);
+  });
+
+  it('chrome same-value check ignores object key order (m1)', async () => {
+    const { storage } = setup();
+    const o = listen(storage, 'o');
+    const w = storage.api('w').local;
+    await w.set({ r: { x: 1, y: 2 } });
+    await w.set({ r: { y: 2, x: 1 } });
+    expect(o).toHaveLength(1);
+  });
+
   it('a frozen context receives events only after thaw', async () => {
     const { clock, storage } = setup();
     const o = listen(storage, 'o');
@@ -202,10 +309,24 @@ describe('events', () => {
   });
 
   it('listener exceptions are collected, not thrown into the writer', async () => {
-    const { storage } = setup();
+    const { clock, storage } = setup();
     storage.api('o').local.onChanged.addListener(() => { throw new Error('boom'); });
     await storage.api('w').local.set({ a: 1 });
     expect(storage.listenerErrors.map((e) => e.message)).toEqual(['boom']);
+    expect(clock.errors.map((e) => [e.ctxId, e.source, e.error.message])).toEqual([['o', 'storage-listener', 'boom']]);
+  });
+
+  it('a throwing listener does not skip the other listeners and the writer still settles (I6)', async () => {
+    const { clock, storage } = setup();
+    const seen = [];
+    const area = storage.api('w').local;
+    area.onChanged.addListener(() => { throw new Error('first'); });
+    area.onChanged.addListener(() => seen.push('second'));
+    storage.api('w').onChanged.addListener(() => seen.push('global'));
+    await area.set({ a: 1 });
+    await clock.flush();
+    expect(seen).toEqual(['second', 'global']);
+    expect(clock.errors).toHaveLength(1);
   });
 });
 
@@ -293,6 +414,37 @@ describe('fault injection', () => {
     expect(settled).toBe(false);
     expect(storage.dump()).toEqual({});
     await storage.api('w').local.set({ a: 2 }); // only the one call hangs
+  });
+
+  it('hangNext returns a handle: the hung write lands later and can resolve after that (R-LOCK8)', async () => {
+    const { clock, storage } = setup();
+    const events = listen(storage, 'o');
+    const hung = storage.hangNext('set');
+    let settled = false;
+    storage.api('w').local.set({ a: 1 }).then(() => { settled = true; });
+    await clock.advance(60000);
+    expect(storage.dump()).toEqual({});
+    expect(hung.committed).toBe(false);
+    hung.commit();
+    await clock.flush();
+    expect(storage.dump()).toEqual({ a: 1 });
+    expect(events).toEqual([{ a: { newValue: 1 } }]);
+    expect(settled).toBe(false);
+    hung.resolve();
+    await clock.flush();
+    expect(settled).toBe(true);
+    hung.commit(); // idempotent
+    expect(events).toHaveLength(1);
+  });
+
+  it('hangNext handle reject settles the call without committing', async () => {
+    const { clock, storage } = setup();
+    const hung = storage.hangNext('set');
+    const p = storage.api('w').local.set({ a: 1 });
+    hung.reject(new Error('late failure'));
+    await expect(p).rejects.toThrow('late failure');
+    await clock.flush();
+    expect(storage.dump()).toEqual({});
   });
 
   it('hangNext with commit lands the write silently', async () => {
@@ -430,5 +582,75 @@ describe('session area', () => {
     expect(session.dump()).toEqual({ a: 1 });
     session.restartBrowser();
     expect(session.dump()).toEqual({});
+  });
+});
+
+describe('settlement goes through clock.deliver (spec §10.1, C1)', () => {
+  it('a get made by a frozen context resolves only on thaw', async () => {
+    const { clock, storage } = setup();
+    storage.seed({ k: 1 });
+    clock.freeze('p');
+    const log = [];
+    storage.api('p').local.get('k').then((r) => log.push(`get:${r.k}`));
+    await clock.advance(1000);
+    expect(log).toEqual([]);
+    expect(clock.heldLabels('p')).toEqual(['storage-resolve']);
+    await clock.thaw('p');
+    expect(log).toEqual(['get:1']);
+  });
+
+  for (const [order, expected] of [
+    [['storage-resolve', 'port-disconnect'], ['get', 'disconnect']],
+    [['port-disconnect', 'storage-resolve'], ['disconnect', 'get']],
+  ]) {
+    it(`thaw order ${order.join(' > ')} places the get callback relative to onDisconnect`, async () => {
+      const { clock, storage } = setup();
+      clock.freeze('p');
+      const log = [];
+      storage.api('p').local.get('k').then(() => log.push('get'));
+      clock.deliver('p', 'port-disconnect', () => log.push('disconnect'));
+      await clock.flush();
+      expect(log).toEqual([]);
+      await clock.thaw('p', { order });
+      expect(log).toEqual(expected);
+    });
+  }
+
+  it('a set by a frozen context commits and reaches other contexts; its own event and resolve wait', async () => {
+    const { clock, storage } = setup();
+    const other = listen(storage, 'o');
+    const own = [];
+    storage.api('p').local.onChanged.addListener(() => own.push('event'));
+    clock.freeze('p');
+    storage.api('p').local.set({ a: 1 }).then(() => own.push('resolve'));
+    await clock.flush();
+    expect(storage.dump()).toEqual({ a: 1 });
+    expect(other).toEqual([{ a: { newValue: 1 } }]);
+    expect(own).toEqual([]);
+    expect(clock.heldLabels('p')).toEqual(['storage', 'storage-resolve']);
+    await clock.thaw('p', { order: ['storage-resolve', 'storage'] });
+    expect(own).toEqual(['resolve', 'event']);
+  });
+
+  it('flush does not spin on a frozen context with a pending storage promise', async () => {
+    const { clock, storage } = setup();
+    clock.freeze('p');
+    storage.api('p').local.get('k');
+    await clock.flush();
+    await clock.advance(100);
+    expect(clock.heldLabels('p')).toEqual(['storage-resolve']);
+  });
+
+  it('a discarded context never resumes and its later calls do nothing (I1)', async () => {
+    const { clock, storage } = setup();
+    let resumed = false;
+    storage.api('p').local.get('k').then(() => { resumed = true; });
+    clock.discard('p');
+    await clock.flush();
+    expect(resumed).toBe(false);
+    storage.api('p').local.set({ zombie: 1 });
+    await clock.flush();
+    expect(storage.dump()).toEqual({});
+    expect(storage.writes).toEqual([]);
   });
 });

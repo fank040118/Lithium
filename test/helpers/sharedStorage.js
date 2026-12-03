@@ -6,21 +6,36 @@ import { fileURLToPath } from 'node:url';
 //  - the event reaches every context's listeners, the writer included, with the oldValue at commit time (T2);
 //  - Chrome mode drops same-value keys from events, Firefox mode keeps them (T2);
 //  - event delivery vs. promise resolution order is not guaranteed (T4): by default the event goes first.
-// Callbacks are handed to contexts only through clock.deliver so a frozen page holds them.
+// Callbacks (events AND promise settlement, label 'storage-resolve') are handed to contexts only
+// through clock.deliver, so a frozen page holds them and thaw({ order }) decides which runs first;
+// a discarded (dead) context gets neither, and its calls do nothing.
+//
+// T4 recipes (a write is always committed before its promise resolves, like a real browser):
+//   event before resolve:  delayNext('set', { settleMs: 50 })          commit + event at 0, resolve at 50
+//   resolve before event:  delayNext('set', { eventMs: 50 })           commit + resolve at 0, event at 50
+//   slow commit:           delayNext('set', { commitMs: 100 })         commit, event and resolve at 100
+//   settleMs < commitMs is clamped to commitMs for writes (a resolved but uncommitted write cannot exist).
+//   Any of commitMs / settleMs / eventMs may be Infinity ("never"); a hung write can land later through
+//   the handle hangNext() returns ({ commit(), resolve(), reject(err) }).
+// Listener exceptions are isolated per listener (Chrome) and reported to listenerErrors and clock.errors.
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-
-// Captured at load so vi.useFakeTimers() in a test cannot stall promise settlement.
-const realSetImmediate = typeof setImmediate === 'function'
-  ? setImmediate
-  : (fn) => setTimeout(fn, 0);
 
 function clone(value) {
   return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
 }
 
+// Key-order-insensitive JSON, like the structural equality Chrome uses for the same-value check.
+export function stableStringify(v) {
+  if (Array.isArray(v)) return `[${v.map(stableStringify).join(',')}]`;
+  if (v && typeof v === 'object') {
+    return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${stableStringify(v[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(v);
+}
+
 function sameJson(a, b) {
-  return a !== undefined && JSON.stringify(a) === JSON.stringify(b);
+  return a !== undefined && stableStringify(a) === stableStringify(b);
 }
 
 // File name of the first repo-root script on the call stack (vm scripts run with `filename`).
@@ -69,15 +84,15 @@ function createHub({ clock }) {
           else l.fn(clone(changes));
         } catch (err) {
           errors.push(err);
+          clock.reportError(ctxId, 'storage-listener', err);
         }
       });
     }
   }
 
+  // delayEvents(ctxId, Infinity) means the context never hears these events.
   function afterDelay(ctxId, run) {
-    const ms = delays.get(ctxId) || 0;
-    if (ms > 0) clock.setTimeout(run, ms);
-    else run();
+    clock.later(run, delays.get(ctxId) || 0);
   }
 
   function emit(areaName, changes) {
@@ -123,7 +138,19 @@ function createHub({ clock }) {
     dropEvents(ctxId, n) { drops.set(ctxId, n); },
     delayEvents(ctxId, ms) { delays.set(ctxId, ms); },
     // The next `count` event batches for this context are held back, then delivered in reverse order.
+    // A held batch stays held until `count` batches arrived; releaseReordered() delivers what is
+    // buffered now (reversed), so a test that produced fewer batches does not drop them silently.
     reorderEvents(ctxId, count) { reorders.set(ctxId, { remaining: count, buffer: [] }); },
+    releaseReordered(ctxId) {
+      const ids = ctxId === undefined ? [...reorders.keys()] : [ctxId];
+      for (const id of ids) {
+        const reorder = reorders.get(id);
+        if (!reorder) continue;
+        reorders.delete(id);
+        for (const queued of reorder.buffer.reverse()) afterDelay(id, queued);
+      }
+    },
+    pendingReordered: (ctxId) => (reorders.get(ctxId)?.buffer.length ?? 0),
   };
 }
 
@@ -160,7 +187,8 @@ function createBackend({ areaName, clock, hub, writes, sameValueEvents }) {
   }
 
   // Atomic apply: all keys change at the same instant, one event for the whole batch.
-  function apply(op, arg, onlyKeys) {
+  // With { emit: false } the caller announces the returned changes itself (eventMs).
+  function apply(op, arg, onlyKeys, { emit = true } = {}) {
     if (op === 'get') return read(arg);
     const changes = {};
     if (op === 'set') {
@@ -179,58 +207,99 @@ function createBackend({ areaName, clock, hub, writes, sameValueEvents }) {
         delete data[key];
       }
     }
+    if (!emit) return changes;
     if (Object.keys(changes).length) hub.emit(areaName, changes);
     return undefined;
   }
 
-  function settleAfterEvents(resolve, value) {
-    realSetImmediate(async () => {
-      await clock.drainDeliveries();
-      resolve(value);
+  // Page-visible settlement goes through clock.deliver ('storage-resolve'); it is queued after the
+  // events the commit just queued, hence "event first" by default (T4).
+  const resolveIn = (ctxId, value) => clock.settleNow(ctxId, 'storage-resolve', { value });
+  const rejectIn = (ctxId, error) => clock.settleNow(ctxId, 'storage-resolve', { error, rejected: true });
+  const never = () => new Promise(() => {});
+
+  function delayed(ctxId, op, arg, fault) {
+    const commitMs = fault.commitMs ?? 0;
+    const eventMs = op === 'get' ? 0 : (fault.eventMs ?? 0);
+    // Neither a read nor a write can resolve before the moment it reads / commits.
+    const settleMs = Math.max(fault.settleMs ?? commitMs, commitMs);
+    let result;
+    let settle = null; // resolves the page promise once both commit and settle time are reached
+    let committed = false;
+    let settleDue = false;
+    const trySettle = () => { if (committed && settleDue && settle) settle(); };
+    const commit = () => {
+      if (op === 'get' || eventMs === 0) {
+        result = apply(op, arg);
+      } else {
+        const changes = apply(op, arg, undefined, { emit: false });
+        if (Object.keys(changes).length) clock.later(() => hub.emit(areaName, changes), eventMs);
+      }
+      committed = true;
+      trySettle();
+    };
+    clock.later(commit, commitMs);
+    return new Promise((resolve) => {
+      settle = () => { settle = null; resolve(clock.settleNow(ctxId, 'storage-resolve', { value: result })); };
+      clock.later(() => { settleDue = true; trySettle(); }, settleMs);
+      trySettle();
     });
   }
 
+  function hung(ctxId, op, arg, fault) {
+    let committed = false;
+    let settled = false;
+    let settleWith = null;
+    const promise = new Promise((resolve) => { settleWith = resolve; });
+    const handle = {
+      // Lands the write now (events fire), the promise stays pending: R-LOCK8 "the hung write lands later".
+      commit() {
+        if (committed || op === 'get') return;
+        committed = true;
+        apply(op, arg);
+      },
+      // Settles the page promise (a write commits first: it cannot resolve uncommitted).
+      resolve() {
+        if (settled) return;
+        handle.commit();
+        settled = true;
+        settleWith(resolveIn(ctxId, op === 'get' ? read(arg) : undefined));
+      },
+      reject(error = new Error(`storage.${areaName}.${op}: injected failure after hang`)) {
+        if (settled) return;
+        settled = true;
+        settleWith(rejectIn(ctxId, error));
+      },
+      get committed() { return committed; },
+    };
+    fault.handle.attach(handle);
+    if (fault.commit) handle.commit();
+    return promise;
+  }
+
   function call(ctxId, op, rawArg) {
+    // A dead context runs no code; a call reaching here from a zombie chain does nothing.
+    if (clock.isDiscarded(ctxId)) return never();
     const arg = op === 'set' ? clone(rawArg || {}) : rawArg;
     const keys = keysOf(op, arg);
     if (op !== 'get') writes.push({ ctxId, area: areaName, op, keys, file: callerFile() });
 
     if (op !== 'get' && failWritesLeft > 0) {
       failWritesLeft -= 1;
-      return clock.track(new Promise((_, reject) => settleAfterEvents(
-        reject, new Error(`storage.${areaName}.${op}: injected write failure`),
-      )));
+      return rejectIn(ctxId, new Error(`storage.${areaName}.${op}: injected write failure`));
     }
     const fault = takeFault(op, keys);
-    if (!fault) {
-      const result = apply(op, arg);
-      return clock.track(new Promise((resolve) => settleAfterEvents(resolve, result)));
-    }
+    if (!fault) return resolveIn(ctxId, apply(op, arg));
     switch (fault.type) {
       case 'fail':
-        // Tracked like a normal call: the page's catch path (and what it does next) is part of the chain.
-        return clock.track(new Promise((_, reject) => settleAfterEvents(reject, fault.error)));
+        return rejectIn(ctxId, fault.error);
       case 'hang':
-        if (fault.commit) apply(op, arg);
-        return new Promise(() => {});
-      case 'delay': {
-        let result;
-        const commitMs = fault.commitMs || 0;
-        // A read cannot resolve before the moment it reads.
-        const settleMs = op === 'get'
-          ? Math.max(fault.settleMs ?? commitMs, commitMs)
-          : (fault.settleMs ?? commitMs);
-        const commit = () => { result = apply(op, arg); };
-        if (commitMs > 0) clock.setTimeout(commit, commitMs);
-        else commit();
-        return new Promise((resolve) => clock.setTimeout(() => resolve(result), settleMs));
-      }
+        return hung(ctxId, op, arg, fault);
+      case 'delay':
+        return delayed(ctxId, op, arg, fault);
       case 'partial':
         apply(op, arg, fault.keys);
-        return clock.track(new Promise((resolve, reject) => settleAfterEvents(
-          fault.error === null ? resolve : () => reject(fault.error),
-          undefined,
-        )));
+        return fault.error === null ? resolveIn(ctxId, undefined) : rejectIn(ctxId, fault.error);
       default:
         throw new Error(`sharedStorage: unknown fault ${fault.type}`);
     }
@@ -318,11 +387,18 @@ export function createSharedStorage({ clock, sameValueEvents = 'chrome' } = {}) 
     listenerErrors: hub.errors, // exceptions thrown by page listeners (the double does not rethrow them)
 
     failNext: failure,
-    // The call never settles. With { commit: true } the write still lands (a timeout after the fact).
-    hangNext: (op, { commit = false } = {}) => local.addFault({ type: 'hang', op, commit }),
-    // Applies at +commitMs (events fire then), resolves at +settleMs (default = commitMs); fake-clock time.
-    delayNext: (op, { commitMs = 0, settleMs } = {}) => local.addFault({
-      type: 'delay', op, commitMs, settleMs,
+    // The call never settles on its own. With { commit: true } the write lands at once (a timeout
+    // after the fact). Returns a handle: commit() lands the write later (R-LOCK8), resolve() /
+    // reject(err) settle the call; before the call is made the handle methods are queued.
+    hangNext: (op, { commit = false } = {}) => {
+      const handle = createLateHandle();
+      local.addFault({ type: 'hang', op, commit, handle });
+      return handle.api;
+    },
+    // Commits at +commitMs, delivers events at +commitMs+eventMs (writes), resolves at
+    // +max(settleMs, commitMs); fake-clock time; Infinity = never. See the T4 recipes above.
+    delayNext: (op, { commitMs = 0, settleMs, eventMs = 0 } = {}) => local.addFault({
+      type: 'delay', op, commitMs, settleMs, eventMs,
     }),
     // The next multi-key set applies only `keys`, then rejects (pass { error: null } to resolve instead).
     partialNext: (keys, { error = new Error('storage.local.set: partial write') } = {}) => local.addFault({
@@ -331,5 +407,30 @@ export function createSharedStorage({ clock, sameValueEvents = 'chrome' } = {}) 
     dropEvents: (ctxId, n) => hub.dropEvents(ctxId, n),
     delayEvents: (ctxId, ms) => hub.delayEvents(ctxId, ms),
     reorderEvents: (ctxId, count = 2) => hub.reorderEvents(ctxId, count),
+    releaseReordered: (ctxId) => hub.releaseReordered(ctxId),
+    pendingReordered: (ctxId) => hub.pendingReordered(ctxId),
+  };
+}
+
+// hangNext() returns before the hung call exists: actions taken earlier are replayed when it attaches.
+function createLateHandle() {
+  let target = null;
+  const queued = [];
+  const act = (name) => (...args) => {
+    if (target) target[name](...args);
+    else queued.push([name, args]);
+  };
+  return {
+    api: {
+      commit: act('commit'),
+      resolve: act('resolve'),
+      reject: act('reject'),
+      get attached() { return target !== null; },
+      get committed() { return target ? target.committed : false; },
+    },
+    attach(h) {
+      target = h;
+      for (const [name, args] of queued.splice(0)) h[name](...args);
+    },
   };
 }
