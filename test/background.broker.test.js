@@ -280,6 +280,7 @@ describe('background lock broker: protocol, FIFO and lock order', () => {
     request(old, 'r1', 'data', 'h1');
     await world.clock.flush();
     expect(old.grantFor('r1')).not.toBeNull();
+    const grantedAt = world.clock.now();
 
     // The page reconnects; its old port's disconnect reaches the background only later.
     world.runtime.delayDisconnect('page-a', 1000);
@@ -296,8 +297,9 @@ describe('background lock broker: protocol, FIFO and lock order', () => {
     expect(debugState().queues.data).toEqual(['r2']);
     expect(fresh.grantFor('r3')).not.toBeNull();
 
-    await world.clock.advance(1000);
-    await world.clock.flush();
+    // The old grant was never released: it passes on at max(expiry, disconnect) + Q (Task 3 rule 5).
+    const { L_MS, Q_MS } = world.backgroundContext.LITHIUM_LOCK_PARAMS;
+    await world.clock.advance(grantedAt + L_MS + Q_MS - world.clock.now());
     expect(fresh.grantFor('r2')).not.toBeNull();
   });
 
