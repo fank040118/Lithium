@@ -113,9 +113,14 @@ afterEach(() => {
   delete globalThis.getSelectedEngine;
   delete globalThis.onSyncConflict;
   delete globalThis.showToast;
-  delete globalThis.isStorageLoadFailed;
+  delete globalThis.LithiumStore;
   document.body.innerHTML = '';
 });
+
+// A read-only LithiumStore (stage 1 Task 5: the firewall signal is status().readOnly, spec §4.6).
+const READ_ONLY_STORE = {
+  status: () => ({ load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false }),
+};
 
 describe('_decideUploadStorage: the §8 table (§10.1-15)', () => {
   const fb = loadFirebaseModule();
@@ -392,7 +397,7 @@ describe('§7.3 dequeue guard order and matrix', () => {
       const { routes, log } = recordingRoutes();
       const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes });
       await seedDirty(fb, storage);
-      globalThis.isStorageLoadFailed = () => true;
+      globalThis.LithiumStore = READ_ONLY_STORE;
 
       await expect(fb.syncToCloud())
         .resolves.toEqual({ ok: true, skipped: true, reason: 'storage-read-only' });
@@ -418,7 +423,7 @@ describe('§7.3 dequeue guard order and matrix', () => {
       const { routes, log } = recordingRoutes();
       const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes });
       await seedDirty(fb, storage);
-      globalThis.isStorageLoadFailed = () => true;
+      globalThis.LithiumStore = READ_ONLY_STORE;
 
       await expect(fb.syncToCloud({ force: true }))
         .resolves.toEqual({ ok: true, skipped: true, reason: 'storage-read-only' });

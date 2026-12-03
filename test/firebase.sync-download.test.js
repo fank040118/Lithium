@@ -3,6 +3,7 @@ import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { createRoutedFetch, jsonResponse } from './helpers/mockFetch.js';
 import { TEST_UID, setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute } from './helpers/setupSignedInFirebase.js';
+import { canonLink } from './helpers/canonicalItems.js';
 
 afterEach(() => {
   delete globalThis.chrome;
@@ -233,16 +234,15 @@ describe('syncFromCloud', () => {
     }
   });
 
+  // Stage 1 Task 5 (spec §4.6): the cloud fields go through LithiumNormalize instead of the
+  // host's sanitizeItemsShape / clampMainGridColumns hooks, which are no longer consulted.
   it('sanitizes cloud items and clamps out-of-range grid columns before applying', async () => {
-    // The sanitizer reports changed=true → the applied snapshot is re-queued
+    // Normalization reports changed=true → the applied snapshot is re-queued
     // for upload (2s timer). Fake timers keep that pending timer from firing
     // after the test and polluting later cases (same pattern as the schema
     // migration test above).
     vi.useFakeTimers();
     const fb = loadFirebaseModule();
-    const seen = [];
-    globalThis.sanitizeItemsShape = (list) => { seen.push(list); return { items: [{ id: 'ok' }], changed: true }; };
-    globalThis.clampMainGridColumns = (v) => Math.max(6, Math.min(12, v));
     try {
       await setupSignedInFirebase(fb, {
         extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, firestoreDoc(fb, {
@@ -254,14 +254,12 @@ describe('syncFromCloud', () => {
 
       await fb.syncFromCloud({ mode: 'forced' });
 
-      expect(seen).toHaveLength(1);
-      expect(globalThis.items).toEqual([{ id: 'ok' }]);
+      expect(globalThis.items).toEqual([canonLink('weird')]);
       expect(globalThis.mainGridColumns).toBe(12);
+      expect(vi.getTimerCount()).toBe(1); // the canonical form is re-uploaded
     } finally {
       vi.clearAllTimers();
       vi.useRealTimers();
-      delete globalThis.sanitizeItemsShape;
-      delete globalThis.clampMainGridColumns;
     }
   });
 
@@ -288,11 +286,11 @@ describe('syncFromCloud', () => {
     expect(storage._data._fb_sync_baseline_uid).toBe(uid);
   });
 
-  it('lifts the storage load firewall after applying cloud data', async () => {
+  // §9 stage 1 / D11 (stage 1 Task 5): a read-only page never pulls, so a landing has no
+  // firewall to lift; the old markStorageLoadRecovered host hook is no longer called.
+  it('a landing no longer calls the removed markStorageLoadRecovered hook', async () => {
     const fb = loadFirebaseModule();
     const recovered = vi.fn();
-    // app.js host hook: the firewall may only be lifted once the real cloud
-    // snapshot has replaced the post-failure defaults in memory.
     globalThis.markStorageLoadRecovered = recovered;
     try {
       await setupSignedInFirebase(fb, {
@@ -305,7 +303,7 @@ describe('syncFromCloud', () => {
       const result = await fb.syncFromCloud({ mode: 'forced' });
 
       expect(result).toBe(true);
-      expect(recovered).toHaveBeenCalledTimes(1);
+      expect(recovered).not.toHaveBeenCalled();
     } finally {
       delete globalThis.markStorageLoadRecovered;
     }
@@ -384,12 +382,13 @@ describe('_pullAfterSignIn', () => {
     const fb = loadFirebaseModule();
     const conflictHook = vi.fn();
     globalThis.onSyncConflict = conflictHook;
-    const cloudItems = [{ id: 'account-b-cloud' }];
+    // Canonical fixture (canonLink, grid 8): landings go through LithiumNormalize since stage 1 Task 5 (spec §4.6).
+    const cloudItems = [canonLink('account-b-cloud')];
     let patchCalls = 0;
     const { storage, uid } = await setupSignedInFirebase(fb, {
       extraRoutes: [
         firestoreGetRoute(async () => jsonResponse(200, firestoreDoc(fb, {
-          items: cloudItems, engines: [], selectedEngine: 'google', clocks: [], gridColumns: 4,
+          items: cloudItems, engines: [], selectedEngine: 'google', clocks: [], gridColumns: 8,
           updateTime: '2024-06-02T00:00:00.000000000Z',
         }))),
         firestorePatchRoute(async () => {
@@ -446,7 +445,7 @@ describe('_pullAfterSignIn', () => {
             url.includes('/documents/users/') && (!options.method || options.method === 'GET'),
           respond: async () => jsonResponse(200, {
             updateTime: '2024-06-02T00:00:00.000000000Z',
-            fields: { items: fb._toFV(JSON.stringify([{ id: 'B-cloud-data' }])) },
+            fields: { items: fb._toFV(JSON.stringify([canonLink('B-cloud-data')])) },
           }),
         },
         {
@@ -489,7 +488,7 @@ describe('_pullAfterSignIn', () => {
 
       // resolve tail：选「用云端」落地 B 快照、baseline 跟进到 B、零 PATCH 进 B
       await fb.fbResolveSyncConflict('cloud');
-      expect(globalThis.items).toEqual([{ id: 'B-cloud-data' }]);
+      expect(globalThis.items).toEqual([canonLink('B-cloud-data')]);
       expect(storage._data._fb_sync_baseline_uid).toBe('account-b');
       expect(fb.fbGetSyncConflict()).toBeNull();
       expect(patches).toEqual([]);
@@ -577,13 +576,14 @@ describe('_pullAfterSignIn', () => {
       const fb = loadFirebaseModule();
       let getFails = true;
       let patchCalls = 0;
-      const cloudItems = [{ id: 'account-b-cloud' }];
+      // Canonical fixture (canonLink, grid 8): landings go through LithiumNormalize since stage 1 Task 5 (spec §4.6).
+      const cloudItems = [canonLink('account-b-cloud')];
       const { storage } = await setupSignedInFirebase(fb, {
         extraRoutes: [
           firestoreGetRoute(async () => {
             if (getFails) throw new TypeError('network down');
             return jsonResponse(200, firestoreDoc(fb, {
-              items: cloudItems, engines: [], selectedEngine: 'google', clocks: [], gridColumns: 4,
+              items: cloudItems, engines: [], selectedEngine: 'google', clocks: [], gridColumns: 8,
               updateTime: '2024-06-02T00:00:00.000000000Z',
             }));
           }),

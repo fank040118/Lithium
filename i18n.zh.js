@@ -69,6 +69,28 @@
       },
     },
 
+    store: {
+      notice: {
+        readFailed: '本地数据读取失败，页面为只读且不同步；请刷新页面后重试。',
+      },
+
+      toast: {
+        writeFailed: '保存失败，请重试。',
+        quarantined: '有数据无法识别，云同步已暂停；请先选择是否继续同步。',
+        cloudBackupFailed: '云端有无法识别的数据且未能备份，已停止覆盖云端；请稍后重试。',
+        readOnlyAction: '本地数据读取失败，无法执行此操作；请刷新页面后重试。',
+      },
+
+      quarantine: {
+        title: '有数据无法识别',
+        body: '{count} 条数据无法识别，已备份。继续同步会从云端移除它们。',
+        continue: '继续同步',
+        notNow: '暂不同步',
+        sidebarHint: '有无法识别的数据，云同步已暂停。',
+        writeFailed: '保存选择失败，请重试。',
+      },
+    },
+
     search: {
       placeholder: '在网络上搜索...',
       ariaLabel: '搜索查询',

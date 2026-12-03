@@ -11,8 +11,10 @@ import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 // through chrome.storage (selectEngine/deleteEngine/addEngine/
 // removeWallpaperAction) need createMockChromeStorage attached to
 // globalThis.chrome BEFORE loadAppModule() re-evaluates app.js, per the
-// pattern in test/app.storage-state.test.js — the closure-private `storage`
-// const is captured at eval time. Functions that touch requestAnimationFrame
+// pattern in test/app.storage-state.test.js. app.js writes through LithiumStore
+// (stage 1 Task 4), which only accepts writes after `await app.loadAll()`; the
+// store reads chrome.storage lazily, but the mock must be attached before
+// loadAppModule() so the page-level modules see it. Functions that touch requestAnimationFrame
 // (showToast/showSigninNotice) need a synchronous RAF stub since jsdom does
 // not implement it, plus fake timers to assert the setTimeout-driven
 // hide/dismiss behavior.
@@ -166,16 +168,17 @@ describe('app.js render/dom-light layer', () => {
     });
 
     // NOTE: the task brief modeled wallpaper storage as `{ startpage_wallpaper:
-    // { data: 'abc' } }`, but loadAll() does `wallpaper = data.startpage_wallpaper
-    // || null` and updateSidebarWallpaperPreview() feeds `wallpaper` straight
+    // { data: 'abc' } }`, but loadPrefs() assigns the stored string (prefs.get()
+    // ignores anything else) and updateSidebarWallpaperPreview() feeds `wallpaper` straight
     // into escapeCssUrl(), i.e. it is a plain string (a data: URL in
     // production), not an object. Corrected here to match real behavior.
-    it('renders the "current wallpaper" state after loadAll resolves a wallpaper string', async () => {
+    it('renders the "current wallpaper" state after loadPrefs resolves a wallpaper string', async () => {
       const wallpaperValue = 'data:image/png;base64,abc';
       const cs = createMockChromeStorage({ startpage_wallpaper: wallpaperValue });
       globalThis.chrome = { storage: { local: cs.storage.local } };
-      const localApp = loadAppModule(); // fresh closure so `storage` binds to this chrome mock
+      const localApp = loadAppModule(); // fresh closure (and fresh store) bound to this chrome mock
       await localApp.loadAll();
+      await localApp.loadPrefs(); // the wallpaper is a preference, loaded apart from the data (P-L3)
 
       localApp.updateSidebarWallpaperPreview();
 
@@ -367,10 +370,11 @@ describe('app.js render/dom-light layer', () => {
   describe('selectEngine', () => {
     let cs;
 
-    beforeEach(() => {
+    beforeEach(async () => {
       cs = createMockChromeStorage({});
       globalThis.chrome = { storage: { local: cs.storage.local } };
       app = loadAppModule(); // re-load AFTER mock is attached (Global Constraint 7)
+      await app.loadAll(); // the store accepts writes only after a load (stage 1 Task 4)
     });
 
     afterEach(() => {
@@ -440,10 +444,11 @@ describe('app.js render/dom-light layer', () => {
     let nameInput;
     let urlInput;
 
-    beforeEach(() => {
+    beforeEach(async () => {
       cs = createMockChromeStorage({});
       globalThis.chrome = { storage: { local: cs.storage.local } };
       app = loadAppModule(); // re-load AFTER mock is attached (Global Constraint 7)
+      await app.loadAll(); // the store accepts writes only after a load (stage 1 Task 4)
       nameInput = document.getElementById('new-engine-name');
       urlInput = document.getElementById('new-engine-url');
     });
@@ -547,6 +552,7 @@ describe('app.js render/dom-light layer', () => {
       globalThis.chrome = { storage: { local: cs.storage.local } };
       const localApp = loadAppModule();
       await localApp.loadAll();
+      await localApp.loadPrefs();
 
       localApp.applyWallpaper();
 
@@ -564,6 +570,7 @@ describe('app.js render/dom-light layer', () => {
       globalThis.chrome = { storage: { local: cs.storage.local } };
       const localApp = loadAppModule();
       await localApp.loadAll();
+      await localApp.loadPrefs();
       // sanity: wallpaper is applied before removal
       localApp.applyWallpaper();
       expect(document.getElementById('wallpaper-bg').style.backgroundImage).not.toBe('');
@@ -690,13 +697,15 @@ describe('app.js render/dom-light layer', () => {
   // immediately after calling the sync app.* function under test, without
   // awaiting anything extra (same as the deleteEngine/selectEngine tests).
   describe('updateClock', () => {
-    it('sets data-count="0" and creates no .clock-container when clocks is the empty default (no loadAll called)', () => {
+    // Q14 (overview P10): an empty `clocks` list shows the default clock at display time; `clocks` itself stays empty.
+    it('shows the default clock (data-count="1") when clocks is the empty list (no loadAll called)', () => {
       const wrap = document.getElementById('clocks-wrap');
 
       app.updateClock();
 
-      expect(wrap.dataset.count).toBe('0');
-      expect(wrap.querySelectorAll('.clock-container').length).toBe(0);
+      expect(wrap.dataset.count).toBe('1');
+      expect(wrap.querySelectorAll('.clock-container').length).toBe(1);
+      expect(wrap.querySelector('.tz-label').textContent).toContain('city.beijing');
     });
 
     it('renders one populated .clock-container once clocks is driven to 1 entry via loadAll', async () => {
@@ -816,7 +825,8 @@ describe('app.js render/dom-light layer', () => {
   });
 
   describe('showClockSettings', () => {
-    it('sets tempClocks to an empty deep clone of the default clocks=[] and removes #clock-overlay hidden', () => {
+    // Q14 (overview P10): over an empty clock list the panel starts from the displayed default clock.
+    it('sets tempClocks to a deep clone of the displayed default clock (clocks=[]) and removes #clock-overlay hidden', () => {
       const overlay = document.getElementById('clock-overlay');
       const list = document.getElementById('clock-list');
 
@@ -824,16 +834,18 @@ describe('app.js render/dom-light layer', () => {
 
       expect(overlay.classList.contains('hidden')).toBe(false);
       // Observed indirectly via renderClockSettings' output (tempClocks has no public getter).
-      expect(list.querySelectorAll('.clock-entry').length).toBe(0);
+      expect(list.querySelectorAll('.clock-entry').length).toBe(1);
+      expect(list.querySelector('.clock-tz-select').value).toBe('Asia/Shanghai');
       expect(list.querySelector('[data-action="add-clock"]')).not.toBeNull();
     });
   });
 
   describe('saveClockSettings', () => {
-    it('rebuilds clocks from #clock-list selects, persists via saveClocks, hides the overlay, and refreshes #clocks-wrap', () => {
+    it('rebuilds clocks from #clock-list selects, persists via saveClocks, hides the overlay, and refreshes #clocks-wrap', async () => {
       const cs = createMockChromeStorage({});
       globalThis.chrome = { storage: { local: cs.storage.local } };
       const localApp = loadAppModule();
+      await localApp.loadAll();
       localApp.showClockSettings();
 
       // renderClockSettings' real <select> (grouped optgroups) is complex to
@@ -1433,10 +1445,11 @@ describe('app.js render/dom-light layer', () => {
       delete globalThis.render;
     });
 
-    it('adds a new top-level link item, persists via saveItems, hides the modal, and re-renders (currentFolderId is always null here, so only the top-level-add path is reachable — Known Limitation)', () => {
-      const cs = createMockChromeStorage({});
+    it('adds a new top-level link item, persists via saveItems, hides the modal, and re-renders (currentFolderId is always null here, so only the top-level-add path is reachable — Known Limitation)', async () => {
+      const cs = createMockChromeStorage({ startpage_items: [] });
       globalThis.chrome = { storage: { local: cs.storage.local } };
       const localApp = loadAppModule();
+      await localApp.loadAll();
       localApp.showEditModal(null, false); // getCurrentType() -> 'link' (fixture default active type-btn)
       document.getElementById('edit-name').value = 'X';
       document.getElementById('edit-url').value = 'https://x.com';
@@ -1506,6 +1519,7 @@ describe('app.js render/dom-light layer', () => {
       const cs = createMockChromeStorage({});
       globalThis.chrome = { storage: { local: cs.storage.local } };
       const localApp = loadAppModule();
+      await localApp.loadAll();
       localApp.showEditModal(null, false);
       document.getElementById('edit-name').value = 'Y';
       document.getElementById('edit-url').value = 'https://y.com';
@@ -1534,10 +1548,11 @@ describe('app.js render/dom-light layer', () => {
       expect(renderSpy).toHaveBeenCalledTimes(2); // the fire-and-forget async call after dataURL resolves
     });
 
-    it('does not throw when window.iconCache is undefined (no favicon fetch attempted)', () => {
+    it('does not throw when window.iconCache is undefined (no favicon fetch attempted)', async () => {
       const cs = createMockChromeStorage({});
       globalThis.chrome = { storage: { local: cs.storage.local } };
       const localApp = loadAppModule();
+      await localApp.loadAll();
       localApp.showEditModal(null, false);
       document.getElementById('edit-name').value = 'Z';
       document.getElementById('edit-url').value = 'https://z.com';
@@ -1644,11 +1659,12 @@ describe('app.js render/dom-light layer', () => {
       expect(menu.querySelector('[data-ctx="remove-wallpaper"]')).toBeNull();
     });
 
-    it('adds remove-wallpaper for a blank-area click once wallpaper is set via loadAll', async () => {
+    it('adds remove-wallpaper for a blank-area click once wallpaper is set via loadPrefs', async () => {
       const cs = createMockChromeStorage({ startpage_wallpaper: 'https://x/y.png' });
       globalThis.chrome = { storage: { local: cs.storage.local } };
       const localApp = loadAppModule();
       await localApp.loadAll();
+      await localApp.loadPrefs();
       const menu = document.getElementById('context-menu');
       const e = { preventDefault: vi.fn(), target: document.body, clientX: 10, clientY: 10 };
 

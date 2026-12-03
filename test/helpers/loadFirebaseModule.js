@@ -4,6 +4,9 @@ import path from 'node:path';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FIREBASE_SRC = readFileSync(path.join(__dirname, '../../firebase.js'), 'utf8');
+// Loaded first, as on the page (newtab.html); firebase.js delegates to it from
+// stage 1 Task 5.
+const NORMALIZE_SRC = readFileSync(path.join(__dirname, '../../store-normalize.js'), 'utf8');
 
 const EXPORTED_NAMES = [
   '_normalizeTs',
@@ -113,6 +116,7 @@ const EXPORTED_NAMES = [
 // every function fresh (own closure over reset module state) — giving each
 // test full isolation without touching the production file.
 export function loadFirebaseModule() {
+  (0, eval)(NORMALIZE_SRC);
   (0, eval)(FIREBASE_SRC);
   const mod = {};
   for (const name of EXPORTED_NAMES) {

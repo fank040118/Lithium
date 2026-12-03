@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
+import { canonLink } from './helpers/canonicalItems.js';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { createRoutedFetch, jsonResponse } from './helpers/mockFetch.js';
 import { TEST_UID, setupSignedInFirebase, firestoreGetRoute } from './helpers/setupSignedInFirebase.js';
@@ -242,7 +243,8 @@ describe('fbSignOut', () => {
 
   it('resets the in-memory cloud baseline on sign out so a later pull is not skipped', async () => {
     const fb = loadFirebaseModule();
-    const cloudItems = [{ id: 'account-b-cloud' }];
+    // Canonical item: landings go through LithiumNormalize since stage 1 Task 5 (spec §4.6).
+    const cloudItems = [canonLink('account-b-cloud')];
     // 登出前的内存基线与云端文档同一版本；不随登出清零的话下面的拉取会被快路径跳过
     const { storage } = await setupSignedInFirebase(fb, {
       baseline: '2024-06-02T00:00:00.000000000Z',

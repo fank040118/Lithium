@@ -161,6 +161,18 @@
     return SUPPORTED[(idx + 1) % SUPPORTED.length];
   }
 
+  // Read-only: the value of `key` in every registered language, deduplicated.
+  // Lets data code recognise text that was generated in another UI language
+  // (e.g. the default folder name) without switching the active language.
+  function translationsOf(key) {
+    const out = [];
+    for (const lang of Object.keys(dictionaries)) {
+      const val = getNested(dictionaries[lang], key);
+      if (typeof val === 'string' && out.indexOf(val) === -1) out.push(val);
+    }
+    return out;
+  }
+
   function onChange(fn) {
     if (typeof fn !== 'function') return () => {};
     listeners.add(fn);
@@ -182,7 +194,7 @@
   }
 
   global.I18N = {
-    register, t, setLang, getLang, getSupported, getNextLang,
+    register, t, setLang, getLang, getSupported, getNextLang, translationsOf,
     onChange, applyDom, init, FALLBACK, STORAGE_KEY,
   };
   // Short alias for terser call-sites

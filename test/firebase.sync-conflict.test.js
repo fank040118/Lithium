@@ -3,39 +3,16 @@ import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
 import { jsonResponse, createRoutedFetch } from './helpers/mockFetch.js';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { installUiMocks } from './helpers/uiMocks.js';
-import { TEST_UID, setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute, preconditionOf } from './helpers/setupSignedInFirebase.js';
+import { TEST_UID, setupSignedInFirebase as setupSignedInFirebaseBase, firestoreGetRoute, firestorePatchRoute, preconditionOf } from './helpers/setupSignedInFirebase.js';
+import { canonLink } from './helpers/canonicalItems.js';
 
-// A faithful stand-in for app.js's sanitizeItemsShape (which is not loaded in
-// firebase tests) covering the behaviors these cases rely on: folder children
-// defaulting to [], unknown types coerced to 'link', stray children dropped
-// from links, and fresh ids generated for entries missing one.
-function mockSanitizeItemsShape(list) {
-  let changed = false;
-  const items = list
-    .filter((entry) => !!entry && typeof entry === 'object' && !Array.isArray(entry))
-    .map((entry) => {
-      let next = { ...entry };
-      if (typeof next.id !== 'string' || next.id === '') {
-        next = { ...next, id: `gen-${Math.random().toString(36).slice(2)}` };
-        changed = true;
-      }
-      if (next.type !== 'link' && next.type !== 'folder' && next.type !== 'weather') {
-        next = { ...next, type: 'link' };
-        changed = true;
-      }
-      if (next.type === 'link') {
-        if ('children' in next) {
-          next = { ...next };
-          delete next.children;
-          changed = true;
-        }
-      } else if (next.type === 'folder' && !Array.isArray(next.children)) {
-        next = { ...next, children: [] };
-        changed = true;
-      }
-      return next;
-    });
-  return { items, changed };
+// Canonical fixtures (canonLink items, grid 8 on both sides): since stage 1 Task 5 firebase.js
+// compares and lands through LithiumNormalize (spec §4.6, D12) instead of an identity fallback
+// when app.js is not loaded, so a reshaped value would be re-uploaded.
+async function setupSignedInFirebase(fb, options) {
+  const result = await setupSignedInFirebaseBase(fb, options);
+  globalThis.mainGridColumns = 8;
+  return result;
 }
 
 // Mirrors app.js clampMainGridColumns: 6..12 inclusive.
@@ -64,7 +41,7 @@ const CLOUD_TS = '2024-06-02T00:00:00.000000000Z';
 const PATCH_TS = '2024-06-03T00:00:00.000000000Z';
 function cloudDoc(fb, items, updateTime = CLOUD_TS) {
   return firestoreDoc(fb, {
-    items, engines: [], selectedEngine: 'google', clocks: [], gridColumns: 4, updateTime,
+    items, engines: [], selectedEngine: 'google', clocks: [], gridColumns: 8, updateTime,
   });
 }
 
@@ -84,7 +61,7 @@ afterEach(() => {
   delete globalThis.normalizeFolderChildItemSizes;
   delete globalThis.clampMainGridColumns;
   delete globalThis.onSyncConflict;
-  delete globalThis.isStorageLoadFailed;
+  delete globalThis.LithiumStore;
   delete globalThis.t;
   delete globalThis.showToast;
   document.body.innerHTML = '';
@@ -126,14 +103,14 @@ describe('_cloudSnapshotFromFields', () => {
     const fb = loadFirebaseModule();
 
     const snap = fb._cloudSnapshotFromFields({
-      items: fb._toFV(JSON.stringify([{ id: 'a' }])),
+      items: fb._toFV(JSON.stringify([canonLink('a')])),
       engines: fb._toFV(JSON.stringify([{ id: 'e1' }])),
       selected_engine: fb._toFV('e1'),
       clocks: fb._toFV(JSON.stringify([{ id: 'c1' }])),
       grid_columns: fb._toFV(8),
     });
 
-    expect(snap.items).toEqual([{ id: 'a' }]);
+    expect(snap.items).toEqual([canonLink('a')]);
     expect(snap.engines).toEqual([{ id: 'e1' }]);
     expect(snap.selected_engine).toBe('e1');
     expect(snap.clocks).toEqual([{ id: 'c1' }]);
@@ -151,7 +128,7 @@ describe('_cloudSnapshotFromFields', () => {
   it('lets _compareSnapshots treat an explicit-null field as a skipped field', () => {
     const fb = loadFirebaseModule();
 
-    const local = { items: [{ id: 'a' }] };
+    const local = { items: [canonLink('a')] };
     const cloud = fb._cloudSnapshotFromFields({ items: { nullValue: null } });
 
     const result = fb._compareSnapshots(local, cloud);
@@ -161,26 +138,26 @@ describe('_cloudSnapshotFromFields', () => {
 });
 
 describe('_compareSnapshots — items normalization', () => {
-  it('normalizes folder children, unknown type, and stray link children to equal', () => {
+  it('normalizes folder children and stray link children to equal; an unknown cloud type never does', () => {
     const fb = loadFirebaseModule();
-    globalThis.sanitizeItemsShape = mockSanitizeItemsShape;
 
     const local = { items: [{ id: 'a', type: 'folder' }] };
     const cloud = { items: [{ id: 'a', type: 'folder', children: [] }] };
     expect(fb._compareSnapshots(local, cloud).equal).toBe(true);
 
-    const local2 = { items: [{ id: 'a', type: 'banana' }] };
-    const cloud2 = { items: [{ id: 'a', type: 'link' }] };
-    expect(fb._compareSnapshots(local2, cloud2).equal).toBe(true);
+    // §9 stage 1 / D12 (stage 1 Task 5): an unknown type is no longer coerced to a link. In the
+    // cloud it is lossy, so the snapshots never compare equal.
+    const local2 = { items: [{ id: 'a', type: 'link' }] };
+    const cloud2 = { items: [{ id: 'a', type: 'link' }, { id: 'b', type: 'banana' }] };
+    expect(fb._compareSnapshots(local2, cloud2).equal).toBe(false);
 
     const local3 = { items: [{ id: 'a', type: 'link', children: [{ id: 'b' }] }] };
     const cloud3 = { items: [{ id: 'a', type: 'link' }] };
     expect(fb._compareSnapshots(local3, cloud3).equal).toBe(true);
   });
 
-  it('treats a cloud item missing an id as unequal (sanitize generates a fresh id)', () => {
+  it('treats a cloud item missing an id as unequal (normalize generates a fresh id)', () => {
     const fb = loadFirebaseModule();
-    globalThis.sanitizeItemsShape = mockSanitizeItemsShape;
 
     const local = { items: [{ id: 'a', type: 'link', name: 'x' }] };
     const cloud = { items: [{ type: 'link', name: 'x' }] };
@@ -193,9 +170,8 @@ describe('_compareSnapshots — items normalization', () => {
 describe('_compareSnapshots — skipped fields', () => {
   it('reports items as skipped when cloud items are missing and other fields differ', () => {
     const fb = loadFirebaseModule();
-    globalThis.sanitizeItemsShape = mockSanitizeItemsShape;
 
-    const local = { items: [{ id: 'a' }], engines: [{ id: 'e1' }] };
+    const local = { items: [canonLink('a')], engines: [{ id: 'e1' }] };
     const cloud = { engines: [{ id: 'other' }] };
 
     const result = fb._compareSnapshots(local, cloud);
@@ -205,10 +181,11 @@ describe('_compareSnapshots — skipped fields', () => {
 
   it('reports items as skipped and equal when only cloud items are missing', () => {
     const fb = loadFirebaseModule();
-    globalThis.sanitizeItemsShape = mockSanitizeItemsShape;
 
-    const local = { items: [{ id: 'a' }], engines: [{ id: 'e1' }] };
-    const cloud = { engines: [{ id: 'e1' }] };
+    // Engines must be valid entries (id, name, url): an invalid cloud engine is lossy (D12).
+    const engine = { id: 'e1', name: 'E', url: 'https://e.test/?q=%s' };
+    const local = { items: [canonLink('a')], engines: [engine] };
+    const cloud = { engines: [engine] };
 
     const result = fb._compareSnapshots(local, cloud);
     expect(result.equal).toBe(true);
@@ -275,15 +252,15 @@ describe('_compareSnapshots — selected_engine', () => {
 describe('_compareSnapshots — engines', () => {
   it('compares engines raw without sanitizing', () => {
     const fb = loadFirebaseModule();
-    globalThis.sanitizeItemsShape = mockSanitizeItemsShape;
 
     // A malformed engine entry is compared as-is: no shape normalization is
     // applied to engines, so an entry missing a name stays unequal.
-    const local = { engines: [{ id: 'e1', name: 'Engine' }] };
+    // Valid entries (id, name, url): an invalid cloud engine is lossy and never equal (D12).
+    const local = { engines: [{ id: 'e1', name: 'Engine', url: 'https://e.test/?q=%s' }] };
     const cloudMalformed = { engines: [{ id: 'e1' }] };
     expect(fb._compareSnapshots(local, cloudMalformed).equal).toBe(false);
 
-    const cloudMatching = { engines: [{ id: 'e1', name: 'Engine' }] };
+    const cloudMatching = { engines: [{ id: 'e1', name: 'Engine', url: 'https://e.test/?q=%s' }] };
     expect(fb._compareSnapshots(local, cloudMatching).equal).toBe(true);
   });
 });
@@ -366,7 +343,7 @@ describe('syncFromCloud conflict detection', () => {
           match: (url, options = {}) =>
             url.includes('/documents/users/') && (!options.method || options.method === 'GET'),
           respond: async () => jsonResponse(200, firestoreDoc(fb, {
-            items: [{ id: 'cloud' }], engines: [], selectedEngine: 'google', clocks: [], gridColumns: 4,
+            items: [canonLink('cloud')], engines: [], selectedEngine: 'google', clocks: [], gridColumns: 8,
             updateTime: '2024-06-02T00:00:00.000000000Z',
           })),
         },
@@ -379,7 +356,7 @@ describe('syncFromCloud conflict detection', () => {
         },
       ]);
 
-      globalThis.items = [{ id: 'local-only' }];
+      globalThis.items = [canonLink('local-only')];
       globalThis.customEngines = [];
       globalThis.selectedEngineId = 'google';
       globalThis.clocks = [];
@@ -397,7 +374,7 @@ describe('syncFromCloud conflict detection', () => {
       const result = await fb.syncFromCloud({ trigger: 'sign-in' });
 
       expect(result).toBe(false);
-      expect(globalThis.items).toEqual([{ id: 'local-only' }]);
+      expect(globalThis.items).toEqual([canonLink('local-only')]);
       expect(patchCalls).toBe(0);
       expect(vi.getTimerCount()).toBe(0);
       expect(conflictHook).toHaveBeenCalledTimes(1);
@@ -419,12 +396,12 @@ describe('syncFromCloud conflict detection', () => {
       const fb = loadFirebaseModule();
       const conflictHook = vi.fn();
       globalThis.onSyncConflict = conflictHook;
-      const cloudItems = [{ id: 'cloud' }];
+      const cloudItems = [canonLink('cloud')];
       let patchCalls = 0;
       const { storage, uid } = await setupSignedInFirebase(fb, {
         extraRoutes: [
           firestoreGetRoute(async () => jsonResponse(200, firestoreDoc(fb, {
-            items: cloudItems, engines: [], selectedEngine: 'google', clocks: [], gridColumns: 4,
+            items: cloudItems, engines: [], selectedEngine: 'google', clocks: [], gridColumns: 8,
             updateTime: '2024-06-02T00:00:00.000000000Z',
           }))),
           firestorePatchRoute(async () => {
@@ -433,7 +410,7 @@ describe('syncFromCloud conflict detection', () => {
           }),
         ],
       });
-      globalThis.items = [{ id: 'cloud' }];
+      globalThis.items = [canonLink('cloud')];
       await fb.markLocalCloudDataChanged();
       vi.clearAllTimers();
 
@@ -463,7 +440,7 @@ describe('syncFromCloud conflict detection', () => {
       await setupSignedInFirebase(fb, {
         extraRoutes: [
           firestoreGetRoute(async () => jsonResponse(200, firestoreDoc(fb, {
-            items: [{ id: 'cloud' }], engines: [], selectedEngine: 'google', clocks: [], gridColumns: 4,
+            items: [canonLink('cloud')], engines: [], selectedEngine: 'google', clocks: [], gridColumns: 8,
             updateTime: '2024-06-01T00:00:00.000000000Z',
           }))),
           firestorePatchRoute(async () => {
@@ -500,7 +477,7 @@ describe('syncFromCloud conflict detection', () => {
       await setupSignedInFirebase(fb, {
         extraRoutes: [
           firestoreGetRoute(async () => jsonResponse(200, firestoreDoc(fb, {
-            items: [{ id: 'cloud' }], engines: [], selectedEngine: 'google', clocks: [], gridColumns: 4,
+            items: [canonLink('cloud')], engines: [], selectedEngine: 'google', clocks: [], gridColumns: 8,
             updateTime: '2024-06-02T00:00:00.000000000Z',
           }))),
           firestorePatchRoute(async () => {
@@ -509,7 +486,7 @@ describe('syncFromCloud conflict detection', () => {
           }),
         ],
       });
-      globalThis.items = [{ id: 'local-only' }];
+      globalThis.items = [canonLink('local-only')];
       await fb._setCloudBaseline(fb._knownBaseline('2024-06-01T00:00:00.000000Z'));
       await fb.markLocalCloudDataChanged();
       vi.clearAllTimers();
@@ -536,7 +513,7 @@ describe('syncFromCloud conflict detection', () => {
       await setupSignedInFirebase(fb, {
         extraRoutes: [
           firestoreGetRoute(async () => jsonResponse(200, firestoreDoc(fb, {
-            items: [{ id: 'cloud' }], engines: [], selectedEngine: 'google', clocks: [], gridColumns: 4,
+            items: [canonLink('cloud')], engines: [], selectedEngine: 'google', clocks: [], gridColumns: 8,
             updateTime: '2024-06-02T00:00:00.000000000Z',
           }))),
           firestorePatchRoute(async () => {
@@ -545,7 +522,7 @@ describe('syncFromCloud conflict detection', () => {
           }),
         ],
       });
-      globalThis.items = [{ id: 'local-only' }];
+      globalThis.items = [canonLink('local-only')];
       await fb._setCloudBaseline(fb._knownBaseline('2024-06-01T00:00:00.000000Z'));
       await fb.markLocalCloudDataChanged();
       vi.clearAllTimers();
@@ -571,7 +548,7 @@ describe('syncFromCloud conflict detection', () => {
       await setupSignedInFirebase(fb, {
         extraRoutes: [
           firestoreGetRoute(async () => jsonResponse(200, firestoreDoc(fb, {
-            items: [{ id: 'cloud' }], engines: [], selectedEngine: 'google', clocks: [], gridColumns: 4,
+            items: [canonLink('cloud')], engines: [], selectedEngine: 'google', clocks: [], gridColumns: 8,
             updateTime: '2024-06-02T00:00:00.000000000Z',
           }))),
           firestorePatchRoute(async () => {
@@ -580,7 +557,7 @@ describe('syncFromCloud conflict detection', () => {
           }),
         ],
       });
-      globalThis.items = [{ id: 'local-only' }];
+      globalThis.items = [canonLink('local-only')];
       await fb._setCloudBaseline(fb._knownBaseline('2024-06-01T00:00:00.000000Z'));
       await fb.markLocalCloudDataChanged();
       vi.clearAllTimers();
@@ -603,7 +580,7 @@ describe('syncFromCloud conflict detection', () => {
       await setupSignedInFirebase(fb, {
         extraRoutes: [
           firestoreGetRoute(async () => jsonResponse(200, firestoreDoc(fb, {
-            items: [{ id: 'cloud' }], engines: [], selectedEngine: 'google', clocks: [], gridColumns: 4,
+            items: [canonLink('cloud')], engines: [], selectedEngine: 'google', clocks: [], gridColumns: 8,
             updateTime: '2024-06-02T00:00:00.000000000Z',
           }))),
           firestorePatchRoute(async () => {
@@ -612,7 +589,7 @@ describe('syncFromCloud conflict detection', () => {
           }),
         ],
       });
-      globalThis.items = [{ id: 'local-only' }];
+      globalThis.items = [canonLink('local-only')];
       await fb._setCloudBaseline(fb._knownBaseline('2024-06-01T00:00:00.000000Z'));
       await fb.markLocalCloudDataChanged();
       vi.clearAllTimers();
@@ -641,15 +618,15 @@ describe('syncFromCloud conflict detection', () => {
       await setupSignedInFirebase(fb, {
         extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, {
           fields: {
-            items: fb._toFV(JSON.stringify([{ id: 'cloud' }])),
+            items: fb._toFV(JSON.stringify([canonLink('cloud')])),
             engines: fb._toFV(JSON.stringify([])),
             selected_engine: fb._toFV('google'),
             clocks: fb._toFV(JSON.stringify([])),
-            grid_columns: fb._toFV(4),
+            grid_columns: fb._toFV(8),
           },
         }))],
       });
-      globalThis.items = [{ id: 'local-only' }];
+      globalThis.items = [canonLink('local-only')];
       await fb.markLocalCloudDataChanged();
       vi.clearAllTimers();
 
@@ -657,7 +634,7 @@ describe('syncFromCloud conflict detection', () => {
 
       expect(fb.fbGetSyncConflict()).toBeNull();
       expect(conflictHook).not.toHaveBeenCalled();
-      expect(globalThis.items).toEqual([{ id: 'local-only' }]);
+      expect(globalThis.items).toEqual([canonLink('local-only')]);
       expect(fb._isDirty()).toBe(true);
     } finally {
       delete globalThis.onSyncConflict;
@@ -678,12 +655,12 @@ describe('syncFromCloud conflict detection', () => {
         markGetStarted();
         await getGate;
         return jsonResponse(200, firestoreDoc(fb, {
-          items: [{ id: 'cloud' }], engines: [], selectedEngine: 'google', clocks: [], gridColumns: 4,
+          items: [canonLink('cloud')], engines: [], selectedEngine: 'google', clocks: [], gridColumns: 8,
           updateTime: '2024-06-02T00:00:00.000000000Z',
         }));
       })],
     });
-    globalThis.items = [{ id: 'local-only' }];
+    globalThis.items = [canonLink('local-only')];
 
     const pullPromise = fb.syncFromCloud();
     await getStarted;               // GET 已发起并挂起在网关上
@@ -694,7 +671,7 @@ describe('syncFromCloud conflict detection', () => {
     expect(result).toBe(false);
     expect(fb.fbGetSyncConflict()).toBeNull();
     expect(conflictHook).not.toHaveBeenCalled();
-    expect(globalThis.items).toEqual([{ id: 'local-only' }]);
+    expect(globalThis.items).toEqual([canonLink('local-only')]);
     // 迟到的响应不得复活云端时间戳，也不得改写基线
     expect(storage._data._fb_cloud_sync_ts).toBeUndefined();
     expect(storage._data._fb_cloud_update_time).toBeUndefined();
@@ -712,10 +689,10 @@ describe('syncFromCloud conflict detection', () => {
           firestoreGetRoute(async () => jsonResponse(200, {
             updateTime: '2024-06-02T00:00:00.000000000Z',
             fields: {
-              items: fb._toFV(JSON.stringify([{ id: 'cloud' }])),
+              items: fb._toFV(JSON.stringify([canonLink('cloud')])),
               engines: fb._toFV(JSON.stringify([])),
               selected_engine: fb._toFV('google'),
-              grid_columns: fb._toFV(4),
+              grid_columns: fb._toFV(8),
               // clocks 字段缺失 → 被跳过，落地后需补传本地值
             },
           })),
@@ -726,7 +703,7 @@ describe('syncFromCloud conflict detection', () => {
           }),
         ],
       });
-      globalThis.items = [{ id: 'cloud' }];
+      globalThis.items = [canonLink('cloud')];
       globalThis.clocks = [{ id: 'c1', tz: 'UTC' }];
       await fb.markLocalCloudDataChanged();
       vi.clearAllTimers();
@@ -754,7 +731,7 @@ describe('syncFromCloud conflict detection', () => {
       await setupSignedInFirebase(fb, {
         extraRoutes: [
           firestoreGetRoute(async () => jsonResponse(200, firestoreDoc(fb, {
-            items: [{ id: 'cloud' }], engines: [], selectedEngine: 'google', clocks: [], gridColumns: 4,
+            items: [canonLink('cloud')], engines: [], selectedEngine: 'google', clocks: [], gridColumns: 8,
             updateTime: '2024-06-02T00:00:00.000000000Z',
           }))),
           firestorePatchRoute(async () => {
@@ -763,7 +740,7 @@ describe('syncFromCloud conflict detection', () => {
           }),
         ],
       });
-      globalThis.items = [{ id: 'local-only' }];
+      globalThis.items = [canonLink('local-only')];
       await fb._setCloudBaseline(fb._knownBaseline('2024-06-01T00:00:00.000000Z'));
       await fb.markLocalCloudDataChanged();
       vi.clearAllTimers();
@@ -771,7 +748,7 @@ describe('syncFromCloud conflict detection', () => {
       const result = await fb.syncFromCloud({ mode: 'forced', trigger: 'manual-pull' });
 
       expect(result).toBe(false);
-      expect(globalThis.items).toEqual([{ id: 'local-only' }]);
+      expect(globalThis.items).toEqual([canonLink('local-only')]);
       expect(conflictHook).toHaveBeenCalledTimes(1);
       expect(conflictHook).toHaveBeenCalledWith(expect.objectContaining({ trigger: 'manual-pull' }));
       expect(fb.fbGetSyncConflict()).not.toBeNull();
@@ -784,16 +761,16 @@ describe('syncFromCloud conflict detection', () => {
 
   it('applies cloud data unconditionally on a manual pull when local is clean', async () => {
     const fb = loadFirebaseModule();
-    const cloudItems = [{ id: 'cloud' }];
+    const cloudItems = [canonLink('cloud')];
     const conflictHook = vi.fn();
     globalThis.onSyncConflict = conflictHook;
     await setupSignedInFirebase(fb, {
       extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, firestoreDoc(fb, {
-        items: cloudItems, engines: [], selectedEngine: 'google', clocks: [], gridColumns: 4,
+        items: cloudItems, engines: [], selectedEngine: 'google', clocks: [], gridColumns: 8,
         updateTime: '2024-06-02T00:00:00.000000000Z',
       })))],
     });
-    globalThis.items = [{ id: 'local-only' }];
+    globalThis.items = [canonLink('local-only')];
 
     const result = await fb.syncFromCloud({ mode: 'forced', trigger: 'manual-pull' });
 
@@ -808,7 +785,7 @@ describe('fbResolveSyncConflict', () => {
   // Common setup for the resolution cases: a dirty local list differing from
   // the cloud, then a detection pull that records the conflict without applying
   // either side. Callers pass extra GET/PATCH routes to exercise failures.
-  async function makeConflict(fb, { getResponder, patchResponder, localItems = [{ id: 'local-only' }] }) {
+  async function makeConflict(fb, { getResponder, patchResponder, localItems = [canonLink('local-only')] }) {
     const routes = [];
     if (getResponder) routes.push(firestoreGetRoute(getResponder));
     if (patchResponder) routes.push(firestorePatchRoute(patchResponder));
@@ -826,7 +803,7 @@ describe('fbResolveSyncConflict', () => {
     vi.useFakeTimers();
     try {
       const fb = loadFirebaseModule();
-      const cloudItems = [{ id: 'cloud' }];
+      const cloudItems = [canonLink('cloud')];
       let patchCalls = 0;
       const { storage } = await makeConflict(fb, {
         getResponder: async () => jsonResponse(200, cloudDoc(fb, cloudItems)),
@@ -859,12 +836,12 @@ describe('fbResolveSyncConflict', () => {
     vi.useFakeTimers();
     try {
       const fb = loadFirebaseModule();
-      const localItems = [{ id: 'local-only' }];
+      const localItems = [canonLink('local-only')];
       let patchCalls = 0;
       let capturedBody = null;
       let capturedUrl = null;
       const { storage } = await makeConflict(fb, {
-        getResponder: async () => jsonResponse(200, cloudDoc(fb, [{ id: 'cloud' }])),
+        getResponder: async () => jsonResponse(200, cloudDoc(fb, [canonLink('cloud')])),
         patchResponder: async (url, options) => {
           patchCalls += 1;
           capturedUrl = url;
@@ -897,13 +874,13 @@ describe('fbResolveSyncConflict', () => {
     vi.useFakeTimers();
     try {
       const fb = loadFirebaseModule();
-      const localItems = [{ id: 'local-only' }];
+      const localItems = [canonLink('local-only')];
       let patchCalls = 0;
       let getCalls = 0;
       await makeConflict(fb, {
         getResponder: async () => {
           getCalls += 1;
-          if (getCalls === 1) return jsonResponse(200, cloudDoc(fb, [{ id: 'cloud' }]));
+          if (getCalls === 1) return jsonResponse(200, cloudDoc(fb, [canonLink('cloud')]));
           throw new Error('network boom');
         },
         patchResponder: async () => {
@@ -935,7 +912,7 @@ describe('fbResolveSyncConflict', () => {
       const { storage } = await makeConflict(fb, {
         getResponder: async () => {
           getCalls += 1;
-          if (getCalls === 1) return jsonResponse(200, cloudDoc(fb, [{ id: 'cloud' }]));
+          if (getCalls === 1) return jsonResponse(200, cloudDoc(fb, [canonLink('cloud')]));
           return jsonResponse(404, {});
         },
         patchResponder: async () => {
@@ -969,7 +946,7 @@ describe('fbResolveSyncConflict', () => {
     vi.useFakeTimers();
     try {
       const fb = loadFirebaseModule();
-      const localItems = [{ id: 'local-only' }];
+      const localItems = [canonLink('local-only')];
       let patchCalls = 0;
       let getCalls = 0;
       let markResolveGetStarted;
@@ -979,10 +956,10 @@ describe('fbResolveSyncConflict', () => {
       await makeConflict(fb, {
         getResponder: async () => {
           getCalls += 1;
-          if (getCalls === 1) return jsonResponse(200, cloudDoc(fb, [{ id: 'cloud' }]));
+          if (getCalls === 1) return jsonResponse(200, cloudDoc(fb, [canonLink('cloud')]));
           markResolveGetStarted();
           await resolveGate;
-          return jsonResponse(200, cloudDoc(fb, [{ id: 'cloud' }]));
+          return jsonResponse(200, cloudDoc(fb, [canonLink('cloud')]));
         },
         patchResponder: async () => {
           patchCalls += 1;
@@ -1017,7 +994,7 @@ describe('fbResolveSyncConflict', () => {
       const fb = loadFirebaseModule();
       let patchCalls = 0;
       await makeConflict(fb, {
-        getResponder: async () => jsonResponse(200, cloudDoc(fb, [{ id: 'cloud' }])),
+        getResponder: async () => jsonResponse(200, cloudDoc(fb, [canonLink('cloud')])),
         patchResponder: async () => {
           patchCalls += 1;
           return jsonResponse(200, { updateTime: PATCH_TS });
@@ -1026,14 +1003,15 @@ describe('fbResolveSyncConflict', () => {
       await fb.syncFromCloud();
       expect(fb.fbGetSyncConflict()).not.toBeNull();
 
-      globalThis.isStorageLoadFailed = () => true;
+      // Stage 1 Task 5: the read-only signal comes from LithiumStore.status() (spec §4.6).
+      globalThis.LithiumStore = { status: () => ({ load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false }) };
       const result = await fb.fbResolveSyncConflict('local');
 
       expect(result).toEqual({ ok: false, code: 'storage-read-only' });
       expect(fb.fbGetSyncConflict()).not.toBeNull();
       expect(patchCalls).toBe(0);
     } finally {
-      delete globalThis.isStorageLoadFailed;
+      delete globalThis.LithiumStore;
       vi.useRealTimers();
     }
   });
@@ -1042,10 +1020,10 @@ describe('fbResolveSyncConflict', () => {
     vi.useFakeTimers();
     try {
       const fb = loadFirebaseModule();
-      const localItems = [{ id: 'local-only' }];
+      const localItems = [canonLink('local-only')];
       let patchCalls = 0;
       await makeConflict(fb, {
-        getResponder: async () => jsonResponse(200, cloudDoc(fb, [{ id: 'cloud' }])),
+        getResponder: async () => jsonResponse(200, cloudDoc(fb, [canonLink('cloud')])),
         patchResponder: async () => {
           patchCalls += 1;
           return jsonResponse(429, {});
@@ -1094,7 +1072,7 @@ describe('fbResolveSyncConflict', () => {
     try {
       const fb = loadFirebaseModule();
       await makeConflict(fb, {
-        getResponder: async () => jsonResponse(200, cloudDoc(fb, [{ id: 'cloud' }])),
+        getResponder: async () => jsonResponse(200, cloudDoc(fb, [canonLink('cloud')])),
       });
       await fb.syncFromCloud();
       expect(fb.fbGetSyncConflict()).not.toBeNull();
@@ -1117,14 +1095,14 @@ describe('manual sync buttons while a conflict is pending', () => {
       let patchCalls = 0;
       await setupSignedInFirebase(fb, {
         extraRoutes: [
-          firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, [{ id: 'cloud' }]))),
+          firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, [canonLink('cloud')]))),
           firestorePatchRoute(async () => {
             patchCalls += 1;
             return jsonResponse(200, { updateTime: PATCH_TS });
           }),
         ],
       });
-      globalThis.items = [{ id: 'local-only' }];
+      globalThis.items = [canonLink('local-only')];
       await fb.markLocalCloudDataChanged();
       vi.clearAllTimers();
 
@@ -1151,11 +1129,11 @@ describe('manual sync buttons while a conflict is pending', () => {
       const conflictHook = vi.fn();
       globalThis.onSyncConflict = conflictHook;
       const { showToast } = installUiMocks();
-      const localItems = [{ id: 'local-only' }];
+      const localItems = [canonLink('local-only')];
       let patchCalls = 0;
       await setupSignedInFirebase(fb, {
         extraRoutes: [
-          firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, [{ id: 'cloud' }]))),
+          firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, [canonLink('cloud')]))),
           firestorePatchRoute(async () => {
             patchCalls += 1;
             return jsonResponse(200, { updateTime: PATCH_TS });
@@ -1191,21 +1169,21 @@ describe('manual sync buttons while a conflict is pending', () => {
       const conflictHook = vi.fn();
       globalThis.onSyncConflict = conflictHook;
       installUiMocks();
-      let cloudItems = [{ id: 'cloud' }];
+      let cloudItems = [canonLink('cloud')];
       await setupSignedInFirebase(fb, {
         extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, cloudItems)))],
       });
-      globalThis.items = [{ id: 'local-only' }];
+      globalThis.items = [canonLink('local-only')];
       await fb.markLocalCloudDataChanged();
       vi.clearAllTimers();
 
       await fb.syncFromCloud();
       expect(fb.fbGetSyncConflict()).not.toBeNull();
 
-      cloudItems = [{ id: 'local-only' }];
+      cloudItems = [canonLink('local-only')];
       await fb._handleSyncBtn('download');
 
-      expect(globalThis.items).toEqual([{ id: 'local-only' }]);
+      expect(globalThis.items).toEqual([canonLink('local-only')]);
       expect(fb.fbGetSyncConflict()).toBeNull();
     } finally {
       delete globalThis.onSyncConflict;
@@ -1220,9 +1198,9 @@ describe('fbGetSyncConflict copy semantics', () => {
     try {
       const fb = loadFirebaseModule();
       await setupSignedInFirebase(fb, {
-        extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, [{ id: 'cloud' }])))],
+        extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, [canonLink('cloud')])))],
       });
-      globalThis.items = [{ id: 'local-only' }];
+      globalThis.items = [canonLink('local-only')];
       await fb.markLocalCloudDataChanged();
       vi.clearAllTimers();
 
@@ -1249,7 +1227,7 @@ describe('startup re-popup', () => {
       const conflictHook = vi.fn();
       globalThis.onSyncConflict = conflictHook;
       let patchCalls = 0;
-      const cloudItems = [{ id: 'cloud' }];
+      const cloudItems = [canonLink('cloud')];
       await setupSignedInFirebase(fb, {
         extraRoutes: [
           firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, cloudItems))),
@@ -1259,7 +1237,7 @@ describe('startup re-popup', () => {
           }),
         ],
       });
-      globalThis.items = [{ id: 'local-only' }];
+      globalThis.items = [canonLink('local-only')];
       await fb.markLocalCloudDataChanged();
       vi.clearAllTimers();
 
@@ -1279,7 +1257,7 @@ describe('startup re-popup', () => {
       expect(conflictHook).toHaveBeenCalledTimes(1);
       expect(conflictHook).toHaveBeenCalledWith(expect.objectContaining({ trigger: 'startup' }));
       expect(fb2.fbGetSyncConflict()).not.toBeNull();
-      expect(globalThis.items).toEqual([{ id: 'local-only' }]);
+      expect(globalThis.items).toEqual([canonLink('local-only')]);
       expect(patchCalls).toBe(0);
       expect(vi.getTimerCount()).toBe(0);
     } finally {
@@ -1310,7 +1288,7 @@ describe('account switch end-to-end', () => {
       const fb = loadFirebaseModule();
       const conflictHook = vi.fn();
       globalThis.onSyncConflict = conflictHook;
-      const cloudItems = [{ id: 'B-cloud-data' }];
+      const cloudItems = [canonLink('B-cloud-data')];
       let patchCalls = 0;
       const storage = await setupSwitch(fb, {
         cloudItems,
@@ -1320,7 +1298,7 @@ describe('account switch end-to-end', () => {
         },
       });
 
-      globalThis.items = [{ id: 'A-secret-leftover' }];
+      globalThis.items = [canonLink('A-secret-leftover')];
       await fb.markLocalCloudDataChanged();
       vi.clearAllTimers();
 
@@ -1332,7 +1310,7 @@ describe('account switch end-to-end', () => {
         trigger: 'sign-in',
       }));
       expect(fb.fbGetSyncConflict()).not.toBeNull();
-      expect(globalThis.items).toEqual([{ id: 'A-secret-leftover' }]);
+      expect(globalThis.items).toEqual([canonLink('A-secret-leftover')]);
       expect(patchCalls).toBe(0);
       expect(fb._needsSwitchPull()).toBe(true);
 
@@ -1359,7 +1337,7 @@ describe('account switch end-to-end', () => {
       let patchCalls = 0;
       let capturedBody = null;
       const storage = await setupSwitch(fb, {
-        cloudItems: [{ id: 'B-cloud-data' }],
+        cloudItems: [canonLink('B-cloud-data')],
         patchResponder: async (url, options) => {
           patchCalls += 1;
           capturedBody = JSON.parse(options.body);
@@ -1367,7 +1345,7 @@ describe('account switch end-to-end', () => {
         },
       });
 
-      const localItems = [{ id: 'A-secret-leftover' }];
+      const localItems = [canonLink('A-secret-leftover')];
       globalThis.items = localItems;
       await fb.markLocalCloudDataChanged();
       vi.clearAllTimers();
@@ -1394,7 +1372,7 @@ describe('account switch end-to-end', () => {
       const fb = loadFirebaseModule();
       const conflictHook = vi.fn();
       globalThis.onSyncConflict = conflictHook;
-      const cloudItems = [{ id: 'same' }];
+      const cloudItems = [canonLink('same')];
       let patchCalls = 0;
       const storage = await setupSwitch(fb, {
         cloudItems,
@@ -1404,7 +1382,7 @@ describe('account switch end-to-end', () => {
         },
       });
 
-      globalThis.items = [{ id: 'same' }];
+      globalThis.items = [canonLink('same')];
       await fb.markLocalCloudDataChanged();   // 脏，但内容与云端相同
       vi.clearAllTimers();
 
@@ -1441,7 +1419,7 @@ describe('account switch end-to-end', () => {
       storage._data._fb_sync_baseline_uid = 'account-a';
       await fb._loadAuth();
 
-      globalThis.items = [{ id: 'A-secret-leftover' }];
+      globalThis.items = [canonLink('A-secret-leftover')];
       await fb.markLocalCloudDataChanged();
       vi.clearAllTimers();
 
@@ -1470,7 +1448,7 @@ describe('account switch end-to-end', () => {
         extraRoutes: [
           firestoreGetRoute(async () => {
             if (cloudDeleted) return jsonResponse(404, {});
-            return jsonResponse(200, cloudDoc(fb, [{ id: 'cloud' }]));
+            return jsonResponse(200, cloudDoc(fb, [canonLink('cloud')]));
           }),
           firestorePatchRoute(async () => {
             patchCalls += 1;
@@ -1478,7 +1456,7 @@ describe('account switch end-to-end', () => {
           }),
         ],
       });
-      globalThis.items = [{ id: 'local-only' }];
+      globalThis.items = [canonLink('local-only')];
       await fb.markLocalCloudDataChanged();
       vi.clearAllTimers();
 
@@ -1537,9 +1515,9 @@ describe('same-account re-login', () => {
       const conflictHook = vi.fn();
       globalThis.onSyncConflict = conflictHook;
       const patchCalls = { count: 0 };
-      await setupRelogin(fb, [{ id: 'cloud' }], { patchCallsRef: patchCalls });
+      await setupRelogin(fb, [canonLink('cloud')], { patchCallsRef: patchCalls });
 
-      globalThis.items = [{ id: 'local-only' }];
+      globalThis.items = [canonLink('local-only')];
       await fb.markLocalCloudDataChanged();
       vi.clearAllTimers();
 
@@ -1554,7 +1532,7 @@ describe('same-account re-login', () => {
         trigger: 'sign-in',
       }));
       expect(fb.fbGetSyncConflict()).not.toBeNull();
-      expect(globalThis.items).toEqual([{ id: 'local-only' }]);
+      expect(globalThis.items).toEqual([canonLink('local-only')]);
       expect(patchCalls.count).toBe(0);
     } finally {
       delete globalThis.onSyncConflict;
@@ -1569,9 +1547,9 @@ describe('same-account re-login', () => {
       const conflictHook = vi.fn();
       globalThis.onSyncConflict = conflictHook;
       const patchCalls = { count: 0 };
-      const storage = await setupRelogin(fb, [{ id: 'same' }], { patchCallsRef: patchCalls });
+      const storage = await setupRelogin(fb, [canonLink('same')], { patchCallsRef: patchCalls });
 
-      globalThis.items = [{ id: 'same' }];
+      globalThis.items = [canonLink('same')];
       await fb.markLocalCloudDataChanged();
       vi.clearAllTimers();
 
@@ -1581,7 +1559,7 @@ describe('same-account re-login', () => {
 
       expect(conflictHook).not.toHaveBeenCalled();
       expect(fb.fbGetSyncConflict()).toBeNull();
-      expect(globalThis.items).toEqual([{ id: 'same' }]);
+      expect(globalThis.items).toEqual([canonLink('same')]);
       expect(fb._isDirty()).toBe(false);
       expect(storage._data._fb_sync_baseline_uid).toBe(TEST_UID);
       expect(patchCalls.count).toBe(0);
@@ -1689,17 +1667,17 @@ describe('conflict info fields', () => {
           firestoreGetRoute(async () => jsonResponse(200, {
             updateTime: CLOUD_TS,
             fields: {
-              items: fb._toFV(JSON.stringify([{ id: 'cloud' }])),
+              items: fb._toFV(JSON.stringify([canonLink('cloud')])),
               engines: fb._toFV(JSON.stringify([])),
               selected_engine: fb._toFV('google'),
-              grid_columns: fb._toFV(4),
+              grid_columns: fb._toFV(8),
               // clocks missing -> skipped field -> system resync (_editRev bump)
             },
           })),
           firestorePatchRoute(async () => jsonResponse(200, { updateTime: PATCH_TS })),
         ],
       });
-      globalThis.items = [{ id: 'cloud' }];
+      globalThis.items = [canonLink('cloud')];
       globalThis.clocks = [{ id: 'c1', tz: 'UTC' }];
       vi.setSystemTime(new Date(2026, 9, 18, 10, 0));
       await fb.markLocalCloudDataChanged();

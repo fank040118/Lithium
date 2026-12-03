@@ -870,6 +870,73 @@ let _inflightUpload = null;
 
 function _isDirty() { return _editRev !== _syncedRev; }
 
+// ── Store gate (stage 1; spec §9 stage 1, §4.6, §6.7, D11, D12) ──
+// newtab.html loads store.js before firebase.js, so LithiumStore is always
+// there on the page; unit tests that load firebase.js alone run without it,
+// which reads as a writable store with nothing quarantined.
+function _storeStatus() {
+  const store = globalThis.LithiumStore;
+  const status = store && typeof store.status === 'function' ? store.status() : null;
+  return { readOnly: !!status?.readOnly, quarantined: !!status?.quarantined };
+}
+
+// D11 / S-L6: a read-only page (stage 1: a failed storage read) holds no real
+// data. It never syncs, and only a reload lifts it (§9 stage 1).
+function _storeReadOnly() {
+  return _storeStatus().readOnly;
+}
+
+// §6.7: a pending quarantine pauses automatic sync until the user consents.
+function _storeQuarantined() {
+  return _storeStatus().quarantined;
+}
+
+// D12: the cloud fields through the store's normalize. Fields the cloud has no
+// opinion on (missing, wrong type, invalid scalar) come back undefined.
+function _normalizeCloudSnapshot(cloudSnap) {
+  return LithiumNormalize.normalize(cloudSnap, 'cloud');
+}
+
+// The cloud raw a backup keeps: the decoded fields the document has.
+function _cloudRawOf(cloudSnap) {
+  const raw = {};
+  for (const [name, value] of Object.entries(cloudSnap)) {
+    if (value !== undefined) raw[name] = value;
+  }
+  return raw;
+}
+
+// §6.7 cloud-lossy row, landing: backs up the cloud raw (and quarantines)
+// before any landing write. Resolves true when the backup is on disk (or there
+// is no store to hold one, see _storeStatus).
+async function _backupLossyCloud(cloudSnap, droppedCount) {
+  const quarantine = globalThis.LithiumStore?.quarantine;
+  if (!quarantine || typeof quarantine.recordCloudLossy !== 'function') return true;
+  return (await quarantine.recordCloudLossy({ droppedCount, raw: _cloudRawOf(cloudSnap) })) === 'ok';
+}
+
+// §6.7 cloud-lossy row, conflict: the lossy cloud is not landed but is still
+// backed up, so choose-local never overwrites entries this version cannot read
+// without a copy on disk. A pending conflict on the same cloud version keeps
+// its backup instead of writing another one per pull. Resolves the backup key,
+// or null when there is none (no store, or the write failed): choose-local then
+// refuses to upload (_lossyCloudUnbacked).
+async function _backupLossyCloudRaw(cloudSnap, cloudRaw) {
+  if (_conflictPending?.cloudLossy && _conflictPending.cloudRaw === cloudRaw && _conflictPending.cloudBackupKey) {
+    return _conflictPending.cloudBackupKey;
+  }
+  const quarantine = globalThis.LithiumStore?.quarantine;
+  if (!quarantine || typeof quarantine.backupCloudRaw !== 'function') return null;
+  const result = await quarantine.backupCloudRaw(_cloudRawOf(cloudSnap));
+  return result?.status === 'ok' && typeof result.backupKey === 'string' ? result.backupKey : null;
+}
+
+// True when the pending conflict's cloud is lossy and its raw is not backed up:
+// nothing may PATCH over it (§6.7, D12).
+function _lossyCloudUnbacked() {
+  return !!_conflictPending?.cloudLossy && !_conflictPending.cloudBackupKey;
+}
+
 // True while the local state is still based on a different account's cloud
 // snapshot, i.e. an account switch has not been fully resolved yet.
 //
@@ -909,6 +976,8 @@ function _buildSyncSnapshot() {
 // field compared (none skipped) and equal.
 function _matchesInflight(cloudSnap) {
   if (!_inflightUpload) return false;
+  // D12: a lossy cloud is never our own write (our payloads are normalized).
+  if (_normalizeCloudSnapshot(cloudSnap).lossy) return false;
   const { equal, skippedFields } = _compareSnapshots(_inflightUpload.snap, cloudSnap);
   return equal && skippedFields.length === 0;
 }
@@ -952,43 +1021,30 @@ function _cloudSnapshotFromFields(fields) {
 }
 
 // Deterministic JSON for structural comparison: sort keys of plain objects
-// recursively, keep array order, then stringify.
+// recursively, keep array order, then stringify (spec §4.6: the store's).
 function _canonicalJson(v) {
-  const canon = (x) => {
-    if (Array.isArray(x)) return x.map(canon);
-    if (x !== null && typeof x === 'object') {
-      const out = {};
-      for (const key of Object.keys(x).sort()) out[key] = canon(x[key]);
-      return out;
-    }
-    return x;
-  };
-  return JSON.stringify(canon(v));
+  return LithiumNormalize.canonicalJson(v);
 }
 
 // Compare a local snapshot against a cloud snapshot. A field the cloud side has
 // "no opinion" on (missing, or of the wrong type) is skipped rather than
-// counted as a difference. Returns { equal, skippedFields }.
+// counted as a difference. A lossy cloud (D12) never compares equal.
+// Returns { equal, skippedFields }.
 function _compareSnapshots(local, cloud) {
   const skippedFields = [];
   const sameJson = (a, b) => _canonicalJson(a) === _canonicalJson(b);
+  const cloudNormalized = _normalizeCloudSnapshot(cloud);
+  const cloudLossy = cloudNormalized.lossy;
 
-  // items: must be an array; normalized through the same chain as the apply
-  // path (sanitizeItemsShape ?? normalizeFolderChildItemSizes ?? identity).
+  // items: must be an array; both sides normalized like a landing (D12).
   let itemsEqual = true;
   if (!Array.isArray(cloud.items)) {
     skippedFields.push('items');
   } else {
-    const normalize = typeof globalThis.sanitizeItemsShape === 'function'
-      ? globalThis.sanitizeItemsShape
-      : (typeof globalThis.normalizeFolderChildItemSizes === 'function'
-          ? globalThis.normalizeFolderChildItemSizes
-          : null);
-    const localItems = normalize ? normalize(local.items).items : local.items;
-    const cloudItems = normalize ? normalize(cloud.items).items : cloud.items;
-    // Note: sanitizeItemsShape assigns a fresh id to any item missing one, so
-    // a cloud item without an id compares unequal — the safe direction.
-    itemsEqual = sameJson(localItems, cloudItems);
+    const normalizeItems = (list) => LithiumNormalize.normalize({ items: list }, 'local').fields.items;
+    // Note: normalize assigns a fresh id to any item missing one, so a cloud
+    // item without an id compares unequal — the safe direction.
+    itemsEqual = sameJson(normalizeItems(local.items), normalizeItems(cloud.items));
   }
 
   // engines: compared raw, deliberately never sanitized.
@@ -1015,19 +1071,20 @@ function _compareSnapshots(local, cloud) {
     clocksEqual = sameJson(local.clocks, cloud.clocks);
   }
 
-  // grid_columns: must be a finite number; compared after clamping.
+  // grid_columns: the value a landing would adopt (review m1), i.e. the cloud
+  // through normalize (a numeric string is parsed, then clamped); undefined is
+  // "no opinion". Comparing anything else could call a differing value equal
+  // and let the landing overwrite an un-uploaded local change.
   let columnsEqual = true;
-  if (typeof cloud.grid_columns !== 'number' || !Number.isFinite(cloud.grid_columns)) {
+  const cloudColumns = cloudNormalized.fields.grid_columns;
+  if (cloudColumns === undefined) {
     skippedFields.push('grid_columns');
   } else {
-    const clamp = typeof globalThis.clampMainGridColumns === 'function'
-      ? globalThis.clampMainGridColumns
-      : (v) => v;
-    columnsEqual = clamp(local.grid_columns) === clamp(cloud.grid_columns);
+    columnsEqual = LithiumNormalize.clampMainGridColumns(local.grid_columns) === cloudColumns;
   }
 
   return {
-    equal: itemsEqual && enginesEqual && engineEqual && clocksEqual && columnsEqual,
+    equal: !cloudLossy && itemsEqual && enginesEqual && engineEqual && clocksEqual && columnsEqual,
     skippedFields,
   };
 }
@@ -1035,9 +1092,13 @@ function _compareSnapshots(local, cloud) {
 // Whole-object assignment, NOT a partial merge: callers always pass the full
 // info shape { isAccountSwitch, localShortcutCount, localFolderCount,
 // cloudShortcutCount, cloudFolderCount, localEditTime (ms, 0 = unknown),
-// cloudUpdateTime (ms, 0 = none), cloudRaw, cloudState, trigger } (built only
-// by _recordConflict), so any omitted field here would silently drop from the
-// pending state.
+// cloudUpdateTime (ms, 0 = none), cloudRaw, cloudState, cloudLossy,
+// cloudBackupKey, trigger } (built only by _recordConflict), so any omitted
+// field here would silently drop from the pending state.
+//   cloudLossy: the cloud document could not be represented without loss
+//     (D12, §6.7); the dialog does not show it yet (stage 4).
+//   cloudBackupKey: the backup of that lossy cloud's raw; null when it is not
+//     lossy or the backup failed (choose-local then refuses to upload).
 //   cloudState: 'doc' (a document with fields; how a conflict first appears),
 //     'empty' (a document without fields) or 'not-found' (GET 404) — the
 //     latter two are the cloud-absent marks of spec §7.3.
@@ -1049,7 +1110,9 @@ function _setConflictPending(info) {
 // Records (or updates) the pending conflict from a pull that saw the cloud at
 // `cloudRaw` / `cloudState` and did not land it. The local side is recounted
 // from the current state; the hook fires from the executor (ctx.notifyConflict).
-function _recordConflict(ctx, { cloudCounts, cloudUpdateTime, cloudRaw, cloudState, trigger }) {
+function _recordConflict(ctx, {
+  cloudCounts, cloudUpdateTime, cloudRaw, cloudState, cloudLossy = false, cloudBackupKey = null, trigger,
+}) {
   // Cancel any queued automatic upload: the local state must not be PATCHed
   // over the cloud before the conflict is resolved.
   clearTimeout(_syncTimer);
@@ -1065,6 +1128,8 @@ function _recordConflict(ctx, { cloudCounts, cloudUpdateTime, cloudRaw, cloudSta
     cloudUpdateTime,
     cloudRaw,
     cloudState,
+    cloudLossy,
+    cloudBackupKey,
     trigger,
   });
   ctx.notifyConflict = true;
@@ -1155,9 +1220,9 @@ async function fbResolveSyncConflict(choice) {
 // Resolves { resolved: true } | { resolved: false, reason }; other errors reject.
 async function _resolveLocalTask(ctx, captured) {
   const stop = (reason) => ({ resolved: false, reason });
-  if (typeof globalThis.isStorageLoadFailed === 'function' && globalThis.isStorageLoadFailed()) {
-    return stop('storage-read-only');
-  }
+  if (_storeReadOnly()) return stop('storage-read-only');
+  // §6.7: never PATCH over a lossy cloud whose raw is not backed up.
+  if (_lossyCloudUnbacked()) return stop('cloud-backup-missing');
   // §8 re-read right before the request; only the cleared rows apply.
   const read = await _readSyncStorage();
   if (!ctx.alive()) return stop('session-changed');
@@ -1181,6 +1246,9 @@ async function _resolveLocalTask(ctx, captured) {
 // follows the upload rules: a still-different cloud stops with conflict, a
 // landing that resolved the conflict stops with up-to-date.
 function _resolveLocalAfterPull(pull) {
+  // The recovery pull may have refreshed the pending conflict to a lossy cloud
+  // whose backup failed (§6.7): stop instead of retrying over it.
+  if (_lossyCloudUnbacked()) return { stop: { uploaded: false, reason: 'cloud-backup-missing' } };
   if (pull.outcome === 'conflict' && pull.cloud && _conflictPending) {
     return { precondition: _preconditionFromPending(_conflictPending) };
   }
@@ -1210,10 +1278,10 @@ async function _resolveCloudTask(ctx) {
 // precondition of that baseline; a failure is reported, not recovered.
 async function _resolveCloudImport(ctx) {
   const stop = (reason) => ({ resolved: false, reason });
-  // The firewall: memory may hold defaults that must never be imported.
-  if (typeof globalThis.isStorageLoadFailed === 'function' && globalThis.isStorageLoadFailed()) {
-    return stop('storage-read-only');
-  }
+  // The firewall: a read-only page holds no real data to import (D11).
+  if (_storeReadOnly()) return stop('storage-read-only');
+  // A quarantined local state is not uploaded before consent (D12, §6.7).
+  if (_storeQuarantined()) return stop('quarantined');
   if (_accountDeleting) return stop('account-deleting');
   const read = await _readSyncStorage();
   if (!ctx.alive()) return stop('session-changed');
@@ -1337,6 +1405,9 @@ async function _dequeueGuard(task, ctx) {
   if (_accountDeleting && task.kind !== 'delete-account') {
     return skip(isUpload ? 'account-deleting' : 'session-changed');
   }
+  // D11 / S-L6 (stage 1): a read-only page never syncs. Every task kind is
+  // skipped, so no pull lands over it and no conflict is raised.
+  if (_storeReadOnly()) return skip('storage-read-only');
   // 3. Storage and auth, for every task: each one ends up writing keys back.
   const read = await _readSyncStorage();
   if (!ctx.alive()) return skip('session-changed');
@@ -1351,6 +1422,13 @@ async function _dequeueGuard(task, ctx) {
   if (!fbIsSignedIn() || !verified) {
     if (isUpload) throw new CloudSyncError('not-signed-in', 0);
     return skip('not-signed-in');
+  }
+  // §6.7 / D12: a quarantine pauses automatic sync, and no upload may send the
+  // lossy result before consent. A manual upload is re-asked by the UI
+  // (_handleSyncBtn); a manual pull and choose-cloud still run.
+  if (_storeQuarantined()
+      && (_UPLOAD_TASK_KINDS.has(task.kind) || (task.kind === 'pull' && task.auto))) {
+    return skip('quarantined');
   }
   // 4. Pending conflict. A pull is not intercepted (its landing is
   // constrained instead, see _pullCore).
@@ -1442,13 +1520,10 @@ async function _uploadTask(ctx, { manual }) {
 
   if (!manual && !_isDirty()) return { uploaded: false, reason: 'clean' };
 
-  // A failed storage load leaves default values in memory; uploading them
+  // A read-only page (failed storage read) holds no real data; uploading it
   // would overwrite the real cloud document — an unrecoverable direction.
-  // Every upload path is blocked, including the forced manual one, until a
-  // successful cloud pull repopulates the in-memory state.
-  if (typeof globalThis.isStorageLoadFailed === 'function' && globalThis.isStorageLoadFailed()) {
-    return { uploaded: false, reason: 'storage-read-only' };
-  }
+  // Every upload path is blocked, including the forced manual one (D11).
+  if (_storeReadOnly()) return { uploaded: false, reason: 'storage-read-only' };
 
   // §8: re-read storage right before any request. The dequeue read cannot be
   // reused — other awaits may separate it from the PATCH. Internal pulls of
@@ -1817,6 +1892,8 @@ async function _pullCore(ctx, { mode, trigger, compareWhenClean = false, reuseSt
   }
 
   const f = doc.fields;
+  const cloudSnap = _cloudSnapshotFromFields(f);
+  const cloudNorm = _normalizeCloudSnapshot(cloudSnap);
 
   // Conflict detection: when the local state is dirty (or compareWhenClean is
   // set, or a conflict is pending) and differs from the cloud snapshot, do not
@@ -1827,14 +1904,23 @@ async function _pullCore(ctx, { mode, trigger, compareWhenClean = false, reuseSt
   // cloud side by explicit user choice).
   let skippedFields = [];
   if (mode !== 'resolve-cloud' && (pendingRules || _isDirty() || compareWhenClean)) {
-    const cloudSnap = _cloudSnapshotFromFields(f);
     const { equal, skippedFields: skipped } = _compareSnapshots(_buildSyncSnapshot(), cloudSnap);
     if (!equal) {
+      // §6.7: back up a lossy cloud before the conflict is recorded and shown.
+      // A failed backup still records the conflict (nothing was written
+      // locally); choose-local then refuses to upload over it.
+      let cloudBackupKey = null;
+      if (cloudNorm.lossy) {
+        cloudBackupKey = await _backupLossyCloudRaw(cloudSnap, cloudUpdateTime);
+        if (!ctx.alive()) return sessionChanged();
+      }
       _recordConflict(ctx, {
         cloudCounts: _countSyncItems(cloudSnap.items),
         cloudUpdateTime: cloudTsMs,
         cloudRaw: cloudUpdateTime,
         cloudState: 'doc',
+        cloudLossy: cloudNorm.lossy,
+        cloudBackupKey,
         trigger,
       });
       return { applied: false, outcome: 'conflict' };
@@ -1848,38 +1934,44 @@ async function _pullCore(ctx, { mode, trigger, compareWhenClean = false, reuseSt
   clearTimeout(_syncTimer);
   _syncTimer = null;
 
-  const cloudItems = _fromFV(f.items);
-  const cloudEngines = _fromFV(f.engines);
-  const cloudEngine = _fromFV(f.selected_engine);
-  const cloudClocks = _fromFV(f.clocks);
-  const cloudColumns = _fromFV(f.grid_columns);
-
-  let shouldResyncCloud = false;
-  if (Array.isArray(cloudItems)) {
-    const normalize = typeof globalThis.sanitizeItemsShape === 'function'
-      ? globalThis.sanitizeItemsShape
-      : (typeof globalThis.normalizeFolderChildItemSizes === 'function'
-          ? globalThis.normalizeFolderChildItemSizes
-          : null);
-    const normalized = normalize ? normalize(cloudItems) : { items: cloudItems, changed: false };
-    items = normalized.items;
-    shouldResyncCloud = !!normalized.changed;
-  }
-  if (Array.isArray(cloudEngines)) customEngines = cloudEngines;
-  if (typeof cloudEngine === 'string' && cloudEngine) selectedEngineId = cloudEngine;
-  // An empty array is a real cloud state (every clock was deleted on another
-  // device), so it must land as-is. Only a missing or non-array field means
-  // "this cloud document has no opinion" and keeps the local list.
-  if (Array.isArray(cloudClocks)) clocks = cloudClocks;
-  if (typeof cloudColumns === 'number' && Number.isFinite(cloudColumns)
-      && typeof globalThis.clampMainGridColumns === 'function') {
-    mainGridColumns = globalThis.clampMainGridColumns(cloudColumns);
-    if (mainGridColumns !== cloudColumns) shouldResyncCloud = true; // corrected value must be re-uploaded
-  }
+  // The cloud fields as the store's normalize gives them (D12). A field the
+  // cloud has no opinion on (missing, wrong type, invalid scalar) is undefined
+  // and keeps the local value. An empty clocks array is a real cloud state
+  // (every clock was deleted on another device), so it lands as-is.
+  const landed = cloudNorm.fields;
+  const previous = { items, customEngines, selectedEngineId, clocks, mainGridColumns };
+  if (landed.items !== undefined) items = landed.items;
+  if (landed.engines !== undefined) customEngines = landed.engines;
+  if (landed.selected_engine !== undefined) selectedEngineId = landed.selected_engine;
+  if (landed.clocks !== undefined) clocks = landed.clocks;
+  if (landed.grid_columns !== undefined) mainGridColumns = landed.grid_columns;
+  // A lossless reshape (repaired shape, clamped columns, ...) is re-uploaded so
+  // other devices converge on the canonical form. A lossy result is not: it is
+  // never uploaded before the user consents (D12, §6.7).
+  let shouldResyncCloud = cloudNorm.changed && !cloudNorm.lossy;
   // Capture the edit rev in the same synchronous block as the in-memory
   // assignment above: an edit made during the awaits below is newer than the
   // applied snapshot and must stay dirty (spec §6.5).
   const revAtApply = _editRev;
+
+  // §6.7 cloud-lossy row: the cloud raw is backed up (and quarantined) before
+  // any landing write, so nothing dropped here is lost. Without that backup
+  // nothing is written; the baseline is not adopted either, so a later upload
+  // fails its precondition and re-pulls.
+  if (cloudNorm.lossy) {
+    const backedUp = await _backupLossyCloud(cloudSnap, cloudNorm.droppedCount);
+    if (!ctx.alive()) return sessionChanged();
+    if (!backedUp) {
+      // Put the previous state back so a later edit cannot persist the
+      // unbacked landing. An edit made during the backup await was made on top
+      // of the landed state; that memory is kept (the baseline is not adopted,
+      // so its upload fails the precondition and re-pulls into a conflict).
+      if (_editRev === revAtApply) {
+        ({ items, customEngines, selectedEngineId, clocks, mainGridColumns } = previous);
+      }
+      throw new CloudSyncError('storage-unavailable', 0, new Error('Failed to back up lossy cloud data'));
+    }
+  }
 
   const s = _fbStore();
   if (s) {
@@ -1891,12 +1983,6 @@ async function _pullCore(ctx, { mode, trigger, compareWhenClean = false, reuseSt
       startpage_grid_columns: mainGridColumns,
     });
     if (!ctx.alive()) return sessionChanged();
-  }
-  // The applied cloud snapshot is now the authoritative in-memory state, so
-  // the host page may lift its storage read-failure firewall: later local
-  // edits can safely be persisted and uploaded again.
-  if (typeof globalThis.markStorageLoadRecovered === 'function') {
-    globalThis.markStorageLoadRecovered();
   }
 
   // The applied cloud snapshot is now the synced baseline. Only edits up to
@@ -1918,7 +2004,8 @@ async function _pullCore(ctx, { mode, trigger, compareWhenClean = false, reuseSt
   // A cloud snapshot that skipped a field (the cloud has no opinion on it)
   // left the local value in place; re-upload it so other devices converge on
   // the local value (I8). Reuse the resync mechanism so a normalization
-  // triggered resync is not double-counted.
+  // triggered resync is not double-counted. (Never with a lossy cloud: it
+  // never compares equal, so skippedFields stays empty.)
   if (skippedFields.length > 0) shouldResyncCloud = true;
   if (shouldResyncCloud) {
     // Cloud data was normalized on apply; bump the edit rev (from revAtApply)
@@ -2063,6 +2150,8 @@ function _syncErrorToastKey(code) {
     case 'quota': return 'toast.syncQuotaFailed';
     case 'payload-too-large': return 'toast.syncPayloadTooLarge';
     case 'storage-read-only': return 'toast.syncStorageReadOnly';
+    case 'quarantined': return 'store.toast.quarantined';
+    case 'cloud-backup-missing': return 'store.toast.cloudBackupFailed';
     case 'storage-unavailable': return 'toast.syncStorageUnavailable';
     case 'baseline-cleared': return 'toast.syncBaselineCleared';
     case 'retry-exhausted': return 'toast.syncRetryExhausted';
@@ -2104,6 +2193,14 @@ function _manualPullToast(pull) {
   }
 }
 
+// §6.7 "手动上传时再次询问": re-opens app.js's quarantine prompt. Returns false
+// when the host page has no prompt (the caller then toasts instead).
+function _reaskQuarantine() {
+  if (typeof globalThis.showQuarantinePrompt !== 'function') return false;
+  globalThis.showQuarantinePrompt(globalThis.LithiumStore?.quarantine?.get?.() ?? null);
+  return true;
+}
+
 async function _handleSyncBtn(direction) {
   if (!fbIsEmailVerified()) {
     showToast(t('toast.syncMustVerifyEmail'), 'error');
@@ -2118,7 +2215,10 @@ async function _handleSyncBtn(direction) {
     if (direction === 'upload') {
       // Every outcome, the storage firewall and a pending conflict (which
       // re-surfaces the dialog) included, comes back as a skip reason.
-      const outcome = _manualUploadToast(await syncToCloud({ force: true }));
+      const r = await syncToCloud({ force: true });
+      // §6.7: a quarantined page asks again instead of uploading.
+      if (r?.reason === 'quarantined' && _reaskQuarantine()) return;
+      const outcome = _manualUploadToast(r);
       if (outcome) showToast(t(outcome.key), outcome.kind);
     } else {
       // 关键：手动拉取前取消尚未执行的自动上传；正在执行的任务由同步队列串行等待
@@ -2877,6 +2977,12 @@ function _refreshSyncConflictDialogOnLangChange() {
 
 async function _handleDeleteAccount() {
   if (!fbIsSignedIn()) return;
+  // D11: a read-only page runs no sync task, account deletion included; say
+  // why instead of asking for a confirmation that would only fail.
+  if (_storeReadOnly()) {
+    if (typeof showToast === 'function') showToast(t('store.toast.readOnlyAction'), 'error');
+    return;
+  }
 
   const confirmed = await _showDeleteAccountConfirm();
   if (!confirmed) return;
@@ -2893,7 +2999,9 @@ async function _handleDeleteAccount() {
     _updateSyncUI();
   } catch (e) {
     if (typeof showToast === 'function') {
-      showToast(t('auth.deleteAccountError', { detail: _friendlyAuthError(e.message, e.code) }), 'error');
+      // The page became read-only after the check above (D11).
+      if (e?.message === 'storage-read-only') showToast(t('store.toast.readOnlyAction'), 'error');
+      else showToast(t('auth.deleteAccountError', { detail: _friendlyAuthError(e.message, e.code) }), 'error');
     }
     if (btn) {
       btn.disabled = false;
@@ -3041,6 +3149,9 @@ async function fbInit() {
     _showLoginOverlay();
     return;
   }
+
+  // D11 / S-L6: a read-only page never syncs (reload to retry).
+  if (_storeReadOnly()) return;
 
   await _pullAfterSignIn({ trigger: 'startup' });
 }

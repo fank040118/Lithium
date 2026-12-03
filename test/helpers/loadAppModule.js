@@ -4,6 +4,12 @@ import path from 'node:path';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_SRC = readFileSync(path.join(__dirname, '../../app.js'), 'utf8');
+// app.js aliases LithiumNormalize at load, so it must be evaluated first (the
+// page loads store-normalize.js before app.js, see newtab.html).
+const NORMALIZE_SRC = readFileSync(path.join(__dirname, '../../store-normalize.js'), 'utf8');
+// app.js reads and writes through LithiumStore (stage 1 Task 4); store.js loads
+// right after store-normalize.js, like newtab.html.
+const STORE_SRC = readFileSync(path.join(__dirname, '../../store.js'), 'utf8');
 
 // Strip the trailing auto-invoked init() so loading in tests does not
 // kick off the startup chain (migrate→loadAll→render→fbInit...).
@@ -17,7 +23,6 @@ const EXPORTED_NAMES = [
   'generateId', 'deepClone', 'escapeHtml', 'escapeAttr', 'escapeCssUrl',
   'clampMainGridColumns', 'getMainGridMaxWidth', 'getItemSize',
   'normalizeFolderChildItemSizes', 'findItem', 'removeItem', 'insertOrCombineItem',
-  'readLegacyLocalStorage', 'removeLegacyLocalStorage',
   'isValidUrl', 'getContinentForTz', 'parseUtcOffsetMinutes', 'getTimezoneOffset',
   'getWeatherCitiesFromItems', 'bindCityToItem', 'getGridItemMetrics',
   'buildManagedImageTag', 'getWallpaperUploadErrorMessage',
@@ -25,7 +30,7 @@ const EXPORTED_NAMES = [
   // Batch 2: storage/state functions (15). Task 1 tests the first 3
   // (markSyncedDataChanged, migrateLegacyLocalStorage, loadAll); Task 2/3
   // use the rest — listed up front so neither task needs to modify this helper.
-  'markSyncedDataChanged', 'migrateLegacyLocalStorage', 'loadAll',
+  'markSyncedDataChanged', 'loadAll', 'loadPrefs', 'persistFields', 'getDisplayClocks',
   'saveItems', 'saveEngines', 'saveWallpaper', 'saveWallpaperEffects',
   'saveClocks', 'saveMainGridColumns', 'pruneWeatherCache',
   'fetchWeatherForAllCities', 'getAllEngines', 'getSelectedEngine',
@@ -73,6 +78,11 @@ const EXPORTED_NAMES = [
   // Batch 6: data-hardening layer (2). Task 2 tests the item-shape sanitizer
   // and the drag-selector escaper — added up front per the same convention.
   'sanitizeItemsShape', 'escapeSelectorValue',
+  // Stage 1 Task 3: temporary quarantine prompt (store.quarantine.* events).
+  'showQuarantinePrompt', 'hideQuarantinePrompt', 'syncQuarantineUi', 'setupQuarantineUi',
+  'handleQuarantineChoice',
+  // Stage 1 Task 4: read-failed notice.
+  'syncReadFailedNotice',
 ];
 
 // app.js is a classic (non-module) script: its top-level `function`
@@ -85,7 +95,12 @@ const EXPORTED_NAMES = [
 // Note: the `window.addEventListener('lithium:langchange', ...)` near the
 // end of app.js registers a harmless listener at load time; tests must NOT
 // dispatch that event.
-export function loadAppModule() {
+//
+// The store is re-evaluated too (fresh state per call) unless the test already
+// booted one on its own storage double: pass { keepStore: true } to reuse it.
+export function loadAppModule({ keepStore = false } = {}) {
+  (0, eval)(NORMALIZE_SRC);
+  if (!keepStore) (0, eval)(STORE_SRC);
   (0, eval)(APP_SRC_NO_INIT);
   const mod = {};
   for (const name of EXPORTED_NAMES) {

@@ -66,7 +66,7 @@ describe('world', () => {
 
   it('newtab scripts list is read from newtab.html', async () => {
     expect(readNewtabScripts()).toEqual([
-      'i18n.js', 'i18n.zh.js', 'i18n.en.js', 'firebase.js', 'iconCache.js', 'weather.js', 'app.js',
+      'i18n.js', 'i18n.zh.js', 'i18n.en.js', 'store-normalize.js', 'store.js', 'firebase.js', 'iconCache.js', 'weather.js', 'app.js',
     ]);
     const world = createWorld();
     const page = await world.openPage();

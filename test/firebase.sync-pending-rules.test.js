@@ -1,8 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
 import { jsonResponse, deferred } from './helpers/mockFetch.js';
+import { canonLink } from './helpers/canonicalItems.js';
 import {
-  setupSignedInFirebase,
+  setupSignedInFirebase as setupSignedInFirebaseBase,
   firestoreGetRoute,
   firestorePatchRoute,
   preconditionOf,
@@ -23,8 +24,16 @@ const PATCH_TS = '2024-06-03T00:00:00.000000Z';
 const OTHER_TAB_TS = '2024-05-01T00:00:00.000000Z';
 const OTHER_TAB_MS = Date.parse('2024-05-01T00:00:00Z');
 
-const LOCAL_ITEMS = [{ id: 'local' }];
-const CLOUD_ITEMS = [{ id: 'cloud' }];
+// Canonical fixtures (canonLink items, grid 8 on both sides): since stage 1 Task 5 firebase.js
+// compares and lands through LithiumNormalize (spec §4.6), so a reshaped value would be re-uploaded.
+const LOCAL_ITEMS = [canonLink('local')];
+const CLOUD_ITEMS = [canonLink('cloud')];
+
+async function setupSignedInFirebase(fb, options) {
+  const result = await setupSignedInFirebaseBase(fb, options);
+  globalThis.mainGridColumns = 8;
+  return result;
+}
 
 function cloudDoc(fb, items, updateTime = CLOUD_V1) {
   return {
@@ -34,7 +43,7 @@ function cloudDoc(fb, items, updateTime = CLOUD_V1) {
       engines: fb._toFV(JSON.stringify([])),
       selected_engine: fb._toFV('google'),
       clocks: fb._toFV(JSON.stringify([])),
-      grid_columns: fb._toFV(4),
+      grid_columns: fb._toFV(8),
     },
   };
 }
@@ -132,7 +141,7 @@ afterEach(() => {
   delete globalThis.getSelectedEngine;
   delete globalThis.onSyncConflict;
   delete globalThis.showToast;
-  delete globalThis.isStorageLoadFailed;
+  delete globalThis.LithiumStore;
   delete globalThis.markStorageLoadRecovered;
   document.body.innerHTML = '';
 });
@@ -490,30 +499,42 @@ describe('choose-cloud as an executor task', () => {
     expect(fb._isDirty()).toBe(true);
   });
 
-  it('import blocked by the storage firewall → storage-read-only, 0 PATCH, local still dirty', async () => {
+  // Stage 1 Task 5: a read-only page never reaches the import any more (the dequeue guard skips
+  // every task on it, D11), so the import's own guard is exercised by the other upload block it
+  // carries: a quarantined local state is not uploaded before consent (§6.7, D12).
+  it('import blocked by a quarantine → quarantined, 0 PATCH, local still dirty', async () => {
     const fb = loadFirebaseModule();
     const { net } = await setupConflict(fb);
     net.get = get404;
-    globalThis.isStorageLoadFailed = () => true;
+    globalThis.LithiumStore = {
+      status: () => ({ load: 'ok', readOnly: false, readOnlyReason: null, quarantined: true }),
+    };
 
-    await expect(fb.fbResolveSyncConflict('cloud')).resolves.toEqual({ ok: false, code: 'storage-read-only' });
+    await expect(fb.fbResolveSyncConflict('cloud')).resolves.toEqual({ ok: false, code: 'quarantined' });
     await vi.advanceTimersByTimeAsync(5000);
     expect(net.patches).toHaveLength(0);
     expect(fb.fbGetSyncConflict()).toBeNull();
     expect(fb._isDirty()).toBe(true);
   });
 
-  it('landing is not limited by the storage firewall and lifts it', async () => {
+  // §9 stage 1 / D11 (stage 1 Task 5): this used to assert that choose-cloud lands over a
+  // read-failed page and lifts its firewall. A read-only page now never lands and only a
+  // reload lifts it: choose-cloud is skipped before any request.
+  it('on a read-only page choose-cloud neither lands nor lifts read-only', async () => {
     const fb = loadFirebaseModule();
     const { net } = await setupConflict(fb);
-    globalThis.isStorageLoadFailed = () => true;
+    globalThis.LithiumStore = {
+      status: () => ({ load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false }),
+    };
     globalThis.markStorageLoadRecovered = vi.fn();
     net.get = getDoc(cloudDoc(fb, CLOUD_ITEMS, CLOUD_V2));
 
-    await expect(fb.fbResolveSyncConflict('cloud')).resolves.toEqual({ ok: true });
-    expect(globalThis.items).toEqual(CLOUD_ITEMS);
-    expect(globalThis.markStorageLoadRecovered).toHaveBeenCalled();
-    expect(fb._isDirty()).toBe(false);
+    await expect(fb.fbResolveSyncConflict('cloud')).resolves.toEqual({ ok: false, code: 'storage-read-only' });
+    expect(net.log).toEqual([]);
+    expect(globalThis.items).toEqual(LOCAL_ITEMS);
+    expect(globalThis.markStorageLoadRecovered).not.toHaveBeenCalled();
+    expect(fb.fbGetSyncConflict()).not.toBeNull();
+    expect(fb._isDirty()).toBe(true);
   });
 });
 

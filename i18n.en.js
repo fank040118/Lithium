@@ -69,6 +69,28 @@
       },
     },
 
+    store: {
+      notice: {
+        readFailed: 'Local data could not be read. This page is read-only and will not sync; reload to try again.',
+      },
+
+      toast: {
+        writeFailed: 'Could not save your changes. Please try again.',
+        quarantined: 'Some data was not recognized, so cloud sync is paused. Choose whether to continue syncing first.',
+        cloudBackupFailed: 'The cloud has data that could not be recognized or backed up, so it was not overwritten. Please try again later.',
+        readOnlyAction: 'Local data could not be read, so this action is unavailable. Reload the page and try again.',
+      },
+
+      quarantine: {
+        title: 'Some data was not recognized',
+        body: '{count} item(s) could not be recognized and were backed up. Continuing to sync will remove them from the cloud.',
+        continue: 'Continue syncing',
+        notNow: 'Not now',
+        sidebarHint: 'Some data was not recognized, so cloud sync is paused.',
+        writeFailed: 'Could not save your choice. Please try again.',
+      },
+    },
+
     search: {
       placeholder: 'Search the web...',
       ariaLabel: 'Search query',
