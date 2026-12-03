@@ -1,11 +1,13 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { createWorld } from './helpers/world.js';
+import { lockPortKit } from './helpers/lockPorts.js';
 
 // Lock broker leases (spec §4.4 rules 4–7, n3; plan stage 2 Task 3), exercised through the real
 // background.js in the stage-0 world with bare page ports on the fake clock. Heartbeats are sent by
 // hand, so a port that sends none stands in for a frozen page.
 
 let world;
+const { params, hello, request, heartbeat, advanceTo, holders, logged } = lockPortKit(() => world);
 
 afterEach(() => {
   if (world) world.assertNoErrors();
@@ -16,58 +18,6 @@ function startWorld() {
   world = createWorld({ seed: 'lease' });
   world.startBackground();
   return world;
-}
-
-function params() {
-  return world.backgroundContext.LITHIUM_LOCK_PARAMS;
-}
-
-// A bare port standing in for a page's lock client; every message is stamped with the fake
-// monotonic time it arrived at.
-function openPort(ctxId) {
-  const port = world.runtime.pageApi(ctxId).connect({ name: 'lithium-lock' });
-  const inbox = [];
-  port.onMessage.addListener((m) => inbox.push({ ...m, at: world.clock.now() }));
-  return {
-    port,
-    inbox,
-    send(type, fields = {}) { port.postMessage({ type, ...fields }); },
-    of(type) { return inbox.filter((m) => m.type === type); },
-    grantFor(reqId) { return inbox.find((m) => m.type === 'grant' && m.reqId === reqId) || null; },
-  };
-}
-
-async function hello(ctxId, { unsettledGrant = null } = {}) {
-  const p = openPort(ctxId);
-  p.send('hello', { pageId: ctxId, unsettled: unsettledGrant !== null, unsettledGrant });
-  await world.clock.flush();
-  return p;
-}
-
-async function request(p, reqId, lock, holderId) {
-  p.send('request', { reqId, lock, holderId, waitTimeout: 50000 });
-  await world.clock.flush();
-}
-
-async function heartbeat(p, hbId, grantIds) {
-  p.send('heartbeat', { hbId, grantIds });
-  await world.clock.flush();
-  return p.of('ack').find((m) => m.hbId === hbId);
-}
-
-// Advances the fake clock to an absolute monotonic time.
-async function advanceTo(t) {
-  const ms = t - world.clock.now();
-  if (ms < 0) throw new Error(`advanceTo: ${t} is in the past (now ${world.clock.now()})`);
-  await world.clock.advance(ms);
-}
-
-function holders() {
-  return world.backgroundContext.lithiumLockBroker.debugState().holders;
-}
-
-function logged(fragment) {
-  return world.backgroundLog.some((line) => line.includes(fragment));
 }
 
 // Runs `scenario` once per lock: rules 4 and 5 treat the data and the sync lock alike.

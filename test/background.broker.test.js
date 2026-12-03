@@ -382,6 +382,9 @@ describe('background lock broker: protocol, FIFO and lock order', () => {
     expect(g1.grantId.startsWith(`${first}:`)).toBe(true);
     expect(g2.grantId.startsWith(`${first}:`)).toBe(true);
     expect(g1.grantId).not.toBe(g2.grantId);
+    // Released first: an unreleased data lease would hold the next instance off until it ends (Task 4).
+    a.send('release', { grantId: g1.grantId });
+    await world.clock.flush();
 
     world.killBackground();
     world.startBackground();

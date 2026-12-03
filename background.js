@@ -24,10 +24,11 @@ const LithiumLockBroker = (() => {
   // Registers runtime.onConnect synchronously (MV3 only wakes a worker for listeners added in the
   // script's first run, ruling F18); start() reads lithium_lock_state and nothing is granted before
   // that read finishes (R5-m4). `now` is the monotonic clock every lease, quiet period and unsettled
-  // wait runs on; timers are set only at the points where something is due (no polling).
+  // wait runs on; timers are set only at the points where something is due (no polling). `wallNow`
+  // is used only for the persisted dataLease, which must outlive this instance (spec 4.4 后台重启).
   function create({ runtime, session, now, wallNow, setTimeout, clearTimeout, params, log }) {
     const say = typeof log === 'function' ? log : () => {};
-    const { L_MS, Q_MS, U_MS } = params;
+    const { L_MS, Q_MS, U_MS, SESSION_FAIL_LIMIT, RECONNECT_BACKOFF_MS } = params;
     const instanceId = randomId();
     let grantSeq = 0;
     let ready = false; // lithium_lock_state has been read
@@ -38,12 +39,35 @@ const LithiumLockBroker = (() => {
     // After an abnormal end (expiry, disconnect without release) a lock is handed on only from this
     // monotonic time on (rules 4, 5). Both locks wait: the next sync holder's decision read is
     // lock-free, so Q must cover the previous holder's write that was sent but has not landed (I2).
+    // Also used for the previous instance's lease at start and the retry after a failed lease write.
     const quietUntil = { data: -Infinity, sync: -Infinity };
     const pumpTimers = { data: null, sync: null };
-    // Pages that reported a write still in flight under this instance's data grant (rule 6):
-    // conn -> { grantId, timer }. While any is pending the data lock is not granted.
+    // Pages that reported a write still in flight under a data grant (rule 6; of this instance, of
+    // the previous one per its persisted lease, or of an unnamed grant): conn -> { grantId, timer }.
+    // While any is pending the data lock is not granted.
     const unsettledWaits = new Map();
     let lastDataGrantId = null;
+    // hello { unsettled } reports about an earlier instance's grant that arrived before the read of
+    // lithium_lock_state finished: { conn, unsettledGrant, receivedAt }, judged once the read is done.
+    let unsettledBeforeRead = [];
+    // The previous instance's dataLease as read at start: null (none), a lease, or UNKNOWN (the read
+    // failed or the value is malformed).
+    const UNKNOWN = Symbol('unknown');
+    let previousLease = null;
+
+    // Persisted state (spec 4.4 写入顺序). `currentLease` is what this instance last asked to be in
+    // session storage; writes are chained so they land in that order. `leaseStored`: session storage
+    // may hold a non-null dataLease (ours, or the previous instance's until we overwrite or clear it).
+    let currentLease = null;
+    let leaseStored = false;
+    let writeChain = Promise.resolve();
+    let sessionFailures = 0; // consecutive failed writes
+    let unavailable = false; // SESSION_FAIL_LIMIT consecutive failures: deny everything, no welcome
+    let retryTimer = null;
+    let retryCount = 0;
+    const awaitingWelcome = new Set(); // connections that said hello while unavailable
+    // Acks that extend a data grant and wait for one shared session write (n1).
+    let pendingAcks = [];
 
     function post(conn, message) {
       if (conn.closed) return;
@@ -54,8 +78,13 @@ const LithiumLockBroker = (() => {
       }
     }
 
+    // Queued requests of a port, plus its data request whose grant is still being persisted (m8):
+    // that one counts as outstanding for the order and duplicate-reqId checks.
     function queuedOf(conn) {
-      return LOCKS.flatMap((lock) => queues[lock].filter((entry) => entry.conn === conn));
+      const entries = LOCKS.flatMap((lock) => queues[lock].filter((entry) => entry.conn === conn));
+      const granting = holders.data && holders.data.persisting ? holders.data : null;
+      if (granting && granting.conn === conn) entries.push(granting);
+      return entries;
     }
 
     // Lock order (deny 'order'): keyed by (port, holderId), so a reconnected page whose old port's
@@ -112,22 +141,142 @@ const LithiumLockBroker = (() => {
       // Resumed by settled, the U cap or the reporting port's disconnect.
       if (lock === 'data' && unsettledWaits.size > 0) return;
       const next = queues[lock].shift();
-      if (!next) return;
+      if (!next) {
+        // Free with nobody waiting (after a release, or after a revocation's Q, R5-m1).
+        if (lock === 'data' && leaseStored) persist(null);
+        return;
+      }
       const grant = {
         grantId: `${instanceId}:${++grantSeq}`,
         conn: next.conn,
         reqId: next.reqId,
         holderId: next.holderId,
+        waitTimeout: next.waitTimeout,
         lock,
-        grantedAt: now(),
+        grantedAt: null,
         lastListedAt: -Infinity,
         expiryTimer: null,
+        persisting: false,
       };
       holders[lock] = grant;
-      if (lock === 'data') lastDataGrantId = grant.grantId;
-      next.conn.grants.set(grant.grantId, grant);
+      if (lock === 'sync') {
+        sendGrant(grant);
+        return;
+      }
+      // The data lock is granted only once its lease is in session storage; meanwhile the lock is
+      // taken (review m8).
+      grant.persisting = true;
+      persist({ grantId: grant.grantId, expiresAtWall: wallNow() + L_MS }).then((ok) => {
+        grant.persisting = false;
+        finishDataGrant(grant, ok);
+      });
+    }
+
+    function sendGrant(grant) {
+      grant.grantedAt = now();
+      if (grant.lock === 'data') lastDataGrantId = grant.grantId;
+      grant.conn.grants.set(grant.grantId, grant);
       armExpiry(grant);
-      post(next.conn, { type: 'grant', reqId: next.reqId, grantId: grant.grantId, instanceId });
+      post(grant.conn, { type: 'grant', reqId: grant.reqId, grantId: grant.grantId, instanceId });
+    }
+
+    function finishDataGrant(grant, ok) {
+      if (holders.data !== grant) return;
+      const entry = {
+        conn: grant.conn, reqId: grant.reqId, holderId: grant.holderId, lock: 'data', waitTimeout: grant.waitTimeout,
+      };
+      if (ok && !grant.conn.closed && unsettledWaits.size === 0) {
+        sendGrant(grant);
+        return;
+      }
+      holders.data = null;
+      if (grant.conn.closed) {
+        // Never granted, so never written under: the next one goes at once (its lease overwrites
+        // this one; with nobody waiting pump clears it).
+        pump('data');
+        return;
+      }
+      if (ok) {
+        // An unsettled report arrived while the lease was being written: back to the head of the
+        // queue, resumed when the wait ends.
+        queues.data.unshift(entry);
+        return;
+      }
+      // Not persisted: no grant. Below the failure limit the request is retried after a backoff;
+      // at the limit it was denied with the rest of the queue (unavailable).
+      if (unavailable) {
+        post(grant.conn, { type: 'deny', reqId: grant.reqId, reason: 'unavailable' });
+        return;
+      }
+      queues.data.unshift(entry);
+      holdOff('data', now() + backoffMs(sessionFailures - 1));
+      pump('data');
+    }
+
+    function backoffMs(i) {
+      return RECONNECT_BACKOFF_MS[Math.min(Math.max(i, 0), RECONNECT_BACKOFF_MS.length - 1)];
+    }
+
+    // Writes { instanceId, dataLease } and resolves true once it is stored, false if the write
+    // failed or the broker is unavailable (the retry loop then writes currentLease).
+    function persist(dataLease) {
+      currentLease = dataLease;
+      leaseStored = dataLease !== null;
+      if (unavailable) return Promise.resolve(false);
+      return writeState(dataLease);
+    }
+
+    function writeState(dataLease) {
+      const run = writeChain.then(async () => {
+        try {
+          await session.set({ [STATE_KEY]: { instanceId, dataLease } });
+        } catch (err) {
+          sessionFailures += 1;
+          say('writing lock state failed', sessionFailures, err && err.message);
+          if (sessionFailures >= SESSION_FAIL_LIMIT) enterUnavailable();
+          return false;
+        }
+        sessionFailures = 0;
+        if (unavailable) leaveUnavailable();
+        return true;
+      });
+      writeChain = run;
+      return run;
+    }
+
+    // Spec 4.4 / n6: deny everything queued and every new request, no welcome, retry the write.
+    function enterUnavailable() {
+      if (unavailable) return;
+      unavailable = true;
+      retryCount = 0;
+      say('lock state cannot be persisted, unavailable');
+      for (const lock of LOCKS) {
+        const denied = queues[lock];
+        queues[lock] = [];
+        for (const entry of denied) post(entry.conn, { type: 'deny', reqId: entry.reqId, reason: 'unavailable' });
+      }
+      scheduleRetry();
+    }
+
+    function scheduleRetry() {
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        writeState(currentLease).then(() => {
+          if (!unavailable) return;
+          retryCount += 1;
+          scheduleRetry();
+        });
+      }, backoffMs(retryCount));
+    }
+
+    function leaveUnavailable() {
+      unavailable = false;
+      if (retryTimer !== null) clearTimeout(retryTimer);
+      retryTimer = null;
+      say('lock state persisted again, available');
+      for (const conn of awaitingWelcome) post(conn, { type: 'welcome', instanceId });
+      awaitingWelcome.clear();
+      for (const lock of LOCKS) pump(lock);
     }
 
     function endGrant(grant) {
@@ -156,28 +305,52 @@ const LithiumLockBroker = (() => {
       pump(grant.lock);
     }
 
-    // hello { unsettled: true, unsettledGrant: { instanceId, grantId } } (rule 6, n3). Only a grant
-    // of this instance is handled here; a grant of an earlier instance is compared against the
-    // persisted dataLease at start (plan Task 4) and is only logged for now.
-    function noteUnsettled(conn, unsettledGrant) {
-      const grantId = unsettledGrant && unsettledGrant.grantId;
-      if (!unsettledGrant || unsettledGrant.instanceId !== instanceId) {
-        say('unsettled report not for a grant of this instance', JSON.stringify(unsettledGrant ?? null));
+    // hello { unsettled: true, unsettledGrant: { instanceId, grantId } } (rule 6, n3). The data lock
+    // waits for `settled` (at most U from the hello at `receivedAt`) unless that grant has already
+    // been handed on; the residue is then left to fork detection (D29, R-LOCK1).
+    function noteUnsettled(conn, unsettledGrant, receivedAt) {
+      const valid = unsettledGrant && typeof unsettledGrant === 'object' && isId(unsettledGrant.grantId);
+      if (!valid) {
+        // Cannot tell which grant it was written under: wait, fail closed (ruling R-T3a).
+        say('unsettled report without unsettledGrant, waiting up to U', JSON.stringify(unsettledGrant ?? null));
+        addUnsettledWait(conn, null, receivedAt);
         return;
       }
-      // A later data grant exists: the residue, if any, is left to fork detection (D29, R-LOCK1).
-      if (grantId !== lastDataGrantId) {
+      const { grantId } = unsettledGrant;
+      if (unsettledGrant.instanceId === instanceId) {
+        if (grantId !== lastDataGrantId) {
+          say('unsettled report after the data lock was regranted', grantId);
+          return;
+        }
+        addUnsettledWait(conn, grantId, receivedAt);
+        return;
+      }
+      // An earlier instance's grant (ruling F13): it may still be the persisted lease only while
+      // this instance has granted no data lock.
+      if (!ready) {
+        unsettledBeforeRead.push({ conn, unsettledGrant, receivedAt });
+        return;
+      }
+      if (lastDataGrantId !== null) {
         say('unsettled report after the data lock was regranted', grantId);
         return;
       }
-      if (unsettledWaits.has(conn)) return;
+      if (previousLease !== UNKNOWN && (previousLease === null || previousLease.grantId !== grantId)) {
+        say('unsettled report for a grant the previous instance had already handed on', grantId);
+        return;
+      }
+      addUnsettledWait(conn, grantId, receivedAt);
+    }
+
+    function addUnsettledWait(conn, grantId, receivedAt) {
+      if (conn.closed || unsettledWaits.has(conn)) return;
       const wait = { grantId, timer: null };
       wait.timer = setTimeout(() => {
         if (unsettledWaits.get(conn) !== wait) return;
         unsettledWaits.delete(conn);
         say('unsettled wait reached U, data lock released', grantId);
         pump('data');
-      }, U_MS);
+      }, Math.max(0, receivedAt + U_MS - now()));
       unsettledWaits.set(conn, wait);
     }
 
@@ -198,8 +371,11 @@ const LithiumLockBroker = (() => {
     const handlers = {
       hello(conn, msg) {
         conn.pageId = msg.pageId ?? null;
-        if (msg.unsettled === true) noteUnsettled(conn, msg.unsettledGrant);
-        post(conn, { type: 'welcome', instanceId });
+        if (msg.unsettled === true) noteUnsettled(conn, msg.unsettledGrant, now());
+        // While unavailable the page gets no welcome (it treats that as lock-unavailable) until the
+        // session write succeeds again.
+        if (unavailable) awaitingWelcome.add(conn);
+        else post(conn, { type: 'welcome', instanceId });
       },
 
       request(conn, msg) {
@@ -214,6 +390,10 @@ const LithiumLockBroker = (() => {
           say('duplicate reqId ignored', JSON.stringify(reqId));
           return;
         }
+        if (unavailable) {
+          post(conn, { type: 'deny', reqId, reason: 'unavailable' });
+          return;
+        }
         if (violatesOrder(conn, lock, holderId)) {
           post(conn, { type: 'deny', reqId, reason: 'order' });
           return;
@@ -223,7 +403,8 @@ const LithiumLockBroker = (() => {
       },
 
       // A heartbeat extends only the grants it lists that are still valid; validGrantIds is every
-      // valid grant of this port, whatever the page listed (R5-I1).
+      // valid grant of this port, whatever the page listed (R5-I1). An ack that carries a data
+      // grant extends the page's validity, so expiresAtWall is moved first (n1).
       heartbeat(conn, msg) {
         const listed = Array.isArray(msg.grantIds) ? msg.grantIds : [];
         for (const grantId of listed) {
@@ -232,9 +413,16 @@ const LithiumLockBroker = (() => {
           grant.lastListedAt = now();
           armExpiry(grant);
         }
-        post(conn, {
-          type: 'ack', hbId: msg.hbId, instanceId, validGrantIds: [...conn.grants.keys()],
-        });
+        if (!holdsData(conn)) {
+          sendAck(conn, msg.hbId);
+          return;
+        }
+        if (unavailable) {
+          say('ack withheld, lock state cannot be persisted', msg.hbId);
+          return;
+        }
+        pendingAcks.push({ conn, hbId: msg.hbId });
+        if (pendingAcks.length === 1) Promise.resolve().then(flushAcks);
       },
 
       // Only the port holding a grant can release it; unknown or stale grantIds are ignored.
@@ -254,9 +442,36 @@ const LithiumLockBroker = (() => {
       },
     };
 
+    function holdsData(conn) {
+      return [...conn.grants.values()].some((grant) => grant.lock === 'data');
+    }
+
+    function sendAck(conn, hbId) {
+      post(conn, { type: 'ack', hbId, instanceId, validGrantIds: [...conn.grants.keys()] });
+    }
+
+    // One session write for every data-carrying ack of the same macrotask. validGrantIds is taken
+    // when the ack is sent, after the write.
+    async function flushAcks() {
+      const batch = pendingAcks;
+      pendingAcks = [];
+      const holder = holders.data;
+      const carriesData = holder && !holder.persisting
+        && batch.some((a) => a.conn.grants.get(holder.grantId) === holder);
+      if (carriesData) {
+        const ok = await persist({ grantId: holder.grantId, expiresAtWall: wallNow() + L_MS });
+        if (!ok) {
+          say('ack withheld, lock state not persisted', batch.map((a) => a.hbId).join(','));
+          return;
+        }
+      }
+      for (const { conn, hbId } of batch) sendAck(conn, hbId);
+    }
+
     function onDisconnect(conn) {
       if (conn.closed) return;
       conn.closed = true;
+      awaitingWelcome.delete(conn);
       removeQueued(conn, () => true);
       // Not released: the page may not know it is gone (bfcache, frozen) and may still have a write
       // in flight, so the lock waits until max(expiry, disconnect) + Q (rule 5, both locks).
@@ -288,15 +503,38 @@ const LithiumLockBroker = (() => {
 
     runtime.onConnect.addListener(onConnect);
 
+    function isLease(v) {
+      return v !== null && typeof v === 'object' && isId(v.grantId) && Number.isFinite(v.expiresAtWall);
+    }
+
+    // Spec 4.4 新实例启动: nothing is granted before the read. A lease of the previous instance
+    // holds BOTH locks until expiresAtWall + Q: the previous sync holder can only have a write in
+    // flight while it also held the data lock (review #2 I2). If the state cannot be read (R-T4a)
+    // or is malformed, a lease may exist and run until now + L at most: wait L + Q.
     function start() {
       if (!started) {
         started = (async () => {
+          let waitMs = 0;
           try {
-            await session.get(STATE_KEY);
+            const got = await session.get(STATE_KEY);
+            const state = got ? got[STATE_KEY] ?? null : null;
+            if (state !== null && typeof state !== 'object') throw new Error('malformed lock state');
+            const lease = state === null ? null : state.dataLease ?? null;
+            if (lease !== null && !isLease(lease)) throw new Error('malformed dataLease');
+            previousLease = lease;
+            if (lease !== null) waitMs = lease.expiresAtWall + Q_MS - wallNow();
           } catch (err) {
-            say('reading lock state failed', err && err.message);
+            say('reading lock state failed, waiting L + Q', err && err.message);
+            previousLease = UNKNOWN;
+            waitMs = L_MS + Q_MS;
           }
+          // Stays until this instance overwrites it or clears it (pump, once nobody waits).
+          leaseStored = previousLease !== null;
+          if (waitMs > 0) for (const lock of LOCKS) holdOff(lock, now() + waitMs);
           ready = true;
+          const early = unsettledBeforeRead;
+          unsettledBeforeRead = [];
+          for (const { conn, unsettledGrant, receivedAt } of early) noteUnsettled(conn, unsettledGrant, receivedAt);
           for (const lock of LOCKS) pump(lock);
         })();
       }
@@ -311,7 +549,7 @@ const LithiumLockBroker = (() => {
           data: holders.data ? holders.data.grantId : null,
           sync: holders.sync ? holders.sync.grantId : null,
         },
-        unavailable: false,
+        unavailable,
       };
     }
 
