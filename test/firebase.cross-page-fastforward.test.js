@@ -355,10 +355,13 @@ describe('R-DC2: a stale pending conflict is dropped', () => {
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     expect(conflictOf(a)).toMatchObject({ isAccountSwitch: true });
 
-    const t = world.cloud.getDoc(S.UID).updateTime;
-    await S.runSettled(world, b, `LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(t)} }, baseUid: ${JSON.stringify(S.UID)}, syncedCid: LithiumStore.snapshot().cid }))`);
+    // Strictly newer than the conflict's cloud version, the synced cid moved onto A's record: every
+    // other R-DC2 condition holds, so only the account-switch gate keeps the conflict.
+    const newer = '2099-01-01T00:00:00.000001Z';
+    await S.runSettled(world, b, `LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(newer)} }, baseUid: ${JSON.stringify(S.UID)}, syncedCid: LithiumStore.snapshot().cid }))`);
     await world.clock.advance(S.DEBOUNCE_MS);
 
+    expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
     expect(conflictOf(a)).toMatchObject({ isAccountSwitch: true });
   });
   it('through the data event: the record catches up after the sync view arrived', async () => {
@@ -411,6 +414,55 @@ describe('R-DC2: a stale pending conflict is dropped', () => {
   });
 });
 
+// R-DC2's store gate: while this page's store is initializing, read-only or quarantined, a sync
+// event never clears its conflict, even with every other R-DC2 condition met (a strictly newer
+// baseline of this account whose synced cid moved onto this page's record). 'writable' is the
+// control: the very same view does clear it.
+describe('R-DC2: the store gate', () => {
+  const states = {
+    writable: async () => {},
+    // A real pending initialization and every real read-only state show a null cid, which the
+    // record check after this gate already refuses: the gate on its own is reached only through
+    // the store status A's firebase reads (its global binding, as _readSyncView is swapped below).
+    initializing: async (world, a) => {
+      a.run('_storeStatus = ((orig) => () => ({ ...orig(), initializing: true }))(_storeStatus)');
+      expect(json(a, '_storeInitializing()')).toBe(true);
+    },
+    'read-only': async (world, a) => {
+      a.run('_storeStatus = ((orig) => () => ({ ...orig(), readOnly: true }))(_storeStatus)');
+      expect(json(a, '_storeReadOnly()')).toBe(true);
+    },
+    quarantined: async (world, a, b) => {
+      await S.runSettled(world, b, "chrome.storage.local.set({ lithium_quarantine: { origin: 'local', droppedCount: 1, backupKey: 'lithium_backup_9', consent: null, at: 1 } })");
+      await world.clock.advance(200);
+      expect(json(a, 'LithiumStore.status().quarantined')).toBe(true);
+    },
+  };
+
+  it.each(Object.keys(states))('a sync event does not clear a conflict while the store is %s (writable: it does)', async (state) => {
+    const { world, pages: [a, b] } = await signedInPages(2);
+    world.cloud.setDoc(S.UID, S.docFields([L1, { ...L2, name: 'Remote' }]));
+    await S.runSettled(world, a, editItem('l1', { name: 'FromA' }));
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    const pending = conflictOf(a);
+    expect(pending).not.toBeNull();
+    await states[state](world, a, b);
+
+    const newer = '2099-01-01T00:00:00.000001Z';
+    await S.runSettled(world, b, `LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(newer)} }, baseUid: ${JSON.stringify(S.UID)}, syncedCid: ${JSON.stringify(storedRecord(world).cid)} }))`);
+    await world.clock.advance(200);
+
+    expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
+    expect(storedSync(world).syncedCid).not.toBe(pending.syncedCidAtConflict);
+    if (state === 'writable') {
+      expect(conflictOf(a)).toBeNull();
+    } else {
+      expect(conflictOf(a)).not.toBeNull();
+      expect(dialogOpen(a)).toBe(true);
+    }
+  });
+});
+
 describe('_syncViewSeq: an overlapped sync-view read', () => {
   it('a stale read does not overwrite a newer adoption', async () => {
     const { world, pages: [a, b] } = await signedInPages(2);
@@ -437,6 +489,63 @@ describe('_syncViewSeq: an overlapped sync-view read', () => {
     await S.runSettled(world, a, '(__releaseRead(), __heldEvent)');
     expect(memBaseline(a)).toBe(t1);
     expect(json(a, '_syncedCid')).toBe(storedSync(world).syncedCid);
+  });
+});
+
+// _afterSyncEvent's re-read: a read overlapped by another write of the in-memory view (_syncViewSeq)
+// is read once more; overlapped again, memory is left to those writers. The session (_authEpoch) is
+// checked on every attempt. A's sync-view reads are scripted per call: 'overlap' bumps _syncViewSeq
+// after the read (another writer meanwhile), 'session' bumps _authEpoch during it.
+describe('_afterSyncEvent: the overlapped-read retry', () => {
+  function scriptReads(page, plan) {
+    page.run(`(() => {
+      const orig = _readSyncView;
+      const plan = ${JSON.stringify(plan)};
+      globalThis.__reads = 0;
+      _readSyncView = async function (...args) {
+        const step = plan[globalThis.__reads];
+        globalThis.__reads += 1;
+        if (globalThis.__reads >= plan.length) _readSyncView = orig;
+        if (step === 'session') _authEpoch += 1;
+        const view = await orig.apply(this, args);
+        if (step === 'overlap') _syncViewSeq += 1;
+        return view;
+      };
+    })()`);
+  }
+  const newer = '2099-01-01T00:00:00.000001Z';
+  // B writes a newer baseline of this account; A's record is its synced one (direction 2 adopts it).
+  const writeNewerView = (world, b, syncedCid) => S.runSettled(world, b, `LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(newer)} }, baseUid: ${JSON.stringify(S.UID)}${syncedCid ? `, syncedCid: ${JSON.stringify(syncedCid)}` : ''} }))`);
+
+  it('an overlapped first read is retried and adopted', async () => {
+    const { world, pages: [a, b] } = await signedInPages(2);
+    scriptReads(a, ['overlap', 'plain']);
+    await writeNewerView(world, b);
+    await world.clock.advance(200);
+    expect(json(a, '__reads')).toBe(2);
+    expect(memBaseline(a)).toBe(newer);
+  });
+
+  it('two overlapped reads write nothing', async () => {
+    const { world, pages: [a, b] } = await signedInPages(2);
+    const before = memBaseline(a);
+    scriptReads(a, ['overlap', 'overlap']);
+    await writeNewerView(world, b, 'other-cid');
+    await world.clock.advance(200);
+    expect(json(a, '__reads')).toBe(2);
+    expect(memBaseline(a)).toBe(before);
+    expect(json(a, '_syncedCid')).toBe(storedRecord(world).cid); // not the stored 'other-cid'
+  });
+
+  it('a session change between attempts stops the adoption', async () => {
+    const { world, pages: [a, b] } = await signedInPages(2);
+    const before = memBaseline(a);
+    scriptReads(a, ['overlap', 'session']);
+    await writeNewerView(world, b, 'other-cid');
+    await world.clock.advance(200);
+    expect(json(a, '__reads')).toBe(2);
+    expect(memBaseline(a)).toBe(before);
+    expect(json(a, '_syncedCid')).toBe(storedRecord(world).cid); // not the stored 'other-cid'
   });
 });
 
