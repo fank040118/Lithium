@@ -270,47 +270,17 @@ const FOLDER_SLOT_LAYOUTS = {
   '4x2': { cols: 2, rows: 4 },
 };
 
+// Tree helpers live in mutations.js (LithiumMutations); these are thin aliases.
 function findItem(list, id) {
-  for (const item of list) {
-    if (item.id === id) return item;
-    if (item.children) {
-      const found = findItem(item.children, id);
-      if (found) return found;
-    }
-  }
-  return null;
+  return LithiumMutations.findItem(list, id);
 }
 
 function removeItem(list, id) {
-  for (let i = 0; i < list.length; i++) {
-    if (list[i].id === id) return list.splice(i, 1)[0];
-    if (list[i].children) {
-      const removed = removeItem(list[i].children, id);
-      if (removed) return removed;
-    }
-  }
-  return null;
+  return LithiumMutations.removeItem(list, id);
 }
 
 function insertOrCombineItem(list, targetId, action, itemObj) {
-  for (let i = 0; i < list.length; i++) {
-    if (list[i].id === targetId) {
-      if (action === 'before') list.splice(i, 0, itemObj);
-      else if (action === 'after') list.splice(i + 1, 0, itemObj);
-      else if (action === 'combine') {
-        if (itemObj.type === 'folder') {
-          list.splice(i + 1, 0, itemObj);
-        } else if (list[i].type === 'folder') {
-          list[i].children.push(itemObj);
-        } else {
-          list[i] = { id: generateId(), type: 'folder', name: t('folder.defaultName'), size: '1x1', children: [list[i], itemObj] };
-        }
-      }
-      return true;
-    }
-    if (list[i].children && insertOrCombineItem(list[i].children, targetId, action, itemObj)) return true;
-  }
-  return false;
+  return LithiumMutations.insertOrCombineItem(list, targetId, action, itemObj);
 }
 
 function clearDataGlobals() {

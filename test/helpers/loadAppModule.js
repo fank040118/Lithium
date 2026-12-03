@@ -16,6 +16,8 @@ const MIGRATE_SRC = readFileSync(path.join(__dirname, '../../store-migrate.js'),
 // app.js reads and writes through LithiumStore (stage 1 Task 4); store.js loads
 // right after store-normalize.js, like newtab.html.
 const STORE_SRC = readFileSync(path.join(__dirname, '../../store.js'), 'utf8');
+// The app-domain mutators (and the tree helpers app.js aliases) load right after store.js, like newtab.html (stage 2 Task 10).
+const MUTATIONS_SRC = readFileSync(path.join(__dirname, '../../mutations.js'), 'utf8');
 
 // Strip the trailing auto-invoked init() so loading in tests does not
 // kick off the startup chain (migrate→loadAll→render→fbInit...).
@@ -120,6 +122,7 @@ export function loadAppModule({ keepStore = false } = {}) {
       delete globalThis.LithiumStoreBootConfig;
     }
   }
+  (0, eval)(MUTATIONS_SRC);
   (0, eval)(APP_SRC_NO_INIT);
   const mod = {};
   for (const name of EXPORTED_NAMES) {
