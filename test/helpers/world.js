@@ -228,7 +228,11 @@ export function createWorld({
     window.cancelAnimationFrame = (id) => window.clearTimeout(id);
   }
 
-  async function openPage({ scripts = 'newtab', incognito = false, seedLocalStorage = {} } = {}) {
+  // beforeScripts(window, id): called once the page's APIs are installed, before its first script
+  // runs (e.g. to observe chrome.runtime ports from the very first connect).
+  async function openPage({
+    scripts = 'newtab', incognito = false, seedLocalStorage = {}, beforeScripts = null,
+  } = {}) {
     const id = `page-${++pageSeq}`;
     const scriptList = scripts === 'newtab' ? readNewtabScripts() : [...scripts];
     const consoleLog = [];
@@ -292,6 +296,7 @@ export function createWorld({
       window.dispatchEvent(ev);
     };
 
+    if (beforeScripts) beforeScripts(window, id);
     for (const name of scriptList) {
       const file = path.join(ROOT, name);
       try {

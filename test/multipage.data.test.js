@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { createWorld } from './helpers/world.js';
 import { seedStoreRecords } from './helpers/seedStoreRecords.js';
 import { STORE_SCRIPTS } from './helpers/loadStoreModule.js';
@@ -13,6 +13,9 @@ import * as S from './characterization/support.js';
 // detection (D29)"; the broker's own data + sync concurrency on bare ports in
 // test/background.broker.test.js; the lock client's degradation units in
 // test/store.lock-client.test.js.
+
+// The scenarios run tens of fake seconds each; leave headroom for a loaded machine.
+vi.setConfig({ testTimeout: 30000 });
 
 const L1 = { id: 'l1', type: 'link', name: 'One', url: 'https://one.example/', size: '1x1' };
 const L2 = { id: 'l2', type: 'link', name: 'Two', url: 'https://two.example/', size: '1x1' };
@@ -222,9 +225,21 @@ describe('A3: a write landing later than Q after the lease ran out (spec §10.3,
 
 // A store page whose own lock client is captured (as __lockClient) before the store creates it, so a
 // test can hold locks the way a sync task or a busy page does (stage 2 production code takes no sync
-// lock yet).
+// lock yet). __portIn lists the type (and deny reason) of every message the client's port receives.
 async function storePage(world) {
-  const page = await world.openPage({ scripts: [...STORE_SCRIPTS] });
+  const page = await world.openPage({
+    scripts: [...STORE_SCRIPTS],
+    beforeScripts(window) {
+      window.__portIn = [];
+      const runtime = window.chrome.runtime;
+      const connect = runtime.connect.bind(runtime);
+      runtime.connect = (...args) => {
+        const port = connect(...args);
+        port.onMessage.addListener((m) => window.__portIn.push(m.reason ? `${m.type}:${m.reason}` : m.type));
+        return port;
+      };
+    },
+  });
   page.run(`I18N.setLang('zh-CN');
     (() => {
       const real = LithiumLockClient;
@@ -255,6 +270,10 @@ describe('R4-I5: one page\'s commit and its sync task (different holderIds) run 
     await world.clock.advance(100);
 
     expect(results.map((r) => r.status)).toEqual(['ok', 'ok', 'ok']);
+    // Never denied: page A was granted sync, then data twice (sync chain + commit), B data once.
+    for (const page of [a, b]) expect(json(page, '__portIn').filter((t) => t.startsWith('deny'))).toEqual([]);
+    expect(json(a, '__portIn').filter((t) => t === 'grant')).toHaveLength(3);
+    expect(json(b, '__portIn').filter((t) => t === 'grant')).toHaveLength(1);
     expect(stored(world).fields.items.map((i) => i.id).sort()).toEqual(['a1', 'b1', 'l1']);
     expect(world.storage.dump().lithium_sync_transit.syncedCid).toBeNull();
   });
