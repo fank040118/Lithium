@@ -49,10 +49,11 @@ describe('world', () => {
     // Init's own writes must be attributed to the repo script that made them (vm filename).
     const writes = world.storage.writes.filter((w) => w.area === 'local' && w.op === 'set');
     expect(writes.length).toBeGreaterThan(0);
-    const editRev = writes.find((w) => w.keys.includes('_fb_edit_rev'));
-    expect(editRev).toBeDefined();
-    expect(editRev.file).toBe('firebase.js');
-    expect(editRev.ctxId).toBe(page.id);
+    // The store's first-load write (stage 2: lithium_data; firebase.js no longer writes rev keys).
+    const first = writes.find((w) => w.keys.includes('lithium_data'));
+    expect(first).toBeDefined();
+    expect(first.file).toMatch(/^store(-[\w]+)?\.js$/);
+    expect(first.ctxId).toBe(page.id);
     expect(world.storage.writes.every((w) => /^[\w.-]+\.js$/.test(w.file))).toBe(true);
   });
 
@@ -66,7 +67,7 @@ describe('world', () => {
 
   it('newtab scripts list is read from newtab.html', async () => {
     expect(readNewtabScripts()).toEqual([
-      'i18n.js', 'i18n.zh.js', 'i18n.en.js', 'store-normalize.js', 'store.js', 'firebase.js', 'iconCache.js', 'weather.js', 'app.js',
+      'i18n.js', 'i18n.zh.js', 'i18n.en.js', 'lock-params.js', 'store-normalize.js', 'store-records.js', 'store-lock-client.js', 'store-migrate.js', 'store-load.js', 'store-events.js', 'store-writers.js', 'store.js', 'mutations.js', 'firebase.js', 'iconCache.js', 'weather.js', 'app.js',
     ]);
     const world = createWorld();
     const page = await world.openPage();
@@ -148,13 +149,16 @@ describe('world', () => {
     expect(world.backgroundContext.bootCount).toBe(1);
   });
 
-  it('startBackground without a source throws until background.js exists (stage 2)', () => {
+  it('startBackground without a source runs the repo background.js (imports lock-params.js)', () => {
     const world = createWorld();
-    expect(() => world.startBackground()).toThrow('background.js not present (stage 2)');
+    const ctx = world.startBackground();
+    expect(typeof ctx.LithiumLockBroker).toBe('object');
+    expect(Object.isFrozen(ctx.LITHIUM_LOCK_PARAMS)).toBe(true);
   });
 
-  it('connect with no background source leaves the port pending without throwing', async () => {
+  it('connect while the background cannot start leaves the port pending without throwing', async () => {
     const world = createWorld();
+    world.blockBackgroundStart();
     const page = await world.openPage({ scripts: [] });
     page.run(CONNECT_AND_COUNT);
     await world.clock.flush();

@@ -2,6 +2,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
 import { mountAuthDom } from './helpers/authDomFixture.js';
 import { installUiMocks } from './helpers/uiMocks.js';
+import { installGlobalsStore } from './helpers/globalsStore.js';
 import { jsonResponse } from './helpers/mockFetch.js';
 import {
   setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute, TEST_UID,
@@ -41,7 +42,7 @@ function installSyncGlobals() {
 }
 
 function deleteSyncGlobals() {
-  for (const k of ['items', 'customEngines', 'selectedEngineId', 'clocks', 'mainGridColumns']) {
+  for (const k of ['items', 'customEngines', 'selectedEngineId', 'clocks', 'mainGridColumns', 'LithiumStore']) {
     delete globalThis[k];
   }
 }
@@ -51,6 +52,8 @@ function setup() {
   const fb = loadFirebaseModule();
   mountAuthDom();
   installSyncGlobals();
+  // _buildSyncSnapshot reads the store snapshot (stage 2 Task 13): the double over the globals.
+  installGlobalsStore();
   globalThis.fbGetEmail = vi.fn(() => 'user@example.com');
   globalThis.fbGetSyncConflict = vi.fn(() => ({ ...INFO }));
   return { fb, ...mocks };
@@ -285,7 +288,6 @@ describe('fbInit integration', () => {
   function stubInitDeps() {
     installFbInitEventTracking();
     globalThis._loadAuth = vi.fn(async () => {});
-    globalThis._loadRevState = vi.fn(async () => {});
     globalThis._loadCloudBaseline = vi.fn(async () => {});
     globalThis._bindSyncActionButtons = vi.fn();
     globalThis.fbIsSignedIn = vi.fn(() => false);
@@ -383,6 +385,42 @@ describe('_handleConflictChoice', () => {
   const hidden = () => $('sync-conflict-overlay').classList.contains('hidden');
 
   afterEach(() => { delete globalThis._updateSyncUI; });
+
+  // Stage 2 Task 13b: a choice refused while the store initializes keeps the dialog with that reason.
+  it('store-initializing shows the initializing inline error and keeps the dialog', async () => {
+    const { fb } = arrange({ ok: false, code: 'store-initializing' }, { pendingAfter: true });
+    await fb._handleConflictChoice('local');
+    expect(hidden()).toBe(false);
+    expect($('sync-conflict-error').textContent).toBe('store.toast.initializing');
+  });
+
+  // Addendum A row 13: the backup failure has its own message, never the read-only one.
+  it('cloud-backup-missing shows the backup-failed toast, not a read-only one', async () => {
+    const { fb, showToast } = arrange({ ok: false, code: 'cloud-backup-missing' }, { pendingAfter: true });
+    await fb._handleConflictChoice('local');
+    expect(hidden()).toBe(false);
+    expect($('sync-conflict-error').textContent).toBe('store.toast.cloudBackupFailed');
+    expect(fb._manualUploadToast({ ok: true, skipped: true, reason: 'cloud-backup-missing' }))
+      .toEqual({ key: 'store.toast.cloudBackupFailed', kind: 'error' });
+    expect(showToast).not.toHaveBeenCalledWith('store.toast.readOnlyAction', 'error');
+    expect(showToast).not.toHaveBeenCalledWith('toast.syncStorageReadOnly', 'error');
+  });
+
+  // Addendum A row 14 (§17 row 22): a pending quarantine stops a choice with `quarantined`, and the
+  // quarantine prompt asks again; the conflict dialog stays while the conflict is still pending.
+  it.each([['local'], ['cloud']])('%s stopped by a pending quarantine re-asks the quarantine prompt', async (choice) => {
+    const { fb } = arrange({ ok: false, code: 'quarantined' }, { pendingAfter: true });
+    const record = { origin: 'local', droppedCount: 1, consent: null };
+    globalThis.LithiumStore = { status: () => ({ quarantined: true }), quarantine: { get: () => record } };
+    globalThis.showQuarantinePrompt = vi.fn();
+    try {
+      await fb._handleConflictChoice(choice);
+      expect(globalThis.showQuarantinePrompt).toHaveBeenCalledWith(record);
+      expect(hidden()).toBe(false);
+    } finally {
+      delete globalThis.showQuarantinePrompt;
+    }
+  });
 
   it('local success closes and toasts uploaded', async () => {
     const { fb, showToast, updateSpy } = arrange({ ok: true });
@@ -580,7 +618,6 @@ describe('conflict dialog button wiring (real fbInit)', () => {
   async function init(fb) {
     installFbInitEventTracking();
     globalThis._loadAuth = vi.fn(async () => {});
-    globalThis._loadRevState = vi.fn(async () => {});
     globalThis._loadCloudBaseline = vi.fn(async () => {});
     globalThis._bindSyncActionButtons = vi.fn();
     globalThis.fbIsSignedIn = vi.fn(() => true);
@@ -689,24 +726,26 @@ describe('real sign-out from the conflict dialog', () => {
 
     const localItems = [{ id: 'local-only' }];
     globalThis.items = localItems;
-    await fb.markLocalCloudDataChanged();
+    fb.scheduleSyncToCloud();
     await fb.syncFromCloud();
     expect(fb.fbGetSyncConflict()).not.toBeNull();
     expect($('sync-conflict-overlay').classList.contains('hidden')).toBe(false);
 
-    const before = { rev: storage._data._fb_edit_rev, ts: storage._data._fb_local_edit_ts };
-    expect(before.ts).toBeGreaterThan(0);
+    const before = { cid: globalThis.LithiumStore.snapshot().cid, synced: storage._data.lithium_sync_transit };
 
     // Reveal the sign-out link (account-switch variant only) and click it.
     $('sync-conflict-signout-row').classList.remove('hidden');
     $('sync-conflict-signout').click();
     await vi.waitFor(() => expect($('sync-conflict-overlay').classList.contains('hidden')).toBe(true));
+    // The dialog closes before the sign-out's baseline write (ruling R-FIN5); the auth keys go last.
+    await vi.waitFor(() => expect(storage._data).not.toHaveProperty('_fb_refresh'));
 
     expect(fb.fbGetSyncConflict()).toBeNull();
     expect(globalThis.items).toBe(localItems);
     expect(globalThis.items).toEqual([{ id: 'local-only' }]);
-    expect(storage._data._fb_edit_rev).toBe(before.rev);
-    expect(storage._data._fb_local_edit_ts).toBe(before.ts);
+    expect(globalThis.LithiumStore.snapshot().cid).toBe(before.cid);
+    // The synced cid survives sign-out; the stored baseline goes Unknown (stage 2 Task 14, spec §17 row 10).
+    expect(storage._data.lithium_sync_transit).toEqual({ ...before.synced, baselineInvalid: true });
   });
 });
 
@@ -719,7 +758,6 @@ const pressEscape = () => document.dispatchEvent(new KeyboardEvent('keydown', { 
 async function initStubbed(fb, { signedIn = true } = {}) {
   installFbInitEventTracking();
   globalThis._loadAuth = vi.fn(async () => {});
-  globalThis._loadRevState = vi.fn(async () => {});
   globalThis._loadCloudBaseline = vi.fn(async () => {});
   globalThis._bindSyncActionButtons = vi.fn();
   globalThis.fbIsSignedIn = vi.fn(() => signedIn);
@@ -756,9 +794,8 @@ async function realConflict({ extraRoutes = [] } = {}) {
     ],
   });
   mountAuthDom();
+  // Dirty: different globals are a new cid against the synced one (stage 2 Task 13).
   globalThis.items = [{ id: 'local-only' }];
-  storage._data._fb_edit_rev = 3;
-  storage._data._fb_synced_rev = 2;
   installFbInitEventTracking();
   delete globalThis.onSyncConflict;
   window.showSigninNotice = vi.fn();
@@ -827,13 +864,9 @@ describe('defer ("Decide later")', () => {
       { id: 'a' }, { id: 'b' },
       { id: 'f', type: 'folder', children: [{ id: 'c' }] },
     ];
-    const editTs = new Date(2026, 10, 12, 8, 5).getTime();
-    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(editTs);
-    try {
-      await fb.markLocalCloudDataChanged();
-    } finally {
-      nowSpy.mockRestore();
-    }
+    // The record's editTs, as the store stamps it on commit (stage 2 Task 13).
+    globalThis.LithiumStore.editTs = new Date(2026, 10, 12, 8, 5).getTime();
+    fb.scheduleSyncToCloud();
     await fb._handleSyncBtn('upload');
 
     expect(isHidden('sync-conflict-overlay')).toBe(false);
@@ -1029,7 +1062,6 @@ describe('Escape on the conflict dialog', () => {
       globalThis.fbGetEmail = vi.fn(() => 'user@example.com');
       globalThis.fbGetSyncConflict = vi.fn(() => ({ ...INFO }));
       globalThis._loadAuth = vi.fn(async () => {});
-      globalThis._loadRevState = vi.fn(async () => {});
       globalThis._loadCloudBaseline = vi.fn(async () => {});
       globalThis._bindSyncActionButtons = vi.fn();
       globalThis.fbIsSignedIn = vi.fn(() => false);

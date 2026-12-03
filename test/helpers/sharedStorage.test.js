@@ -566,6 +566,24 @@ describe('session area', () => {
     await storage.api('bg').session.set({ a: 4 });
   });
 
+  it('session failNext rejects the next call of that op only; delayNext delays it', async () => {
+    const { clock, storage } = setup();
+    await storage.api('bg').session.set({ a: 1 });
+    storage.session.failNext('get');
+    await expect(storage.api('bg').session.get('a')).rejects.toThrow('storage.session.get: injected failure');
+    expect(await storage.api('bg').session.get('a')).toEqual({ a: 1 });
+
+    storage.session.delayNext('set', { commitMs: 100 });
+    let done = false;
+    storage.api('bg').session.set({ a: 2 }).then(() => { done = true; });
+    await clock.advance(99);
+    expect(done).toBe(false);
+    expect(storage.session.dump()).toEqual({ a: 1 });
+    await clock.advance(1);
+    expect(done).toBe(true);
+    expect(storage.session.dump()).toEqual({ a: 2 });
+  });
+
   it('session writes appear in the shared write log with area session', async () => {
     const { storage } = setup();
     await storage.api('bg').session.set({ s: 1 });

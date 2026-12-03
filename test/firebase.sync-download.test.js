@@ -2,10 +2,20 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { createRoutedFetch, jsonResponse } from './helpers/mockFetch.js';
-import { TEST_UID, setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute } from './helpers/setupSignedInFirebase.js';
+import { TEST_UID, setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute, setBaseline, markSynced } from './helpers/setupSignedInFirebase.js';
 import { canonLink } from './helpers/canonicalItems.js';
+import { bootRealStore } from './helpers/firebaseRealStore.js';
+import { installGlobalsStore } from './helpers/globalsStore.js';
+import { unloadStoreModule } from './helpers/loadStoreModule.js';
+
+// Since stage 2 Task 11 the landing goes through LithiumStore.replace. The landing tests below run
+// against the real store (bootRealStore: a seeded lithium_data record, the snapshot mirrored onto
+// the app globals like app.js does); the others use setupSignedInFirebase's store double.
+const CLOCK = (id) => ({ id, tz: 'Asia/Shanghai', key: 'beijing' });
 
 afterEach(() => {
+  unloadStoreModule();
+  delete globalThis.LithiumStore;
   delete globalThis.chrome;
   delete globalThis.fetch;
   delete globalThis.items;
@@ -18,7 +28,6 @@ afterEach(() => {
   delete globalThis.render;
   delete globalThis.getSelectedEngine;
   delete globalThis.normalizeFolderChildItemSizes;
-  delete globalThis.sanitizeItemsShape;
   delete globalThis.clampMainGridColumns;
   delete globalThis.onSyncConflict;
   document.body.innerHTML = '';
@@ -42,6 +51,14 @@ function firestoreDoc(fb, { items, engines, selectedEngine, clocks, gridColumns,
       grid_columns: fb._toFV(gridColumns),
     },
   };
+}
+
+// The real store over a clean record (its syncedCid is its own cid, stage 2 Task 13), with the
+// sync view loaded into fb (setupSignedInFirebase ran without a store, so nothing was read then).
+async function bootClean(fb, storage, fields = {}) {
+  const store = await bootRealStore(storage, fields, { syncedCid: true });
+  await fb._loadCloudBaseline();
+  return store;
 }
 
 describe('syncFromCloud', () => {
@@ -81,7 +98,7 @@ describe('syncFromCloud', () => {
     });
     globalThis.items = sentinelItems;
     // Same instant as the GET (6 vs 9 fractional digits): the cloud is unchanged.
-    await fb._setCloudBaseline(fb._knownBaseline('2024-01-01T00:00:00.000000Z'));
+    await setBaseline(fb, '2024-01-01T00:00:00.000000Z');
 
     const result = await fb.syncFromCloud();
 
@@ -106,8 +123,9 @@ describe('syncFromCloud', () => {
           }),
         ],
       });
-      await fb._setCloudBaseline(fb._knownBaseline('2024-06-01T00:00:00.000000Z'));
-      await fb.markLocalCloudDataChanged();   // 上次上传失败的遗留脏数据
+      await setBaseline(fb, '2024-06-01T00:00:00.000000Z');
+      globalThis.items = [{ id: 'unsynced' }];
+      fb.scheduleSyncToCloud();   // 上次上传失败的遗留脏数据
       vi.clearAllTimers();                    // 清掉 mark 排的定时器，只验证 syncFromCloud 自己补排
 
       const result = await fb.syncFromCloud();
@@ -143,8 +161,8 @@ describe('syncFromCloud', () => {
       });
       globalThis.items = sentinelItems;
       // 旧基线，云端已变
-      await fb._setCloudBaseline(fb._knownBaseline('2024-06-01T00:00:00.000000Z'));
-      await fb.markLocalCloudDataChanged();
+      await setBaseline(fb, '2024-06-01T00:00:00.000000Z');
+      fb.scheduleSyncToCloud();
       vi.clearAllTimers();   // 只观察 syncFromCloud 自己是否排上传
 
       const result = await fb.syncFromCloud();
@@ -187,7 +205,8 @@ describe('syncFromCloud', () => {
         ],
       });
 
-      await fb.markLocalCloudDataChanged();
+      globalThis.items = [{ id: 'edit' }];
+      fb.scheduleSyncToCloud();
       await vi.advanceTimersByTimeAsync(2000);   // 上传开始并阻塞在网关上
       expect(events).toEqual(['patch:start']);
 
@@ -224,7 +243,8 @@ describe('syncFromCloud', () => {
         expect(result).toBe(true);
         expect(await fb._loadCloudBaseline()).toMatchObject({ kind: 'known', raw: cloudUpdateTime });
         expect(fb._getCloudBaseline().lastCloudTs).toBe(expectedTs);
-        expect(await fb._loadRevState()).toEqual({ editRev: 1, syncedRev: 0 });
+        // The reshaped landing is a dirty descendant (a synthetic synced cid): re-uploaded.
+        expect(fb._isDirty()).toBe(true);
         expect(vi.getTimerCount()).toBe(1);
       } finally {
         delete globalThis.normalizeFolderChildItemSizes;
@@ -234,8 +254,8 @@ describe('syncFromCloud', () => {
     }
   });
 
-  // Stage 1 Task 5 (spec §4.6): the cloud fields go through LithiumNormalize instead of the
-  // host's sanitizeItemsShape / clampMainGridColumns hooks, which are no longer consulted.
+  // Stage 1 Task 5 (spec §4.6): the cloud fields go through LithiumNormalize, not through hooks
+  // of the host page.
   it('sanitizes cloud items and clamps out-of-range grid columns before applying', async () => {
     // Normalization reports changed=true → the applied snapshot is re-queued
     // for upload (2s timer). Fake timers keep that pending timer from firing
@@ -244,19 +264,21 @@ describe('syncFromCloud', () => {
     vi.useFakeTimers();
     const fb = loadFirebaseModule();
     try {
-      await setupSignedInFirebase(fb, {
+      const { storage } = await setupSignedInFirebase(fb, {
+        store: false,
         extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, firestoreDoc(fb, {
           items: [{ id: 'weird' }], engines: [], selectedEngine: 'google', clocks: [], gridColumns: 999,
           updateTime: '2024-06-02T00:00:00.000000000Z',
         })))],
       });
-      globalThis.mainGridColumns = 8;
+      await bootClean(fb, storage, { grid_columns: 8 });
+      const timersBefore = vi.getTimerCount();
 
       await fb.syncFromCloud({ mode: 'forced' });
 
       expect(globalThis.items).toEqual([canonLink('weird')]);
       expect(globalThis.mainGridColumns).toBe(12);
-      expect(vi.getTimerCount()).toBe(1); // the canonical form is re-uploaded
+      expect(vi.getTimerCount() - timersBefore).toBe(1); // the canonical form is re-uploaded
     } finally {
       vi.clearAllTimers();
       vi.useRealTimers();
@@ -275,15 +297,22 @@ describe('syncFromCloud', () => {
   it('records the signed-in uid as the sync baseline after applying cloud data', async () => {
     const fb = loadFirebaseModule();
     const { storage, uid } = await setupSignedInFirebase(fb, {
+      store: false,
       extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, firestoreDoc(fb, {
         items: [{ id: 'cloud' }], engines: [], selectedEngine: 'google', clocks: [], gridColumns: 4,
         updateTime: '2024-06-02T00:00:00.000000000Z',
       })))],
     });
+    await bootClean(fb, storage);
 
     await fb.syncFromCloud({ mode: 'forced' });
 
     expect(storage._data._fb_sync_baseline_uid).toBe(uid);
+    // The sync view written with the landing, in the same set (D10).
+    expect(storage._data._fb_cloud_update_time).toBe('2024-06-02T00:00:00.000000000Z');
+    // The cloud item is reshaped by normalize, so the landed record is a dirty descendant of the
+    // cloud version (syntheticCloud): its syncedCid is the record's synthetic parent.
+    expect(storage._data.lithium_data.anc).toContain(storage._data.lithium_sync_transit.syncedCid);
   });
 
   // §9 stage 1 / D11 (stage 1 Task 5): a read-only page never pulls, so a landing has no
@@ -293,12 +322,14 @@ describe('syncFromCloud', () => {
     const recovered = vi.fn();
     globalThis.markStorageLoadRecovered = recovered;
     try {
-      await setupSignedInFirebase(fb, {
+      const { storage } = await setupSignedInFirebase(fb, {
+        store: false,
         extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, firestoreDoc(fb, {
           items: [{ id: 'cloud' }], engines: [], selectedEngine: 'google', clocks: [], gridColumns: 4,
           updateTime: '2024-06-02T00:00:00.000000000Z',
         })))],
       });
+      await bootClean(fb, storage);
 
       const result = await fb.syncFromCloud({ mode: 'forced' });
 
@@ -312,6 +343,7 @@ describe('syncFromCloud', () => {
   it('propagates an empty cloud clocks list to the local state and storage', async () => {
     const fb = loadFirebaseModule();
     const { storage } = await setupSignedInFirebase(fb, {
+      store: false,
       extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, firestoreDoc(fb, {
         items: [], engines: [], selectedEngine: 'google', clocks: [], gridColumns: 4,
         updateTime: '2024-06-02T00:00:00.000000000Z',
@@ -319,19 +351,20 @@ describe('syncFromCloud', () => {
     });
     // Another device deleted every clock: that empty list is a real cloud
     // state, not "no opinion", so it must replace the stale local clocks.
-    globalThis.clocks = [{ id: 'stale-clock-a' }, { id: 'stale-clock-b' }];
+    await bootClean(fb, storage, { clocks: [CLOCK('stale-clock-a'), CLOCK('stale-clock-b')] });
 
     const result = await fb.syncFromCloud({ mode: 'forced' });
 
     expect(result).toBe(true);
     expect(globalThis.clocks).toEqual([]);
-    expect(storage._data.startpage_clocks).toEqual([]);
+    expect(storage._data.lithium_data.fields.clocks).toEqual([]);
   });
 
   it('keeps the local clocks when the cloud document has no clocks field', async () => {
     const fb = loadFirebaseModule();
-    const localClocks = [{ id: 'local-clock' }];
+    const localClocks = [CLOCK('local-clock')];
     const { storage } = await setupSignedInFirebase(fb, {
+      store: false,
       extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, {
         updateTime: '2024-06-02T00:00:00.000000000Z',
         fields: {
@@ -342,19 +375,20 @@ describe('syncFromCloud', () => {
         },
       }))],
     });
-    globalThis.clocks = localClocks;
+    await bootClean(fb, storage, { clocks: localClocks });
 
     const result = await fb.syncFromCloud({ mode: 'forced' });
 
     expect(result).toBe(true);
-    expect(globalThis.clocks).toBe(localClocks);
-    expect(storage._data.startpage_clocks).toBe(localClocks);
+    expect(globalThis.clocks).toEqual(localClocks);
+    expect(storage._data.lithium_data.fields.clocks).toEqual(localClocks);
   });
 
   it('keeps the local clocks when the cloud clocks field is not an array', async () => {
     const fb = loadFirebaseModule();
-    const localClocks = [{ id: 'local-clock' }];
+    const localClocks = [CLOCK('local-clock')];
     const { storage } = await setupSignedInFirebase(fb, {
+      store: false,
       extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, {
         updateTime: '2024-06-02T00:00:00.000000000Z',
         fields: {
@@ -367,13 +401,13 @@ describe('syncFromCloud', () => {
         },
       }))],
     });
-    globalThis.clocks = localClocks;
+    await bootClean(fb, storage, { clocks: localClocks });
 
     const result = await fb.syncFromCloud({ mode: 'forced' });
 
     expect(result).toBe(true);
-    expect(globalThis.clocks).toBe(localClocks);
-    expect(storage._data.startpage_clocks).toBe(localClocks);
+    expect(globalThis.clocks).toEqual(localClocks);
+    expect(storage._data.lithium_data.fields.clocks).toEqual(localClocks);
   });
 });
 
@@ -399,10 +433,11 @@ describe('_pullAfterSignIn', () => {
     });
     // 持久化基线仍指向上一次成功同步的账号 → 切号未解决
     storage._data._fb_sync_baseline_uid = 'account-a';
-    await fb._loadAuth();
+    await fb._loadCloudBaseline();
     // 场景：残留的云端基线恰与新账号云文档同一版本（若走快路径会被跳过），但本地干净
-    await fb._setCloudBaseline(fb._knownBaseline('2024-06-02T00:00:00.000000Z'));
+    await setBaseline(fb, '2024-06-02T00:00:00.000000Z');
     globalThis.items = [{ id: 'leftover-from-account-a' }];
+    await markSynced(fb);
 
     await fb._pullAfterSignIn();
 
@@ -414,20 +449,23 @@ describe('_pullAfterSignIn', () => {
     expect(patchCalls).toBe(0);
   });
 
-  it('seeds the upgrade baseline so a switch before the first sync still forces the pull', async () => {
+  // Stage 2 Task 14: the upgrade seed (baseline uid from _fb_uid) is written by the stage-2
+  // migration (review I7; test/store.load-v2.test.js "baseline uid seed is written in the migration
+  // set"), no longer by _loadAuth; this test starts from the migrated keys.
+  it('the upgrade baseline (seeded by the migration) makes a switch before the first sync force the pull', async () => {
     vi.useFakeTimers();
     try {
       const fb = loadFirebaseModule();
       const patches = [];
-      // 1.0.2 upgrade: signed in as A with dirty leftovers and no baseline key yet.
+      // 1.0.2 upgrade: signed in as A with dirty leftovers (no synced cid: the globals store double
+      // below has none) and no baseline key before the migration, which seeded it from _fb_uid.
       const storage = createMockChromeStorage({
         _fb_refresh: 'a-refresh',
         _fb_uid: 'account-a',
         _fb_email_verified: true,
         _fb_email: 'a@example.com',
-        _fb_edit_rev: 2,
-        _fb_synced_rev: 1,
         _fb_cloud_sync_ts: new Date('2024-06-01T00:00:00.000Z').getTime(),
+        _fb_sync_baseline_uid: 'account-a',
       });
       globalThis.chrome = storage;
       globalThis.fetch = createRoutedFetch([
@@ -466,12 +504,12 @@ describe('_pullAfterSignIn', () => {
       globalThis.render = () => {};
       globalThis.getSelectedEngine = () => ({ name: 'Google' });
       document.body.innerHTML = '<div id="engine-name"></div>';
+      installGlobalsStore();
 
       await fb._loadAuth();
       await fb._loadCloudBaseline();   // ms key only: pre-1.0.5 migration state
-      await fb._loadRevState();
-      // The upgrade seeds A as the baseline; that is what makes the switch below detectable.
-      expect(storage._data._fb_sync_baseline_uid).toBe('account-a');
+      // The seeded baseline account A is what makes the switch below detectable.
+      expect(fb._needsSwitchPull()).toBe(false);
       expect(fb._isDirty()).toBe(true);
 
       // Switch A -> B, then run the verification flow's pull (_handleCheckVerified).
@@ -511,8 +549,9 @@ describe('_pullAfterSignIn', () => {
       // 加载后基线已播种为当前 uid（并非“无基线”）：拉取保持非强制语义；
       // 云端基线与云端文档同一版本使 syncFromCloud 跳过，items 保持 leftover 且不排上传
       const leftoverItems = [{ id: 'leftover-from-account-a' }];
-      await fb._setCloudBaseline(fb._knownBaseline('2024-06-02T00:00:00.000000Z'));
+      await setBaseline(fb, '2024-06-02T00:00:00.000000Z');
       globalThis.items = leftoverItems;
+      await markSynced(fb);
 
       await fb._pullAfterSignIn();
 
@@ -556,7 +595,7 @@ describe('_pullAfterSignIn', () => {
         ],
       });
       globalThis.items = [{ id: 'leftover-from-account-a' }];
-      await fb.markLocalCloudDataChanged();   // 本地脏数据（上一账号残留）
+      fb.scheduleSyncToCloud();   // 本地脏数据（上一账号残留）
       vi.clearAllTimers();                    // 只观察 _pullAfterSignIn 是否自己排上传
 
       await fb._pullAfterSignIn({ force: true });        // 切换后的强制拉取，GET 抛网络错误
@@ -595,10 +634,10 @@ describe('_pullAfterSignIn', () => {
       });
       // 持久化基线仍指向上一账号 → 切号未解决
       storage._data._fb_sync_baseline_uid = 'account-a';
-      await fb._loadAuth();
+      await fb._loadCloudBaseline();
 
       globalThis.items = [{ id: 'leftover-from-account-a' }];
-      await fb.markLocalCloudDataChanged();   // 本地脏数据（上一账号残留）
+      fb.scheduleSyncToCloud();   // 本地脏数据（上一账号残留）
       vi.clearAllTimers();                    // 只观察拉取/自动上传行为
 
       await fb._pullAfterSignIn();            // 基线≠uid → 内部强制拉取，GET 抛错
@@ -607,7 +646,7 @@ describe('_pullAfterSignIn', () => {
       expect(vi.getTimerCount()).toBe(0);
 
       // 拉取失败后的本地编辑：自动上传必须因切号未解决而跳过
-      await fb.markLocalCloudDataChanged();
+      fb.scheduleSyncToCloud();
       await vi.advanceTimersByTimeAsync(2000);
       expect(patchCalls).toBe(0);
       expect(vi.getTimerCount()).toBe(0);
@@ -635,5 +674,64 @@ describe('_pullAfterSignIn', () => {
       delete globalThis.onSyncConflict;
       vi.useRealTimers();
     }
+  });
+});
+
+// Addendum A row 1 (ruling F21): the lossy landing's backup, quarantine record and data go in ONE
+// set through LithiumStore.replace; when that set fails nothing is written and the baseline is not
+// adopted, so a later upload fails its precondition and re-pulls.
+describe('cloud lossy landing through replace', () => {
+  it('cloud lossy landing set failure writes nothing and does not adopt the baseline', async () => {
+    const fb = loadFirebaseModule();
+    const { storage } = await setupSignedInFirebase(fb, {
+      store: false,
+      extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, firestoreDoc(fb, {
+        items: [canonLink('cloud'), { id: 'x', type: 'mystery', name: 'Future' }],
+        engines: [], selectedEngine: 'google', clocks: [], gridColumns: 8,
+        updateTime: '2024-06-02T00:00:00.000000000Z',
+      })))],
+    });
+    const store = await bootClean(fb, storage, { items: [canonLink('local')] });
+    const before = JSON.parse(JSON.stringify(storage._data));
+    const realSet = storage.storage.local.set;
+    storage.storage.local.set = async (values) => {
+      if ('lithium_data' in values) throw new Error('quota');
+      return realSet(values);
+    };
+
+    await expect(fb.syncFromCloud({ mode: 'forced' })).rejects.toMatchObject({ code: 'storage-unavailable' });
+
+    // Only the auth token refresh of the GET wrote anything.
+    const withoutAuth = ({ _fb_refresh: _token, ...rest }) => rest;
+    expect(withoutAuth(storage._data)).toEqual(withoutAuth(before));
+    expect(Object.keys(storage._data).filter((k) => k.startsWith('lithium_backup_'))).toEqual([]);
+    expect(globalThis.items).toEqual([canonLink('local')]);
+    expect(store.status().quarantined).toBe(false);
+    expect(fb._getCloudBaseline().lastCloudTs).toBe(Date.parse('2024-01-01T00:00:00Z'));
+  });
+
+  it('a lossy landing writes backup, quarantine record and data in one set', async () => {
+    const fb = loadFirebaseModule();
+    const { storage } = await setupSignedInFirebase(fb, {
+      store: false,
+      extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, firestoreDoc(fb, {
+        items: [canonLink('cloud'), { id: 'x', type: 'mystery', name: 'Future' }],
+        engines: [], selectedEngine: 'google', clocks: [], gridColumns: 8,
+        updateTime: '2024-06-02T00:00:00.000000000Z',
+      })))],
+    });
+    const store = await bootClean(fb, storage);
+    const sets = [];
+    const realSet = storage.storage.local.set;
+    storage.storage.local.set = async (values) => { sets.push(Object.keys(values)); return realSet(values); };
+
+    await expect(fb.syncFromCloud({ mode: 'forced' })).resolves.toBe(true);
+
+    const landing = sets.find((keys) => keys.includes('lithium_data'));
+    expect(landing).toEqual(expect.arrayContaining(['lithium_data', 'lithium_quarantine']));
+    expect(landing.some((k) => k.startsWith('lithium_backup_'))).toBe(true);
+    expect(sets.filter((keys) => keys.includes('lithium_data'))).toHaveLength(1);
+    expect(globalThis.items).toEqual([canonLink('cloud')]);
+    expect(store.status().quarantined).toBe(true);
   });
 });

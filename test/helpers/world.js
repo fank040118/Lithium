@@ -6,6 +6,9 @@ import { JSDOM, VirtualConsole } from 'jsdom';
 import { createFakeClock } from './fakeClock.js';
 import { createSharedStorage } from './sharedStorage.js';
 import { createRuntime } from './runtimeDouble.js';
+import { seededRandom, hashString } from './seededRandom.js';
+
+export { seededRandom };
 
 // Multi-page world (spec §10.1): several extension pages (JSDOM, classic scripts executed through
 // node:vm so top-level let/const are shared like in a browser) plus an optional background vm
@@ -99,24 +102,6 @@ function createMemoryStorage(seed) {
 
 function define(target, name, value) {
   Object.defineProperty(target, name, { value, configurable: true, writable: true });
-}
-
-// mulberry32: small, fast, good enough for test interleavings.
-export function seededRandom(seed) {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6D2B79F5) >>> 0;
-    let t = a;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-function hashString(str) {
-  let h = 2166136261;
-  for (let i = 0; i < str.length; i += 1) h = Math.imul(h ^ str.charCodeAt(i), 16777619);
-  return h >>> 0;
 }
 
 function fillRandom(view, rng) {
@@ -243,7 +228,11 @@ export function createWorld({
     window.cancelAnimationFrame = (id) => window.clearTimeout(id);
   }
 
-  async function openPage({ scripts = 'newtab', incognito = false, seedLocalStorage = {} } = {}) {
+  // beforeScripts(window, id): called once the page's APIs are installed, before its first script
+  // runs (e.g. to observe chrome.runtime ports from the very first connect).
+  async function openPage({
+    scripts = 'newtab', incognito = false, seedLocalStorage = {}, beforeScripts = null,
+  } = {}) {
     const id = `page-${++pageSeq}`;
     const scriptList = scripts === 'newtab' ? readNewtabScripts() : [...scripts];
     const consoleLog = [];
@@ -307,6 +296,7 @@ export function createWorld({
       window.dispatchEvent(ev);
     };
 
+    if (beforeScripts) beforeScripts(window, id);
     for (const name of scriptList) {
       const file = path.join(ROOT, name);
       try {

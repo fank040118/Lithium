@@ -5,6 +5,18 @@ import { fileURLToPath } from 'node:url';
 import { loadAppModule } from './helpers/loadAppModule.js';
 import { installAppDomFixture } from './helpers/appDomFixture.js';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
+import { seedStoreRecords } from './helpers/seedStoreRecords.js';
+
+// Stage 2 Task 11: the write entries commit through the store and the page follows the store's
+// data event (D9). bootApp() seeds a lithium_data record, loads, and subscribes the page like init().
+async function bootApp(fields = {}) {
+  const cs = createMockChromeStorage(seedStoreRecords(fields));
+  globalThis.chrome = { storage: { local: cs.storage.local } };
+  const loaded = loadAppModule();
+  await loaded.loadAll();
+  globalThis.LithiumStore.subscribe(loaded.handleStoreEvent);
+  return { cs, app: loaded, stored: () => cs._data.lithium_data.fields };
+}
 
 // Batch 3, Task 2: engine dropdown + wallpaper apply + toast/signin notice —
 // 9 functions layered on top of Task 1's fixture/setup. Functions that write
@@ -75,7 +87,7 @@ describe('app.js render/dom-light layer', () => {
       app.hideContextMenu();
       expect(menu.classList.contains('hidden')).toBe(true);
     });
-    // contextTarget is a private closure variable with no public getter;
+    // contextTargetId is a private closure variable with no public getter;
     // only the DOM side effect is verifiable from this test file.
   });
 
@@ -368,73 +380,70 @@ describe('app.js render/dom-light layer', () => {
   });
 
   describe('selectEngine', () => {
-    let cs;
+    let booted;
 
     beforeEach(async () => {
-      cs = createMockChromeStorage({});
-      globalThis.chrome = { storage: { local: cs.storage.local } };
-      app = loadAppModule(); // re-load AFTER mock is attached (Global Constraint 7)
-      await app.loadAll(); // the store accepts writes only after a load (stage 1 Task 4)
+      booted = await bootApp();
+      app = booted.app;
     });
 
     afterEach(() => {
       delete globalThis.chrome;
     });
 
-    it('sets #engine-name to the matched engine name, persists via saveEngines, and hides the dropdown', () => {
+    it('commits the selection, hides the dropdown, and #engine-name follows the store', async () => {
       const dd = document.getElementById('engine-dropdown');
       dd.classList.remove('hidden'); // simulate an already-open dropdown, to observe hideEngineDropdown's effect
 
-      app.selectEngine('bing');
+      const pending = app.selectEngine('bing');
+      expect(dd.classList.contains('hidden')).toBe(true);
+      expect((await pending).status).toBe('ok');
 
       expect(document.getElementById('engine-name').textContent).toBe('Bing');
-      expect(cs._data.startpage_selected_engine).toBe('bing');
-      expect(dd.classList.contains('hidden')).toBe(true);
+      expect(booted.stored().selected_engine).toBe('bing');
     });
 
-    it('falls back to "Google" for an id that matches no known engine', () => {
-      app.selectEngine('does-not-exist');
+    it('an id that matches no known engine (deleted on another page) is not saved and says so', async () => {
+      const toastSpy = vi.spyOn(globalThis, 'showToast').mockImplementation(() => {});
+
+      expect(await app.selectEngine('does-not-exist')).toMatchObject({ status: 'aborted', reason: 'target-missing' });
 
       expect(document.getElementById('engine-name').textContent).toBe('Google');
-      expect(cs._data.startpage_selected_engine).toBe('does-not-exist');
+      expect(booted.stored().selected_engine).toBe('google');
+      expect(toastSpy).toHaveBeenCalledWith(globalThis.t('store.toast.targetMissing'), 'error');
     });
   });
 
   describe('deleteEngine', () => {
-    it('removes the engine from customEngines, persists via saveEngines, and re-renders the list without its delete button', async () => {
-      const cs = createMockChromeStorage({
-        startpage_engines: [
+    it('commits the removal and re-renders the open list without its delete button', async () => {
+      const { app: localApp, stored } = await bootApp({
+        engines: [
           { id: 'x', name: 'X', url: 'https://x.example/?q=%s' },
           { id: 'y', name: 'Y', url: 'https://y.example/?q=%s' },
         ],
-        startpage_selected_engine: 'y',
+        selected_engine: 'y',
       });
-      globalThis.chrome = { storage: { local: cs.storage.local } };
-      const localApp = loadAppModule();
-      await localApp.loadAll();
+      document.getElementById('engine-dropdown').classList.remove('hidden'); // the list is open
 
-      localApp.deleteEngine('x');
+      await localApp.deleteEngine('x');
 
-      expect(cs._data.startpage_engines).toEqual([{ id: 'y', name: 'Y', url: 'https://y.example/?q=%s' }]);
+      expect(stored().engines).toEqual([{ id: 'y', name: 'Y', url: 'https://y.example/?q=%s' }]);
       const list = document.getElementById('engine-list');
       expect(list.querySelector('[data-engine-id="x"]')).toBeNull();
       expect(list.querySelector('[data-action="delete-engine"][data-engine-id="y"]')).not.toBeNull();
     });
 
     it('falls back the selection to the first engine and updates #engine-name when the deleted engine was selected', async () => {
-      const cs = createMockChromeStorage({
-        startpage_engines: [{ id: 'x', name: 'X', url: 'https://x.example/?q=%s' }],
-        startpage_selected_engine: 'x',
+      const { app: localApp, stored } = await bootApp({
+        engines: [{ id: 'x', name: 'X', url: 'https://x.example/?q=%s' }],
+        selected_engine: 'x',
       });
-      globalThis.chrome = { storage: { local: cs.storage.local } };
-      const localApp = loadAppModule();
-      await localApp.loadAll();
 
-      localApp.deleteEngine('x');
+      await localApp.deleteEngine('x');
 
-      // getAllEngines() = [...DEFAULT_ENGINES, ...customEngines] -> defaults always precede
-      // customs, so once the last custom engine is gone the fallback is DEFAULT_ENGINES[0].
-      expect(cs._data.startpage_selected_engine).toBe('google');
+      // [...DEFAULT_ENGINES, ...engines] -> defaults always precede customs, so once the last
+      // custom engine is gone the fallback is DEFAULT_ENGINES[0] (LithiumMutations.deleteEngine).
+      expect(stored().selected_engine).toBe('google');
       expect(document.getElementById('engine-name').textContent).toBe('Google');
     });
   });
@@ -444,11 +453,10 @@ describe('app.js render/dom-light layer', () => {
     let nameInput;
     let urlInput;
 
+    let stored;
+
     beforeEach(async () => {
-      cs = createMockChromeStorage({});
-      globalThis.chrome = { storage: { local: cs.storage.local } };
-      app = loadAppModule(); // re-load AFTER mock is attached (Global Constraint 7)
-      await app.loadAll(); // the store accepts writes only after a load (stage 1 Task 4)
+      ({ cs, app, stored } = await bootApp());
       nameInput = document.getElementById('new-engine-name');
       urlInput = document.getElementById('new-engine-url');
     });
@@ -466,7 +474,7 @@ describe('app.js render/dom-light layer', () => {
       expect(nameInput.classList.contains('is-invalid')).toBe(true);
       expect(nameInput.style.borderColor).toBe('');
       expect(document.activeElement).toBe(nameInput);
-      expect(cs._data.startpage_engines).toBeUndefined();
+      expect(stored().engines).toEqual([]);
     });
 
     it('rejects an empty url: red border + focus on the url input, nothing persisted', () => {
@@ -478,7 +486,7 @@ describe('app.js render/dom-light layer', () => {
       expect(urlInput.classList.contains('is-invalid')).toBe(true);
       expect(urlInput.style.borderColor).toBe('');
       expect(document.activeElement).toBe(urlInput);
-      expect(cs._data.startpage_engines).toBeUndefined();
+      expect(stored().engines).toEqual([]);
     });
 
     it('rejects a url without "%s": red border + focus on the url input, nothing persisted', () => {
@@ -490,10 +498,10 @@ describe('app.js render/dom-light layer', () => {
       expect(urlInput.classList.contains('is-invalid')).toBe(true);
       expect(urlInput.style.borderColor).toBe('');
       expect(document.activeElement).toBe(urlInput);
-      expect(cs._data.startpage_engines).toBeUndefined();
+      expect(stored().engines).toEqual([]);
     });
 
-    it('marks only the offending input, and a later attempt clears the previous marks (class, not inline style)', () => {
+    it('marks only the offending input, and a later attempt clears the previous marks (class, not inline style)', async () => {
       nameInput.value = '';
       urlInput.value = 'https://x.example/?q=%s';
       app.addEngine();
@@ -507,23 +515,24 @@ describe('app.js render/dom-light layer', () => {
       expect(urlInput.classList.contains('is-invalid')).toBe(true);
 
       urlInput.value = 'https://x.example/?q=%s';
-      app.addEngine();
+      await app.addEngine(); // valid: its commit is awaited so it cannot land in the next test's storage
       expect(nameInput.classList.contains('is-invalid')).toBe(false);
       expect(urlInput.classList.contains('is-invalid')).toBe(false);
       expect(nameInput.style.borderColor).toBe('');
       expect(urlInput.style.borderColor).toBe('');
     });
 
-    it('adds a valid engine: persists, re-renders the list, clears the inputs, and hides the form', () => {
+    it('adds a valid engine: commits, re-renders the open list, clears the inputs, and hides the form', async () => {
       const form = document.getElementById('add-engine-form');
       form.classList.remove('hidden'); // simulate the form being open
+      document.getElementById('engine-dropdown').classList.remove('hidden'); // the list is open
       nameInput.value = 'My Engine';
       urlInput.value = 'https://x.example/?q=%s';
 
-      app.addEngine();
+      expect((await app.addEngine()).status).toBe('ok');
 
-      expect(cs._data.startpage_engines).toHaveLength(1);
-      expect(cs._data.startpage_engines[0]).toMatchObject({ name: 'My Engine', url: 'https://x.example/?q=%s' });
+      expect(stored().engines).toHaveLength(1);
+      expect(stored().engines[0]).toMatchObject({ name: 'My Engine', url: 'https://x.example/?q=%s' });
       const list = document.getElementById('engine-list');
       expect(list.textContent).toContain('My Engine');
       expect(nameInput.value).toBe('');
@@ -687,8 +696,8 @@ describe('app.js render/dom-light layer', () => {
   });
 
   // Batch 3, Task 3: clock settings + edit modal type toggle — 9 functions.
-  // updateClock/saveClockSettings write through chrome.storage (via
-  // saveClocks/loadAll), so per Global Constraint 8 those describes attach
+  // updateClock/saveClockSettings read and commit through the store (over
+  // chrome.storage), so per Global Constraint 8 those describes attach
   // createMockChromeStorage to globalThis.chrome BEFORE loadAppModule()
   // re-evaluates app.js, then re-load a local `app` inside their own
   // beforeEach/tests (mirroring the selectEngine/addEngine pattern above).
@@ -841,11 +850,8 @@ describe('app.js render/dom-light layer', () => {
   });
 
   describe('saveClockSettings', () => {
-    it('rebuilds clocks from #clock-list selects, persists via saveClocks, hides the overlay, and refreshes #clocks-wrap', async () => {
-      const cs = createMockChromeStorage({});
-      globalThis.chrome = { storage: { local: cs.storage.local } };
-      const localApp = loadAppModule();
-      await localApp.loadAll();
+    it('rebuilds clocks from #clock-list selects, commits them, hides the overlay, and refreshes #clocks-wrap', async () => {
+      const { app: localApp, stored } = await bootApp();
       localApp.showClockSettings();
 
       // renderClockSettings' real <select> (grouped optgroups) is complex to
@@ -854,9 +860,9 @@ describe('app.js render/dom-light layer', () => {
       const list = document.getElementById('clock-list');
       list.innerHTML = '<select class="clock-tz-select"><option value="Asia/Tokyo" data-key="tokyo" selected></option></select>';
 
-      localApp.saveClockSettings();
+      await localApp.saveClockSettings();
 
-      expect(cs._data.startpage_clocks).toEqual([
+      expect(stored().clocks).toEqual([
         { id: expect.any(String), tz: 'Asia/Tokyo', key: 'tokyo' },
       ]);
       expect(document.getElementById('clock-overlay').classList.contains('hidden')).toBe(true);
@@ -1356,7 +1362,8 @@ describe('app.js render/dom-light layer', () => {
 
   // Batch 3, Task 5 (final task of this batch): delete confirm + form save +
   // context menu — 4 functions. confirmDelete/handleSaveItem write through
-  // chrome.storage (via saveItems), so per Global Constraint 7 those
+  // chrome.storage (per-id commits; the grid is re-rendered by the store's data
+  // event, so those tests subscribe handleStoreEvent like init()). Per Global Constraint 7 those
   // describes attach createMockChromeStorage to globalThis.chrome BEFORE
   // loadAppModule() re-evaluates app.js. showContextMenu/handleContextAction
   // need a synchronous requestAnimationFrame stub (showContextMenu's
@@ -1376,20 +1383,23 @@ describe('app.js render/dom-light layer', () => {
   //    `currentFolderId || ...` can never be the reason for the early return
   //    here.
   describe('confirmDelete', () => {
-    it('removes the target item from `items`, persists via saveItems, hides the delete overlay, and re-renders', async () => {
+    it('removes the target item from `items`, persists by id, hides the delete overlay, and re-renders', async () => {
       const cs = createMockChromeStorage({
         startpage_items: [{ id: 'a', type: 'link', name: 'A', url: 'https://a', size: '1x1' }],
       });
       globalThis.chrome = { storage: { local: cs.storage.local } };
       const localApp = loadAppModule();
       await localApp.loadAll();
+      globalThis.LithiumStore.subscribe(localApp.handleStoreEvent);
+      localApp.render();
+      expect(document.getElementById('grid-container').querySelector('[data-id="a"]')).not.toBeNull();
       localApp.openDeleteConfirm('a');
       const overlay = document.getElementById('delete-overlay');
       expect(overlay.classList.contains('hidden')).toBe(false);
 
       localApp.confirmDelete();
 
-      expect(cs._data.startpage_items).toEqual([]);
+      await vi.waitFor(() => expect(cs._data.lithium_data.fields.items).toEqual([]));
       expect(overlay.classList.contains('hidden')).toBe(true); // real hideDeleteConfirm() call
       // real render() call: the deleted item's grid-item-wrap is gone
       expect(document.getElementById('grid-container').querySelector('[data-id="a"]')).toBeNull();
@@ -1404,23 +1414,24 @@ describe('app.js render/dom-light layer', () => {
       expect(overlay.classList.contains('hidden')).toBe(true);
     });
 
-    it('fire-and-forget prunes orphans via window.iconCache.pruneOrphans(items) once the microtask queue flushes', async () => {
+    it('prunes orphans via window.iconCache.pruneOrphans(items) once the delete has landed', async () => {
       const cs = createMockChromeStorage({
         startpage_items: [{ id: 'a', type: 'link', name: 'A', url: 'https://a', size: '1x1' }],
       });
       globalThis.chrome = { storage: { local: cs.storage.local } };
       const localApp = loadAppModule();
       await localApp.loadAll();
+      globalThis.LithiumStore.subscribe(localApp.handleStoreEvent);
       localApp.openDeleteConfirm('a');
       const pruneOrphans = vi.fn().mockResolvedValue();
       window.iconCache = { pruneOrphans };
 
-      localApp.confirmDelete();
-      await Promise.resolve();
+      const result = await localApp.confirmDelete();
 
+      expect(result.status).toBe('ok');
+      expect(cs._data.lithium_data.fields.items).toEqual([]); // the commit has landed
       expect(pruneOrphans).toHaveBeenCalledTimes(1);
-      // 'a' was already spliced out of the closure's `items` array by the
-      // time the fire-and-forget .then() callback runs.
+      // The store's data event re-assigned the mirror before the commit resolved: 'a' is gone.
       expect(pruneOrphans).toHaveBeenCalledWith([]);
     });
 
@@ -1434,7 +1445,7 @@ describe('app.js render/dom-light layer', () => {
       localApp.openDeleteConfirm('a');
 
       expect(() => localApp.confirmDelete()).not.toThrow();
-      await Promise.resolve();
+      await vi.waitFor(() => expect(cs._data.lithium_data.fields.items).toEqual([])); // the commit has landed
     });
   });
 
@@ -1445,11 +1456,12 @@ describe('app.js render/dom-light layer', () => {
       delete globalThis.render;
     });
 
-    it('adds a new top-level link item, persists via saveItems, hides the modal, and re-renders (currentFolderId is always null here, so only the top-level-add path is reachable — Known Limitation)', async () => {
+    it('adds a new top-level link item, persists it by id, hides the modal, and re-renders (currentFolderId is always null here, so only the top-level-add path is reachable — Known Limitation)', async () => {
       const cs = createMockChromeStorage({ startpage_items: [] });
       globalThis.chrome = { storage: { local: cs.storage.local } };
       const localApp = loadAppModule();
       await localApp.loadAll();
+      globalThis.LithiumStore.subscribe(localApp.handleStoreEvent);
       localApp.showEditModal(null, false); // getCurrentType() -> 'link' (fixture default active type-btn)
       document.getElementById('edit-name').value = 'X';
       document.getElementById('edit-url').value = 'https://x.com';
@@ -1458,8 +1470,8 @@ describe('app.js render/dom-light layer', () => {
       localApp.handleSaveItem(e);
 
       expect(e.preventDefault).toHaveBeenCalledTimes(1);
-      expect(cs._data.startpage_items).toHaveLength(1);
-      expect(cs._data.startpage_items[0]).toMatchObject({ type: 'link', name: 'X', url: 'https://x.com', icon: '', size: '1x1' });
+      await vi.waitFor(() => expect(cs._data.lithium_data.fields.items).toHaveLength(1));
+      await vi.waitFor(() => expect(cs._data.lithium_data.fields.items[0]).toMatchObject({ type: 'link', name: 'X', url: 'https://x.com', icon: '', size: '1x1' }));
       expect(document.getElementById('edit-overlay').classList.contains('hidden')).toBe(true); // real hideEditModal() call
       const gridContainer = document.getElementById('grid-container');
       const nonAddWraps = Array.from(gridContainer.querySelectorAll('.grid-item-wrap')).filter((el) => !el.classList.contains('add-wrap'));
@@ -1501,7 +1513,7 @@ describe('app.js render/dom-light layer', () => {
       await localApp.loadAll();
       // showEditModal's `item` argument only needs to be shaped like the
       // real item (matched by id, not by reference) to drive
-      // editingItem/pendingIcon.
+      // editingItemId/editingShown/pendingIcon.
       localApp.showEditModal({ id: 'e1', type: 'link', name: 'Old', url: 'https://old.com', icon: 'data:existing' }, false);
       document.getElementById('edit-name').value = 'New';
       document.getElementById('edit-url').value = 'https://new.com';
@@ -1509,13 +1521,13 @@ describe('app.js render/dom-light layer', () => {
 
       localApp.handleSaveItem(e);
 
-      expect(cs._data.startpage_items).toHaveLength(1); // no new item added
-      expect(cs._data.startpage_items[0]).toMatchObject({
+      await vi.waitFor(() => expect(cs._data.lithium_data.fields.items[0]).toMatchObject({
         id: 'e1', name: 'New', url: 'https://new.com', icon: 'data:existing',
-      });
+      }));
+      expect(cs._data.lithium_data.fields.items).toHaveLength(1); // no new item added
     });
 
-    it('fetches the favicon via window.iconCache.ensureIconForUrl for a new icon-less link, then fire-and-forget re-renders a second time once it resolves', async () => {
+    it('fetches the favicon via window.iconCache.ensureIconForUrl for a new icon-less link, then fire-and-forget re-renders once it resolves', async () => {
       const cs = createMockChromeStorage({});
       globalThis.chrome = { storage: { local: cs.storage.local } };
       const localApp = loadAppModule();
@@ -1524,9 +1536,9 @@ describe('app.js render/dom-light layer', () => {
       document.getElementById('edit-name').value = 'Y';
       document.getElementById('edit-url').value = 'https://y.com';
       // Intercept every unqualified render() call (the classic-script
-      // globalThis trick) so the synchronous call and the later
-      // fire-and-forget call can be told apart by count, since the DOM's
-      // final state looks identical either way.
+      // globalThis trick) so the fire-and-forget call can be counted, since
+      // the DOM's final state looks identical either way. The entry itself
+      // does not render (the store's data event does; not subscribed here).
       const renderSpy = vi.fn();
       globalThis.render = renderSpy;
       const ensureIconForUrl = vi.fn().mockResolvedValue('data:image/png;base64,ZZZ');
@@ -1535,7 +1547,7 @@ describe('app.js render/dom-light layer', () => {
 
       localApp.handleSaveItem(e);
 
-      expect(renderSpy).toHaveBeenCalledTimes(1); // the synchronous call
+      expect(renderSpy).not.toHaveBeenCalled(); // no synchronous render: the data event renders
       // ensureIconForUrl is only invoked inside the fire-and-forget
       // .then(async () => ...) callback, so it has not run yet synchronously.
       expect(ensureIconForUrl).not.toHaveBeenCalled();
@@ -1545,7 +1557,8 @@ describe('app.js render/dom-light layer', () => {
       await Promise.resolve();
 
       expect(ensureIconForUrl).toHaveBeenCalledWith('https://y.com', { force: false });
-      expect(renderSpy).toHaveBeenCalledTimes(2); // the fire-and-forget async call after dataURL resolves
+      expect(renderSpy).toHaveBeenCalledTimes(1); // the fire-and-forget async call after dataURL resolves
+      await vi.waitFor(() => expect(cs._data.lithium_data.fields.items.map((i) => i.name)).toContain('Y')); // commits landed
     });
 
     it('does not throw when window.iconCache is undefined (no favicon fetch attempted)', async () => {
@@ -1559,6 +1572,7 @@ describe('app.js render/dom-light layer', () => {
       const e = { preventDefault: vi.fn() };
 
       expect(() => localApp.handleSaveItem(e)).not.toThrow();
+      await vi.waitFor(() => expect(cs._data.lithium_data.fields.items.map((i) => i.name)).toContain('Z')); // the commit has landed
     });
   });
 
@@ -1716,7 +1730,7 @@ describe('app.js render/dom-light layer', () => {
       delete globalThis.animateGridFlip;
     });
 
-    it('updates the item size to 2x2, drives the intercepted B-group functions (captureGridPositions/animateGridFlip), and persists via saveItems', async () => {
+    it('updates the item size to 2x2 by id, drives the intercepted B-group functions (captureGridPositions/animateGridFlip), and persists it', async () => {
       const cs = createMockChromeStorage({
         startpage_items: [{ id: 'ct1', type: 'link', name: 'CT', url: 'https://ct.com', size: '1x1' }],
       });
@@ -1730,19 +1744,19 @@ describe('app.js render/dom-light layer', () => {
       await localApp.loadAll();
       localApp.render();
       const card = document.querySelector('.grid-item-wrap[data-id="ct1"] .grid-item-card');
-      // contextTarget has no independent setter; it can only be set by a
+      // contextTargetId has no independent setter; it can only be set by a
       // real showContextMenu() call on a real grid-item-card.
       localApp.showContextMenu({ preventDefault: vi.fn(), target: card, clientX: 0, clientY: 0 });
 
       localApp.handleContextAction('size-2x2');
 
-      expect(cs._data.startpage_items[0]).toMatchObject({ id: 'ct1', size: '2x2' });
+      await vi.waitFor(() => expect(cs._data.lithium_data.fields.items[0]).toMatchObject({ id: 'ct1', size: '2x2' }));
       expect(globalThis.captureGridPositions).toHaveBeenCalledTimes(1);
       expect(globalThis.animateGridFlip).toHaveBeenCalledTimes(1);
       expect(globalThis.animateGridFlip).toHaveBeenCalledWith([]);
     });
 
-    it('returns early (no size change, B-group functions untouched) when action is size-* but contextTarget was never set via showContextMenu', () => {
+    it('returns early (no size change, B-group functions untouched) when action is size-* but contextTargetId was never set via showContextMenu', () => {
       globalThis.captureGridPositions = vi.fn().mockReturnValue([]);
       globalThis.animateGridFlip = vi.fn();
 
@@ -1765,9 +1779,12 @@ describe('app.js render/dom-light layer', () => {
       globalThis.captureGridPositions = vi.fn().mockReturnValue([]);
       globalThis.animateGridFlip = vi.fn();
 
+      const setSpy = vi.spyOn(cs.storage.local, 'set');
       localApp.handleContextAction('size-bogus');
+      for (let i = 0; i < 20; i += 1) await new Promise((r) => setTimeout(r, 0)); // a commit would land by now
 
-      expect(cs._data.startpage_items[0].size).toBe('1x1'); // unchanged: saveItems() never reached
+      expect(setSpy).not.toHaveBeenCalled(); // no commit was made
+      expect(cs._data.lithium_data.fields.items[0].size).toBe('1x1');
       expect(globalThis.captureGridPositions).not.toHaveBeenCalled();
     });
 
@@ -1840,10 +1857,8 @@ describe('app.js render/dom-light layer', () => {
       await localApp.loadAll();
 
       localApp.handleContextAction('remove-wallpaper');
-      await Promise.resolve();
-      await Promise.resolve();
-
-      expect(cs._data.startpage_wallpaper).toBeUndefined();
+      // The removal goes through the store's data lock (stage 2 Task 8): a grant takes a macrotask.
+      await vi.waitFor(() => expect(cs._data.startpage_wallpaper).toBeUndefined());
     });
 
     it('opens clock settings (real showClockSettings call) for the "clock-settings" action', () => {

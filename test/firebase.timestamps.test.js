@@ -1,43 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
-
-describe('_normalizeTs', () => {
-  it('returns the number for a positive finite value', () => {
-    const fb = loadFirebaseModule();
-    expect(fb._normalizeTs(500)).toBe(500);
-  });
-
-  it('returns 0 for zero', () => {
-    const fb = loadFirebaseModule();
-    expect(fb._normalizeTs(0)).toBe(0);
-  });
-
-  it('returns 0 for a negative value', () => {
-    const fb = loadFirebaseModule();
-    expect(fb._normalizeTs(-1)).toBe(0);
-  });
-
-  it('returns 0 for NaN', () => {
-    const fb = loadFirebaseModule();
-    expect(fb._normalizeTs(NaN)).toBe(0);
-  });
-
-  it('returns 0 for Infinity', () => {
-    const fb = loadFirebaseModule();
-    expect(fb._normalizeTs(Infinity)).toBe(0);
-  });
-
-  it('coerces numeric strings', () => {
-    const fb = loadFirebaseModule();
-    expect(fb._normalizeTs('123')).toBe(123);
-  });
-
-  it('returns 0 for undefined', () => {
-    const fb = loadFirebaseModule();
-    expect(fb._normalizeTs(undefined)).toBe(0);
-  });
-});
+import { installGlobalsStore } from './helpers/globalsStore.js';
 
 describe('_rfc3339ToMs', () => {
   it('parses a full RFC3339 timestamp with nanosecond precision', () => {
@@ -74,60 +38,35 @@ describe('_rfc3339ToMs', () => {
 });
 
 describe('sync timestamp persistence', () => {
-  it('_setCloudBaseline then _loadCloudBaseline round-trips the raw updateTime and its ms', async () => {
+  // Stage 2 ruling F8: the baseline is read through the store's sync view (here the globals store
+  // double over the same mock storage, which maps the keys with the store's own LithiumMigrate).
+  it('_loadCloudBaseline reads the raw updateTime and its ms through the sync view', async () => {
     const raw = '2023-11-14T22:13:20.123456Z';
-    const writer = loadFirebaseModule();
-    const storage = createMockChromeStorage();
-    globalThis.chrome = storage;
-    await writer._setCloudBaseline(writer._knownBaseline(raw));
+    globalThis.chrome = createMockChromeStorage({ _fb_cloud_update_time: raw, _fb_cloud_sync_ts: Date.parse('2023-11-14T22:13:20.123Z') });
+    installGlobalsStore();
 
-    // A fresh module instance only sees what was persisted.
     const fb = loadFirebaseModule();
     const loaded = await fb._loadCloudBaseline();
 
     expect(loaded).toEqual({ kind: 'known', raw, ns: fb._parseUpdateTimeNs(raw) });
     expect(fb._getCloudBaseline().lastCloudTs).toBe(Date.parse('2023-11-14T22:13:20.123Z'));
   });
-});
 
-describe('sync rev state persistence', () => {
-  it('_loadRevState returns {editRev:0, syncedRev:0} when storage is empty', async () => {
-    const fb = loadFirebaseModule();
-    globalThis.chrome = createMockChromeStorage();
-    expect(await fb._loadRevState()).toEqual({ editRev: 0, syncedRev: 0 });
-  });
+  // Ruling F9: a ms-only (pre-1.0.5) baseline or a transit flagged baselineInvalid is Unknown in the
+  // store's view; firebase.js only reads the kind.
+  it.each([
+    ['a ms-only baseline', { _fb_cloud_sync_ts: 1600000000000 }],
+    ['a transit flagged baselineInvalid', {
+      _fb_cloud_update_time: '2023-11-14T22:13:20.123456Z', _fb_cloud_sync_ts: Date.parse('2023-11-14T22:13:20.123Z'),
+      lithium_sync_transit: { schema: 1, syncedCid: null, baselineInvalid: true },
+    }],
+  ])('%s loads as Unknown with no ms', async (_label, seed) => {
+    globalThis.chrome = createMockChromeStorage(seed);
+    installGlobalsStore();
 
-  it('migrates the legacy _fb_local_sync_ts into a dirty rev and removes the legacy key', async () => {
     const fb = loadFirebaseModule();
-    const storage = createMockChromeStorage({
-      _fb_local_sync_ts: 1700000000000,
-      _fb_cloud_sync_ts: 1600000000000,
-    });
-    globalThis.chrome = storage;
-    // Pre-1.0.5 state (ms key only) seeds _lastCloudTs for the legacy check.
-    await fb._loadCloudBaseline();
-    expect(await fb._loadRevState()).toEqual({ editRev: 1, syncedRev: 0 });
-    expect(storage._data).not.toHaveProperty('_fb_local_sync_ts');
-    expect(storage._data._fb_edit_rev).toBe(1);
-    expect(storage._data._fb_synced_rev).toBe(0);
-  });
 
-  it('migrates to a clean rev pair when the legacy local ts is not newer than the cloud ts', async () => {
-    const fb = loadFirebaseModule();
-    globalThis.chrome = createMockChromeStorage({
-      _fb_local_sync_ts: 1500000000000,
-      _fb_cloud_sync_ts: 1600000000000,
-    });
-    // Pre-1.0.5 state (ms key only) seeds _lastCloudTs for the legacy check.
-    await fb._loadCloudBaseline();
-    expect(await fb._loadRevState()).toEqual({ editRev: 0, syncedRev: 0 });
-  });
-
-  it('returns a clean rev pair without throwing when no storage API is available', async () => {
-    const fb = loadFirebaseModule();
-    globalThis.chrome = undefined;
-    globalThis.browser = undefined;
-    expect(await fb._loadRevState()).toEqual({ editRev: 0, syncedRev: 0 });
-    await expect(fb._saveRevState()).resolves.toBeUndefined();
+    expect(await fb._loadCloudBaseline()).toEqual({ kind: 'unknown' });
+    expect(fb._getCloudBaseline().lastCloudTs).toBe(0);
   });
 });

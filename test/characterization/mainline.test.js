@@ -19,7 +19,7 @@ describe('sync main chain (current behavior)', () => {
     page.run('setMainGridColumns(10, true)');
     await world.clock.flush();
     // The edit is stored at once but nothing is uploaded before the debounce elapsed.
-    expect(world.storage.dump().startpage_grid_columns).toBe(10);
+    expect(S.storedFields(world.storage.dump()).grid_columns).toBe(10);
     expect(S.requestsOf(world.cloud, 'PATCH')).toHaveLength(0);
 
     await world.clock.advance(S.DEBOUNCE_MS + 100);
@@ -29,8 +29,8 @@ describe('sync main chain (current behavior)', () => {
     expect(preconditionOf(patches[0].url)).toEqual({ updateTime: doc.updateTime });
     expect(world.cloud.getDoc(S.UID).fields.grid_columns).toBe(10);
     const stored = world.storage.dump();
-    expect(stored._fb_edit_rev).toBe(1);
-    expect(stored._fb_synced_rev).toBe(stored._fb_edit_rev);
+    // Stage 2 Task 13: synced is the uploaded record's cid (rev keys are migration-only, D20).
+    expect(stored.lithium_sync_transit.syncedCid).toBe(stored.lithium_data.cid);
     expect(stored._fb_cloud_update_time).toBe(world.cloud.getDoc(S.UID).updateTime);
     expect(stored._fb_cloud_update_time).not.toBe(doc.updateTime);
     expect(page.errors).toEqual([]);
@@ -45,10 +45,10 @@ describe('sync main chain (current behavior)', () => {
     const page = await world.openPage();
 
     const stored = world.storage.dump();
-    expect(stored.startpage_items).toEqual(S.CLOUD_ITEMS);
+    expect(S.storedFields(stored).items).toEqual(S.CLOUD_ITEMS);
     expect(S.gridNames(page)).toEqual(['CloudBeta', 'CloudGamma']);
     expect(stored._fb_cloud_update_time).toBe(doc.updateTime);
-    expect(stored._fb_synced_rev).toBe(stored._fb_edit_rev);
+    expect(stored.lithium_sync_transit.syncedCid).toBe(stored.lithium_data.cid);
     expect(S.requestOps(world.cloud).filter(Boolean)).toEqual(['token', 'GET']);
     expect(page.run('fbGetSyncConflict()')).toBeNull();
     expect(page.errors).toEqual([]);
@@ -65,7 +65,7 @@ describe('sync main chain (current behavior)', () => {
 
     expect(S.requestOps(world.cloud).filter(Boolean)).toEqual(['token', 'GET']);
     expect(S.requestsOf(world.cloud, 'PATCH')).toHaveLength(0);
-    expect(world.storage.dump().startpage_items).toEqual(S.LOCAL_ITEMS);
+    expect(S.storedFields(world.storage.dump()).items).toEqual(S.LOCAL_ITEMS);
     expect(S.gridNames(page)).toEqual(['LocalAlpha']);
     expect(page.run('fbGetSyncConflict()')).toBeNull();
   });
@@ -81,9 +81,10 @@ describe('sync main chain (current behavior)', () => {
     expect(page.run('fbGetSyncConflict()')).not.toBeNull();
     expect(page.document.getElementById('sync-conflict-overlay').classList.contains('hidden')).toBe(false);
     const stored = world.storage.dump();
-    expect(stored.startpage_items).toEqual(S.LOCAL_ITEMS);
-    expect(stored._fb_edit_rev).toBe(2);
-    expect(stored._fb_synced_rev).toBe(1);
+    expect(S.storedFields(stored).items).toEqual(S.LOCAL_ITEMS);
+    // Still dirty: the migrated record is a dirty descendant of a synthetic synced cid.
+    expect(stored.lithium_sync_transit.syncedCid).not.toBe(stored.lithium_data.cid);
+    expect(page.run('_isDirty()')).toBe(true);
     expect(S.gridNames(page)).toEqual(['LocalAlpha']);
     // Automatic uploads are paused while the conflict is pending.
     expect(S.requestsOf(world.cloud, 'PATCH')).toHaveLength(0);
@@ -101,7 +102,7 @@ describe('sync main chain (current behavior)', () => {
     await S.signInThroughForm(world, page, 'user@example.com');
 
     const stored = world.storage.dump();
-    expect(stored.startpage_items).toEqual(S.CLOUD_ITEMS);
+    expect(S.storedFields(stored).items).toEqual(S.CLOUD_ITEMS);
     expect(S.gridNames(page)).toEqual(['CloudBeta', 'CloudGamma']);
     expect(stored._fb_cloud_update_time).toBe(doc.updateTime);
     expect(stored._fb_sync_baseline_uid).toBe(S.UID);

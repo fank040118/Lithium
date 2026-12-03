@@ -4,10 +4,9 @@ import { jsonResponse } from './helpers/mockFetch.js';
 import { setupSignedInFirebase as setupSignedInFirebaseBase, firestoreGetRoute, firestorePatchRoute } from './helpers/setupSignedInFirebase.js';
 import { canonLink } from './helpers/canonicalItems.js';
 
-// Spec §6.5: syncFromCloud must capture revAtApply in the same synchronous
-// block that assigns the in-memory state. An edit made while the landing is
-// awaiting storage writes must stay dirty and be re-uploaded, never be marked
-// clean by a late `_syncedRev = _editRev`.
+// Spec §6.5 (stage 2 Task 13, D16): an edit made while the landing or an
+// upload's bookkeeping is still awaiting storage has a new cid, so it stays
+// dirty against the synced cid the landing / upload wrote and is re-uploaded.
 
 const CLOUD_TS = '2024-06-02T00:00:00.000000000Z';
 const PATCH_TS = '2024-06-03T00:00:00.000000000Z';
@@ -15,8 +14,7 @@ const PATCH_TS = '2024-06-03T00:00:00.000000000Z';
 // Canonical fixtures (canonLink items, grid 8 on both sides): since stage 1 Task 5 firebase.js
 // lands through LithiumNormalize (spec §4.6), so a reshaped value would be re-uploaded.
 async function setupSignedInFirebase(fb, options) {
-  const result = await setupSignedInFirebaseBase(fb, options);
-  globalThis.mainGridColumns = 8;
+  const result = await setupSignedInFirebaseBase(fb, { gridColumns: 8, ...options });
   return result;
 }
 
@@ -39,21 +37,31 @@ function deferred() {
   return { promise, resolve };
 }
 
-// Suspend the first storage write that lands the cloud items. `reached`
-// resolves once the landing is parked inside that write; `release()` lets it
-// finish. Every other write passes straight through.
+// Suspend the landing after its data write: at its first storage read after the
+// write (the landing's bookkeeping re-read of the sync view, after replace()
+// assigned the cloud items). Since stage 2 Task 11 an edit cannot interleave
+// with the data write itself (both hold the data lock), so "an edit during the
+// landing" is one made while the landing's remaining awaits run. `reached`
+// resolves once the landing is parked there; `release()` lets it finish.
 function holdLandingWrite(storage) {
-  const realSet = storage.storage.local.set;
+  const local = storage.storage.local;
+  const realSet = local.set;
+  const realGet = local.get;
   const reached = deferred();
   const gate = deferred();
+  let landed = false;
   let held = false;
-  storage.storage.local.set = async (values) => {
-    if (!held && values && 'startpage_items' in values) {
+  local.set = async (values) => {
+    await realSet(values);
+    if (values && 'lithium_data' in values) landed = true;
+  };
+  local.get = async (keys) => {
+    if (landed && !held) {
       held = true;
       reached.resolve();
       await gate.promise;
     }
-    return realSet(values);
+    return realGet(keys);
   };
   return { reached: reached.promise, release: () => gate.resolve() };
 }
@@ -61,7 +69,7 @@ function holdLandingWrite(storage) {
 async function editDuringLanding(fb, hold) {
   await hold.reached;
   globalThis.items = [...globalThis.items, { id: 'edit-during-landing' }];
-  await fb.markLocalCloudDataChanged();
+  fb.scheduleSyncToCloud();
   hold.release();
 }
 
@@ -88,11 +96,10 @@ afterEach(() => {
   delete globalThis.applyMainGridColumns;
   delete globalThis.render;
   delete globalThis.getSelectedEngine;
-  delete globalThis.sanitizeItemsShape;
   document.body.innerHTML = '';
 });
 
-describe('syncFromCloud revAtApply capture', () => {
+describe('an edit during a landing keeps its own cid (D16)', () => {
   it("edit during a forced pull's landing stays dirty and is re-uploaded", async () => {
     vi.useFakeTimers();
     const fb = loadFirebaseModule();
@@ -129,7 +136,7 @@ describe('syncFromCloud revAtApply capture', () => {
     });
     // Build a pending conflict: dirty local state that differs from the cloud.
     globalThis.items = [{ id: 'local-only' }];
-    await fb.markLocalCloudDataChanged();
+    fb.scheduleSyncToCloud();
     vi.clearAllTimers();
     await fb.syncFromCloud();
     expect(fb.fbGetSyncConflict()).not.toBeNull();
@@ -151,9 +158,9 @@ describe('syncFromCloud revAtApply capture', () => {
 
   // The cloud item is sparse on purpose: LithiumNormalize reshapes it (changed, not lossy),
   // which triggers the canonical re-upload (stage 1 Task 5: no injected sanitizer any more).
-  describe('normalization resync bumps from revAtApply', () => {
+  describe('a normalization resync lands a dirty descendant (synthetic synced cid)', () => {
 
-    it('without an edit: synced = revAtApply, edit = revAtApply + 1', async () => {
+    it('without an edit: the landed record is dirty against its synthetic parent and re-uploaded', async () => {
       vi.useFakeTimers();
       const fb = loadFirebaseModule();
         const { patches, route } = patchRecorder();
@@ -163,19 +170,16 @@ describe('syncFromCloud revAtApply capture', () => {
           route,
         ],
       });
-      await fb._saveRevState();
-      const revAtApply = storage._data._fb_edit_rev;
-
       await expect(fb.syncFromCloud({ mode: 'forced' })).resolves.toBe(true);
 
-      expect(storage._data._fb_synced_rev).toBe(revAtApply);
-      expect(storage._data._fb_edit_rev).toBe(revAtApply + 1);
+      expect(storage._data.lithium_sync_transit.syncedCid).toBe(`synthetic:${globalThis.LithiumStore.snapshot().cid}`);
+      expect(fb._isDirty()).toBe(true);
       await vi.advanceTimersByTimeAsync(2000);
       expect(patches).toHaveLength(1);
       expect(patches[0].items).toEqual([canonLink('cloud')]);
     });
 
-    it('with an edit during landing: no extra bump, exactly one PATCH', async () => {
+    it('with an edit during landing: exactly one PATCH carrying both', async () => {
       vi.useFakeTimers();
       const fb = loadFirebaseModule();
         const { patches, route } = patchRecorder();
@@ -185,18 +189,13 @@ describe('syncFromCloud revAtApply capture', () => {
           route,
         ],
       });
-      await fb._saveRevState();
-      const revAtApply = storage._data._fb_edit_rev;
       const hold = holdLandingWrite(storage);
 
       const pull = fb.syncFromCloud({ mode: 'forced' });
       await editDuringLanding(fb, hold);
       await expect(pull).resolves.toBe(true);
 
-      // The edit already made the state dirty past revAtApply; the canonical
-      // re-upload rides on it instead of adding a second bump.
-      expect(storage._data._fb_synced_rev).toBe(revAtApply);
-      expect(storage._data._fb_edit_rev).toBe(revAtApply + 1);
+      // The edit has its own cid; the canonical re-upload rides on it.
       expect(fb._isDirty()).toBe(true);
 
       await vi.advanceTimersByTimeAsync(10000);
@@ -228,7 +227,7 @@ describe('syncFromCloud revAtApply capture', () => {
   });
 });
 
-describe('recovery pull (internal pull inside an upload task) revAtApply capture', () => {
+describe('recovery pull (internal pull inside an upload task): an edit during its landing', () => {
   it('edit during the recovery landing stays dirty and is re-uploaded', async () => {
     vi.useFakeTimers();
     const fb = loadFirebaseModule();
@@ -250,9 +249,6 @@ describe('recovery pull (internal pull inside an upload task) revAtApply capture
       ],
     });
     globalThis.items = [canonLink('local')];
-    storage._data._fb_edit_rev = 3;
-    storage._data._fb_synced_rev = 2;
-    await fb._loadRevState();
     const hold = holdLandingWrite(storage);
 
     const upload = fb.syncToCloud();

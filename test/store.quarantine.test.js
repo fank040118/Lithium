@@ -3,10 +3,12 @@ import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { loadStoreModule, unloadStoreModule } from './helpers/loadStoreModule.js';
 import { loadAppModule } from './helpers/loadAppModule.js';
 import { installAppDomFixture } from './helpers/appDomFixture.js';
+import { seedStoreRecords } from './helpers/seedStoreRecords.js';
 
-// Stage 1 Task 3: backup before quarantine, quarantine record + normalized keys in one
-// write, resolve('continue' | 'not-now'), recordCloudLossy (spec §4.3 lossy row, §6.7, D5a,
-// D12; overview P9, P11) and the temporary prompt UI in app.js.
+// Stage 1 Task 3: resolve('continue' | 'not-now'), backupCloudRaw (spec §6.7, D12; overview
+// P9, P11) and the temporary prompt UI in app.js. Quarantine creation by the load is covered by
+// store.load-v2.test.js; the cloud lossy landing (now part of replace) by
+// store.replace.test.js (stage 2 Task 11 retired both stage-1 groups here).
 
 const NOW = 1_800_000_000_000;
 const BACKUP_KEY = `lithium_backup_${NOW}`;
@@ -52,126 +54,6 @@ afterEach(() => {
   unloadStoreModule();
   localStorage.clear();
   vi.restoreAllMocks();
-});
-
-describe('lossy load: backup, then quarantine', () => {
-  it('lossy local data is backed up before the quarantine write', async () => {
-    boot(lossyData());
-    const original = JSON.parse(JSON.stringify(cs._data));
-    await store.load();
-    expect(calls[0]).toEqual(['set', [BACKUP_KEY]]);
-    expect(setSpy.mock.calls[0][0][BACKUP_KEY]).toEqual(original);
-    expect(cs._data[BACKUP_KEY]).toEqual(original);
-  });
-
-  it('quarantine record and normalized keys land in one set', async () => {
-    boot(lossyData());
-    const status = await store.load();
-    expect(calls).toHaveLength(2);
-    const [, keys] = calls[1];
-    expect(keys.sort()).toEqual(['lithium_quarantine', 'startpage_items'].sort());
-    expect(cs._data.lithium_quarantine).toEqual({
-      origin: 'local', droppedCount: 1, backupKey: BACKUP_KEY, consent: null, at: NOW,
-    });
-    expect(cs._data.startpage_items).toEqual([link()]);
-    expect(cs._data.startpage_grid_columns).toBe(9); // untouched field not rewritten
-    expect(status.quarantined).toBe(true);
-    expect(store.quarantine.get()).toEqual(cs._data.lithium_quarantine);
-    expect(store.snapshot().fields.items).toEqual([link()]);
-  });
-
-  it('emits a quarantine event on a lossy load', async () => {
-    boot(lossyData());
-    const events = [];
-    store.subscribe((e) => events.push(e.type));
-    await store.load();
-    expect(events).toEqual(['status', 'quarantine']);
-  });
-
-  it('a non-lossy load writes no backup and no quarantine', async () => {
-    boot({ startpage_items: [link()], startpage_grid_columns: '10' });
-    await store.load();
-    expect(Object.keys(cs._data).filter((k) => k.startsWith('lithium_'))).toEqual([]);
-    expect(store.quarantine.get()).toBeNull();
-  });
-
-  it('backup write failure leaves storage untouched and status read-failed', async () => {
-    boot(lossyData(), { failSet: () => true });
-    const before = JSON.parse(JSON.stringify(cs._data));
-    const status = await store.load();
-    expect(status).toEqual({ load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false });
-    expect(calls).toEqual([['set', [BACKUP_KEY]]]); // only the backup was attempted
-    expect(cs._data).toEqual(before);
-    expect(store.snapshot().fields).toBeNull();
-    expect(await store.saveFields({ grid_columns: 7 })).toBe('read-only');
-    expect(calls).toHaveLength(1);
-  });
-
-  it('quarantine write failure is read-only too: the raw keys stay intact, only the backup exists', async () => {
-    boot(lossyData(), { failSet: (obj) => 'lithium_quarantine' in obj });
-    const original = JSON.parse(JSON.stringify(cs._data));
-    const status = await store.load();
-    expect(status.load).toBe('read-failed');
-    expect(status.readOnly).toBe(true);
-    expect(cs._data.startpage_items).toEqual(original.startpage_items);
-    expect(cs._data).not.toHaveProperty('lithium_quarantine');
-    expect(cs._data[BACKUP_KEY]).toEqual(original);
-    expect(await store.saveFields({ grid_columns: 7 })).toBe('read-only');
-  });
-
-  it('a later saveFields only follows a backup that is already on disk', async () => {
-    boot(lossyData());
-    await store.load();
-    expect(await store.saveFields({ grid_columns: 7 })).toBe('ok');
-    const firstSaveWrite = calls.findIndex(([, keys], i) => i >= 2 && keys.includes('startpage_grid_columns'));
-    expect(firstSaveWrite).toBeGreaterThan(0);
-    expect(calls[0][1]).toEqual([BACKUP_KEY]);
-    expect(cs._data[BACKUP_KEY].startpage_items).toHaveLength(2); // the dropped item is still recoverable
-  });
-
-  it('a lossy load of a weather-city list moves the cities into items and empties the legacy key atomically', async () => {
-    const city = { name: 'Paris', lat: 48.85, lon: 2.35, tz: 'Europe/Paris', country: 'FR', admin1: '' };
-    boot({ startpage_items: [link()], startpage_weather_cities: [city, { name: 'Bad', lat: 'x', lon: 1 }] });
-    await store.load();
-    expect(calls[1][1]).toContain('startpage_weather_cities');
-    expect(calls[1][1]).toContain('lithium_quarantine');
-    expect(cs._data).not.toHaveProperty('startpage_weather_cities'); // removed after the set
-    expect(cs._data[BACKUP_KEY].startpage_weather_cities).toHaveLength(2);
-    expect(cs._data.startpage_items.map((i) => i.type)).toEqual(['link', 'weather']);
-  });
-
-  it('signed-out user still gets backup and quarantine', async () => {
-    boot(lossyData()); // no _fb_* keys at all
-    expect(cs._data).not.toHaveProperty('_fb_refresh');
-    await store.load();
-    expect(cs._data[BACKUP_KEY]).toBeDefined();
-    expect(store.status().quarantined).toBe(true);
-  });
-
-  it('a reload after quarantine is clean: no new backup, still quarantined until consent', async () => {
-    boot(lossyData());
-    await store.load();
-    const stored = JSON.parse(JSON.stringify(cs._data));
-    unloadStoreModule();
-    boot(stored);
-    const status = await store.load();
-    expect(calls).toEqual([]);
-    expect(status.quarantined).toBe(true);
-    expect(store.quarantine.get().backupKey).toBe(BACKUP_KEY);
-  });
-
-  it('a malformed quarantine record fails closed (still quarantined)', async () => {
-    boot({ startpage_items: [link()], lithium_quarantine: 'garbage' });
-    const status = await store.load();
-    expect(status.quarantined).toBe(true);
-    expect(store.quarantine.get().consent).toBeNull();
-  });
-
-  it('a record without consent object is quarantined, consent null is explicit', async () => {
-    boot({ startpage_items: [link()], lithium_quarantine: { origin: 'local', droppedCount: 2, backupKey: 'lithium_backup_1', at: 1 } });
-    await store.load();
-    expect(store.quarantine.get()).toEqual({ origin: 'local', droppedCount: 2, backupKey: 'lithium_backup_1', consent: null, at: 1 });
-  });
 });
 
 describe('quarantine.resolve', () => {
@@ -249,7 +131,7 @@ describe('quarantine.resolve', () => {
   it('a failed lossy write over a pending record leaves no quarantine view', async () => {
     const pending = { origin: 'local', droppedCount: 1, backupKey: 'lithium_backup_1', consent: null, at: 1 };
     boot({ ...lossyData(), lithium_backup_1: { startpage_items: [] }, lithium_quarantine: pending }, { failSet: () => true });
-    expect(await store.load()).toEqual({ load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false });
+    expect(await store.load()).toEqual({ load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false, pendingInit: null, canWrite: false });
     expect(store.quarantine.get()).toBeNull();
     expect(cs._data.lithium_quarantine).toEqual(pending);
   });
@@ -267,7 +149,7 @@ describe('quarantine.resolve', () => {
   });
 
   it('with nothing quarantined resolve is a no-op ok; an unknown choice throws', async () => {
-    boot({ startpage_items: [link()] });
+    boot(seedStoreRecords({ items: [link()] }));
     await store.load();
     expect(await store.quarantine.resolve('continue')).toBe('ok');
     expect(calls).toEqual([]);
@@ -275,76 +157,7 @@ describe('quarantine.resolve', () => {
   });
 });
 
-describe('quarantine.recordCloudLossy', () => {
-  it('backs up the cloud raw document, then records a cloud-origin quarantine', async () => {
-    boot({ startpage_items: [link()] });
-    await store.load();
-    const raw = { items: [link(), mystery()], format_version: 1 };
-    const events = [];
-    store.subscribe((e) => events.push(e.type));
-
-    expect(await store.quarantine.recordCloudLossy({ droppedCount: 2, raw })).toBe('ok');
-
-    expect(calls).toEqual([['set', [BACKUP_KEY]], ['set', ['lithium_quarantine']]]);
-    expect(cs._data[BACKUP_KEY]).toEqual(raw);
-    expect(cs._data.lithium_quarantine).toEqual({
-      origin: 'cloud', droppedCount: 2, backupKey: BACKUP_KEY, consent: null, at: NOW,
-    });
-    expect(store.status().quarantined).toBe(true);
-    expect(events).toEqual(['quarantine']);
-    // The consent for it hashes the cloud backup.
-    expect(await store.quarantine.resolve('continue')).toBe('ok');
-    expect(cs._data.lithium_quarantine.consent.rawHash)
-      .toBe(await sha256Hex(globalThis.LithiumNormalize.canonicalJson(raw)));
-  });
-
-  it('never reuses a backup key within the page', async () => {
-    boot({ startpage_items: [link()] });
-    await store.load();
-    await store.quarantine.recordCloudLossy({ droppedCount: 1, raw: { a: 1 } });
-    await store.quarantine.recordCloudLossy({ droppedCount: 1, raw: { a: 2 } });
-    expect(cs._data[BACKUP_KEY]).toEqual({ a: 1 });
-    expect(cs._data[`lithium_backup_${NOW + 1}`]).toEqual({ a: 2 });
-  });
-
-  it('a failed backup writes no quarantine record', async () => {
-    boot({ startpage_items: [link()] }, { failSet: () => true });
-    await store.load();
-    expect(await store.quarantine.recordCloudLossy({ droppedCount: 1, raw: {} })).toBe('write-failed');
-    expect(store.status().quarantined).toBe(false);
-    expect(cs._data).not.toHaveProperty('lithium_quarantine');
-  });
-
-  // Stage 1 Task 5: a cloud landing must not replace a pending local quarantine (its backup and
-  // the user's pending choice stay authoritative); the cloud raw is still backed up first.
-  it('keeps a pending local quarantine record and still backs up the cloud raw', async () => {
-    boot(lossyData());
-    await store.load();
-    const localRecord = cs._data.lithium_quarantine;
-    expect(localRecord).toMatchObject({ origin: 'local', consent: null });
-    calls.length = 0;
-    const raw = { items: [mystery({ id: 'y' })] };
-
-    expect(await store.quarantine.recordCloudLossy({ droppedCount: 1, raw })).toBe('ok');
-
-    expect(calls).toEqual([['set', [`lithium_backup_${NOW + 1}`]]]);
-    expect(cs._data[`lithium_backup_${NOW + 1}`]).toEqual(raw);
-    expect(cs._data.lithium_quarantine).toEqual(localRecord);
-    expect(store.quarantine.get()).toMatchObject({ origin: 'local', backupKey: BACKUP_KEY, consent: null });
-    expect(store.status().quarantined).toBe(true);
-  });
-
-  it('replaces a consented record with the new cloud quarantine', async () => {
-    boot(lossyData());
-    await store.load();
-    expect(await store.quarantine.resolve('continue')).toBe('ok');
-
-    expect(await store.quarantine.recordCloudLossy({ droppedCount: 3, raw: { a: 1 } })).toBe('ok');
-
-    expect(store.quarantine.get()).toMatchObject({ origin: 'cloud', droppedCount: 3, consent: null });
-    expect(store.status().quarantined).toBe(true);
-  });
-
+describe('quarantine.backupCloudRaw', () => {
   // Review I-1: the conflict path backs up a lossy cloud's raw without quarantining anything.
   it('backupCloudRaw writes only a backup and returns its key', async () => {
     boot({ startpage_items: [link()] });
@@ -359,17 +172,12 @@ describe('quarantine.recordCloudLossy', () => {
   });
 
   it('backupCloudRaw reports a failed write and a read-only store', async () => {
-    boot({ startpage_items: [link()] }, { failSet: () => true });
+    boot(seedStoreRecords({ items: [link()] }), { failSet: () => true });
     expect(await store.quarantine.backupCloudRaw({})).toEqual({ status: 'read-only' }); // not loaded yet
     await store.load();
     expect(await store.quarantine.backupCloudRaw({})).toEqual({ status: 'write-failed' });
   });
 
-  it('read-only store resolves read-only', async () => {
-    boot();
-    expect(await store.quarantine.recordCloudLossy({ droppedCount: 1, raw: {} })).toBe('read-only'); // not loaded yet
-    expect(calls).toEqual([]);
-  });
 });
 
 describe('quarantine prompt (app.js, temporary UI)', () => {
@@ -459,35 +267,27 @@ describe('quarantine prompt (app.js, temporary UI)', () => {
     expect(cs._data.lithium_quarantine.consent).not.toBeNull();
   });
 
-  // Stage 1 Task 5 (§6.7): consent lifts the sync pause, so the page schedules an upload.
-  it('continue schedules an upload through markSyncedDataChanged', async () => {
-    const mark = vi.fn(async () => {});
-    globalThis.markLocalCloudDataChanged = mark;
-    try {
-      bootApp(lossyData());
-      app.setupQuarantineUi();
-      await store.load();
-      expect(mark).not.toHaveBeenCalled();
-      document.getElementById('store-quarantine-continue').click();
-      await vi.waitFor(() => expect(mark).toHaveBeenCalledTimes(1));
-      expect(cs._data.lithium_quarantine.consent).not.toBeNull();
-    } finally {
-      delete globalThis.markLocalCloudDataChanged;
-    }
+  // §6.7: consent lifts the sync pause. Stage 2 Task 13 (review I9): firebase.js schedules the upload
+  // it was holding back from the store's quarantine event (test/firebase.cid-dirty.test.js), so the
+  // page only has to see that event with the quarantine lifted.
+  it('continue lifts the quarantine with a quarantine event', async () => {
+    bootApp(lossyData());
+    app.setupQuarantineUi();
+    await store.load();
+    const events = [];
+    store.subscribe((e) => events.push(e.type));
+    document.getElementById('store-quarantine-continue').click();
+    await vi.waitFor(() => expect(store.status().quarantined).toBe(false));
+    expect(events).toContain('quarantine');
+    expect(cs._data.lithium_quarantine.consent).not.toBeNull();
   });
 
-  it('not now schedules no upload', async () => {
-    const mark = vi.fn(async () => {});
-    globalThis.markLocalCloudDataChanged = mark;
-    try {
-      bootApp(lossyData());
-      app.setupQuarantineUi();
-      await store.load();
-      await app.handleQuarantineChoice('not-now');
-      expect(mark).not.toHaveBeenCalled();
-    } finally {
-      delete globalThis.markLocalCloudDataChanged;
-    }
+  it('not now keeps the quarantine (and the sync pause)', async () => {
+    bootApp(lossyData());
+    app.setupQuarantineUi();
+    await store.load();
+    await app.handleQuarantineChoice('not-now');
+    expect(store.status().quarantined).toBe(true);
   });
 
   it('a failed continue keeps the prompt and shows an error toast', async () => {

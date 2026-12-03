@@ -1,10 +1,14 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import * as S from './characterization/support.js';
 import { readNewtabScripts } from './helpers/world.js';
+import { seedStoreRecords } from './helpers/seedStoreRecords.js';
 
 // Stage 1 Task 4: app.js reads and writes through LithiumStore (spec §9 stage 1, §10.4, D11; overview
 // P10, user ruling Q14). Every test opens the full newtab page in a multi-page world, so app.js runs
 // against the real store.js, store-normalize.js and the shared chrome.storage double.
+// Stage 2 Task 11: the data is seeded as a lithium_data record (seedStoreRecords) and read back from
+// it; a read failure is a failed read of lithium_data; writes are commits under the data lock, awaited
+// with runSettled (the lock round trip runs on the world clock).
 
 const localWrites = (world) => world.storage.writes.filter((w) => w.area === 'local' && w.op !== 'get');
 // firebase.js initializes its own `_fb_*` bookkeeping keys on every page; these tests watch the data keys.
@@ -12,7 +16,6 @@ const keysWritten = (world) => localWrites(world).flatMap((w) => w.keys)
   .filter((k) => k.startsWith('startpage_') || k.startsWith('lithium_'));
 // Writes that touch data keys (firebase.js's own `_fb_*` writes are not the subject here).
 const dataWrites = (world) => localWrites(world).filter((w) => w.keys.some((k) => k.startsWith('startpage_') || k.startsWith('lithium_')));
-const editRev = (world) => world.storage.dump()._fb_edit_rev;
 const toastOf = (page) => page.document.getElementById('app-toast');
 const clockNames = (page) => [...page.document.querySelectorAll('#clocks-wrap .tz-label')].map((el) => el.textContent);
 
@@ -24,9 +27,24 @@ const FOLDER = {
   ],
 };
 
-function seededWorld(extra = {}) {
+const stored = (world) => S.storedFields(world.storage.dump());
+const fieldsOf = (items, extra = {}) => ({ ...S.docFields(items), ...extra });
+
+// `fields`: overrides of the synced fields; `extra`: other storage keys (prefs).
+function seededWorld(fields = {}, extra = {}) {
   const world = S.newWorld();
-  world.storage.seed({ ...S.localKeys([...S.LOCAL_ITEMS, FOLDER]), ...extra });
+  world.storage.seed({ ...seedStoreRecords(fieldsOf([...S.LOCAL_ITEMS, FOLDER], fields)), ...extra });
+  return world;
+}
+
+// lithium_data stays unreadable: a read-failed page retries its load on every local storage event
+// (stage 2 Task 9, spec §17 row 7), so a single injected failure would be recovered from at once.
+function readFailedWorld(extra = {}) {
+  const world = S.newWorld();
+  world.storage.seed({ ...seedStoreRecords(fieldsOf(S.LOCAL_ITEMS)), ...extra });
+  for (let i = 0; i < 50; i += 1) {
+    world.storage.failNext('get', new Error('storage read failed'), { keys: ['lithium_data'] });
+  }
   return world;
 }
 
@@ -35,9 +53,7 @@ describe('app.js on LithiumStore', () => {
 
   // §9 stage 1 / §4.3 read-failed: the page shows nothing instead of defaults and says so, persistently.
   it('read failure renders no default shortcuts and shows the read-failed notice', async () => {
-    const world = S.newWorld();
-    world.storage.seed(S.localKeys(S.LOCAL_ITEMS));
-    world.storage.failNext('get', new Error('storage read failed'), { keys: ['startpage_items'] });
+    const world = readFailedWorld();
     const page = await world.openPage();
 
     expect(page.run('LithiumStore.status().load')).toBe('read-failed');
@@ -55,7 +71,7 @@ describe('app.js on LithiumStore', () => {
     expect(hint.classList.contains('hidden')).toBe(false);
 
     expect(keysWritten(world)).toEqual([]);
-    expect(world.storage.dump().startpage_items).toEqual(S.LOCAL_ITEMS);
+    expect(stored(world).items).toEqual(S.LOCAL_ITEMS);
   });
 
   it('a healthy load shows no read-failed notice', async () => {
@@ -65,25 +81,21 @@ describe('app.js on LithiumStore', () => {
   });
 
   it('edits on a read-only page write nothing and toast once', async () => {
-    const world = S.newWorld();
-    world.storage.seed(S.localKeys(S.LOCAL_ITEMS));
-    world.storage.failNext('get', new Error('storage read failed'), { keys: ['startpage_items'] });
+    const world = readFailedWorld();
     const page = await world.openPage();
     const message = page.run("t('toast.syncStorageReadOnly')");
     expect(message).toBeTruthy();
-    const revBefore = editRev(world);
 
     page.run('setMainGridColumns(10, true)');
     await world.clock.advance(100);
     expect(toastOf(page).textContent).toBe(message);
     expect(toastOf(page).classList.contains('hidden')).toBe(false);
-    page.run('items.push({ id: "n1", type: "link", name: "New", url: "https://n.example/", size: "1x1" }); saveItems()');
+    page.run('runCommit(LithiumMutations.addItem({ id: "n1", type: "link", name: "New", url: "https://n.example/", size: "1x1" }))');
     await world.clock.advance(S.DEBOUNCE_MS * 3);
 
     expect(keysWritten(world)).toEqual([]);
-    expect(world.storage.dump().startpage_grid_columns).toBe(8);
-    // Nothing marked as a local change, so nothing to sync.
-    expect(editRev(world)).toBe(revBefore);
+    expect(stored(world).grid_columns).toBe(8);
+    // No new record, so nothing to sync.
     expect(S.requestsOf(world.cloud, 'PATCH')).toHaveLength(0);
 
     // Faded; the toast is shown once per page, a second blocked edit stays silent.
@@ -95,20 +107,24 @@ describe('app.js on LithiumStore', () => {
     expect(keysWritten(world)).toEqual([]);
   });
 
-  it('a failed write shows the write-failed toast and does not mark a sync change', async () => {
+  it('a failed write shows the write-failed toast and leaves the record as it was', async () => {
     const world = seededWorld();
     const page = await world.openPage();
-    const revBefore = editRev(world);
-    world.storage.failNext('set', new Error('quota'), { keys: ['startpage_items'] });
-    page.run('items.push({ id: "n1", type: "link", name: "New", url: "https://n.example/", size: "1x1" }); saveItems()');
+    const cidBefore = world.storage.dump().lithium_data.cid;
+    world.storage.failNext('set', new Error('quota'), { keys: ['lithium_data'] });
+    await S.runSettled(world, page, 'runCommit(LithiumMutations.addItem({ id: "n1", type: "link", name: "New", url: "https://n.example/", size: "1x1" }))');
     await world.clock.advance(100);
 
     expect(toastOf(page).textContent).toBe(page.run("t('store.toast.writeFailed')"));
     expect(toastOf(page).textContent).not.toBe('');
-    expect(editRev(world)).toBe(revBefore);
+    expect(world.storage.dump().lithium_data.cid).toBe(cidBefore);
+    // The page went back to what the store holds (D9): the unsaved item is gone.
+    expect(page.run('items.some((i) => i.id === "n1")')).toBe(false);
+    expect(S.gridNames(page)).not.toContain('New');
   });
 
-  // Review I4: the snapshot is deeply frozen but app.js mutates its globals in place.
+  // Review I4: the snapshot is deeply frozen; the mirror the page maps from it stays a plain copy, and
+  // the item edits (by id since stage 2 Task 12) land over it.
   it('rename, add and delete work on globals mapped from a frozen snapshot', async () => {
     const world = seededWorld();
     const page = await world.openPage();
@@ -116,21 +132,21 @@ describe('app.js on LithiumStore', () => {
     expect(page.run('Object.isFrozen(items) || Object.isFrozen(items[items.length - 1])')).toBe(false);
     expect(page.run('Object.isFrozen(items.find((i) => i.id === "f1").children)')).toBe(false);
 
-    // Rename in place, add to the folder (push), delete from the folder (splice), add and delete at top level.
-    page.run(`
-      const folder = findItem(items, 'f1');
-      folder.name = 'Renamed';
-      folder.children.push({ id: 'k3', type: 'link', name: 'Kid3', url: 'https://kid3.example/', size: '1x1' });
-      removeItem(items, 'k1');
-      items.push({ id: 'n1', type: 'link', name: 'New', url: 'https://n.example/', size: '1x1' });
-      removeItem(items, 'l1');
-    `);
-    await page.run('saveItems()');
+    // Rename, add to the folder, delete from the folder, add and delete at top level.
+    for (const code of [
+      "setItemFields('f1', { name: 'Renamed' })",
+      "addItem({ id: 'k3', type: 'link', name: 'Kid3', url: 'https://kid3.example/', size: '1x1' }, { parentId: 'f1' })",
+      "removeItemById('k1')",
+      "addItem({ id: 'n1', type: 'link', name: 'New', url: 'https://n.example/', size: '1x1' })",
+      "removeItemById('l1')",
+    ]) await S.runSettled(world, page, `runCommit(LithiumMutations.${code})`);
 
-    const stored = world.storage.dump().startpage_items;
-    expect(stored.map((i) => i.id)).toEqual(['f1', 'n1']);
-    expect(stored[0].name).toBe('Renamed');
-    expect(stored[0].children.map((c) => c.id)).toEqual(['k2', 'k3']);
+    const items = stored(world).items;
+    expect(items.map((i) => i.id)).toEqual(['f1', 'n1']);
+    expect(items[0].name).toBe('Renamed');
+    expect(items[0].children.map((c) => c.id)).toEqual(['k2', 'k3']);
+    // The mirror was re-assigned from the new (frozen) snapshot and is still editable.
+    expect(page.run('Object.isFrozen(items) || Object.isFrozen(items[0].children)')).toBe(false);
   });
 
   it('rename, add and delete through the page UI persist', async () => {
@@ -140,17 +156,18 @@ describe('app.js on LithiumStore', () => {
     page.run("showEditModal(findItem(items, 'l1'))");
     page.document.getElementById('edit-name').value = 'LocalRenamed';
     page.document.getElementById('edit-form').dispatchEvent(new page.document.defaultView.Event('submit', { cancelable: true }));
+    await world.clock.advance(200);
     page.run("openDeleteConfirm('k1'); confirmDelete()");
-    await world.clock.flush();
+    await world.clock.advance(200);
 
-    const stored = world.storage.dump().startpage_items;
-    expect(stored.find((i) => i.id === 'l1').name).toBe('LocalRenamed');
-    expect(stored.find((i) => i.id === 'f1').children.map((c) => c.id)).toEqual(['k2']);
+    const items = stored(world).items;
+    expect(items.find((i) => i.id === 'l1').name).toBe('LocalRenamed');
+    expect(items.find((i) => i.id === 'f1').children.map((c) => c.id)).toEqual(['k2']);
   });
 
   // Q14: an empty stored list shows the default clock but never writes it back.
   it('empty stored clocks display the default clock without writing it back', async () => {
-    const world = seededWorld({ startpage_clocks: [] });
+    const world = seededWorld({ clocks: [] });
     const page = await world.openPage();
 
     expect(page.run('clocks')).toEqual([]);
@@ -158,11 +175,11 @@ describe('app.js on LithiumStore', () => {
     expect(clockNames(page)[0]).toContain(page.run("t('city.beijing')"));
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     expect(keysWritten(world)).toEqual([]);
-    expect(world.storage.dump().startpage_clocks).toEqual([]);
+    expect(stored(world).clocks).toEqual([]);
   });
 
   it('clock panel opened over an empty clock list starts from the default clock and saves only on submit', async () => {
-    const world = seededWorld({ startpage_clocks: [] });
+    const world = seededWorld({ clocks: [] });
     const page = await world.openPage();
 
     page.run('showClockSettings()');
@@ -175,41 +192,47 @@ describe('app.js on LithiumStore', () => {
 
     page.run('showClockSettings()');
     page.document.getElementById('clock-settings-form').dispatchEvent(new page.document.defaultView.Event('submit', { cancelable: true }));
-    await world.clock.flush();
-    const stored = world.storage.dump().startpage_clocks;
-    expect(stored).toHaveLength(1);
-    expect(stored[0]).toMatchObject({ tz: 'Asia/Shanghai', key: 'beijing' });
+    await world.clock.advance(200);
+    const clocks = stored(world).clocks;
+    expect(clocks).toHaveLength(1);
+    expect(clocks[0]).toMatchObject({ tz: 'Asia/Shanghai', key: 'beijing' });
   });
 
-  it('saving engines goes through LithiumStore.saveFields', async () => {
+  it('adding and selecting an engine commit through LithiumStore, one lithium_data write each', async () => {
     const world = seededWorld();
     const page = await world.openPage();
     const before = dataWrites(world).length;
 
-    page.run("customEngines.push({ id: 'e1', name: 'E1', url: 'https://e1.example/?q=%s' }); selectedEngineId = 'e1'");
-    await page.run('saveEngines()');
+    await S.runSettled(world, page, "runCommit(LithiumMutations.addEngine({ id: 'e1', name: 'E1', url: 'https://e1.example/?q=%s' }))");
+    await S.runSettled(world, page, "selectEngine('e1')");
 
     const fresh = dataWrites(world).slice(before);
-    expect(fresh).toHaveLength(1);
-    expect(fresh[0].file).toBe('store.js');
-    expect(fresh[0].keys.sort()).toEqual(['startpage_engines', 'startpage_selected_engine']);
-    expect(world.storage.dump()).toMatchObject({
-      startpage_engines: [{ id: 'e1', name: 'E1', url: 'https://e1.example/?q=%s' }],
-      startpage_selected_engine: 'e1',
+    expect(fresh).toHaveLength(2);
+    expect(fresh.every((w) => w.file === 'store.js' && w.keys.includes('lithium_data'))).toBe(true);
+    expect(stored(world)).toMatchObject({
+      engines: [{ id: 'e1', name: 'E1', url: 'https://e1.example/?q=%s' }],
+      selected_engine: 'e1',
     });
+    expect(page.document.getElementById('engine-name').textContent).toBe('E1');
   });
 
-  it('grid columns and clocks are saved through the store and mark a sync change', async () => {
-    const world = seededWorld();
+  // Stage 2 Task 13: the commit is a new record cid, which is what makes the state dirty.
+  it('grid columns are saved through the store as a new, unsynced record', async () => {
+    const world = S.newWorld();
+    world.storage.seed(seedStoreRecords(fieldsOf([...S.LOCAL_ITEMS, FOLDER]), { syncedCid: true }));
     const page = await world.openPage();
-    page.run('setMainGridColumns(10, true)');
-    await world.clock.flush();
-    expect(world.storage.dump().startpage_grid_columns).toBe(10);
+    expect(page.run('_isDirty()')).toBe(false);
+    const cidBefore = world.storage.dump().lithium_data.cid;
+    await S.runSettled(world, page, 'setMainGridColumns(10, true)');
+    expect(stored(world).grid_columns).toBe(10);
+    expect(page.run('mainGridColumns')).toBe(10);
+    expect(world.storage.dump().lithium_data.cid).not.toBe(cidBefore);
+    expect(page.run('_isDirty()')).toBe(true);
     expect(dataWrites(world).every((w) => w.file === 'store.js')).toBe(true);
   });
 
   it('wallpaper and its effects are read and written through the store prefs', async () => {
-    const world = seededWorld({
+    const world = seededWorld({}, {
       startpage_wallpaper: 'data:image/png;base64,AAAA', startpage_wallpaper_blur: 7, startpage_wallpaper_dim: 200,
     });
     const page = await world.openPage();
@@ -217,9 +240,12 @@ describe('app.js on LithiumStore', () => {
     expect(page.run('wallpaperBlur')).toBe(7);
     expect(page.run('wallpaperDim')).toBe(80);
 
-    page.run('wallpaperBlur = 3; wallpaperDim = 20');
-    await page.run('saveWallpaperEffects()');
-    await page.run('removeWallpaperAction()');
+    // One slider at a time, as the UI does (each release commits its own key).
+    page.run('wallpaperBlur = 3');
+    await S.runSettled(world, page, "saveWallpaperEffect('blur')");
+    page.run('wallpaperDim = 20');
+    await S.runSettled(world, page, "saveWallpaperEffect('dim')");
+    await S.runSettled(world, page, 'removeWallpaperAction()');
     expect(world.storage.dump()).toMatchObject({ startpage_wallpaper_blur: 3, startpage_wallpaper_dim: 20 });
     expect(world.storage.dump().startpage_wallpaper).toBeUndefined();
     expect(dataWrites(world).every((w) => w.file === 'store.js')).toBe(true);
@@ -227,12 +253,12 @@ describe('app.js on LithiumStore', () => {
 
   // Review M1: a failed prefs write must not leave the UI claiming the wallpaper is gone.
   it('a failed wallpaper removal toasts write-failed and keeps the wallpaper applied', async () => {
-    const world = seededWorld({ startpage_wallpaper: 'data:image/png;base64,AAAA' });
+    const world = seededWorld({}, { startpage_wallpaper: 'data:image/png;base64,AAAA' });
     const page = await world.openPage();
     expect(page.run('wallpaper')).toBe('data:image/png;base64,AAAA');
     world.storage.failNext('remove', new Error('quota'));
 
-    await page.run('removeWallpaperAction()');
+    await S.runSettled(world, page, 'removeWallpaperAction()');
     await world.clock.advance(100);
 
     expect(page.run('wallpaper')).toBe('data:image/png;base64,AAAA');
@@ -243,9 +269,7 @@ describe('app.js on LithiumStore', () => {
   });
 
   it('wallpaper preferences still load when the data read failed', async () => {
-    const world = S.newWorld();
-    world.storage.seed({ ...S.localKeys(S.LOCAL_ITEMS), startpage_wallpaper_blur: 5 });
-    world.storage.failNext('get', new Error('storage read failed'), { keys: ['startpage_items'] });
+    const world = readFailedWorld({ startpage_wallpaper_blur: 5 });
     const page = await world.openPage();
     expect(page.run('LithiumStore.status().load')).toBe('read-failed');
     expect(page.run('wallpaperBlur')).toBe(5);
@@ -277,8 +301,7 @@ describe('app.js on LithiumStore', () => {
     const backup = world.storage.dump()[backupKey];
     expect(backup.startpage_items.some((i) => i.id === 'x')).toBe(true);
 
-    page.run('setMainGridColumns(10, true)');
-    await world.clock.flush();
+    await S.runSettled(world, page, 'setMainGridColumns(10, true)');
     expect(world.storage.dump()[backupKey]).toEqual(backup);
   });
 });
@@ -298,14 +321,16 @@ describe('load fails closed on a real page (review I1)', () => {
     const world = S.newWorld();
     // An older baseline and a clean local state: a writable page's startup pull would GET and land.
     world.cloud.setDoc(S.UID, S.docFields(S.CLOUD_ITEMS));
-    world.storage.seed(S.signedInSeed({ baselineTime: S.STALE_UPDATE_TIME }));
+    world.storage.seed({ ...S.signedInSeed({ baselineTime: S.STALE_UPDATE_TIME }), ...seedStoreRecords(fieldsOf(S.LOCAL_ITEMS)) });
     const page = await world.openPage({ scripts });
     return { world, page };
   }
 
-  async function expectFailedClosed(world, page) {
+  // reason: 'read-failed' when the store failed itself, 'page-failed' when the page called
+  // failClosed() (spec §17 row 28).
+  async function expectFailedClosed(world, page, reason) {
     expect(page.run('LithiumStore.status()')).toEqual({
-      load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false,
+      load: 'read-failed', readOnly: true, readOnlyReason: reason, quarantined: false, pendingInit: null, canWrite: false,
     });
     expect(S.requestOps(world.cloud).filter(Boolean)).toEqual([]);
     expect(page.run('items')).toEqual([]);
@@ -314,21 +339,21 @@ describe('load fails closed on a real page (review I1)', () => {
     expect(keysWritten(world)).toEqual([]);
 
     page.run('setMainGridColumns(10, true)');
-    page.run('items.push({ id: "n1", type: "link", name: "New", url: "https://n.example/", size: "1x1" }); saveItems()');
+    page.run('runCommit(LithiumMutations.addItem({ id: "n1", type: "link", name: "New", url: "https://n.example/", size: "1x1" }))');
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     expect(keysWritten(world)).toEqual([]);
-    expect(world.storage.dump()).toMatchObject({ startpage_items: S.LOCAL_ITEMS, _fb_edit_rev: 0, _fb_synced_rev: 0 });
+    expect(stored(world).items).toEqual(S.LOCAL_ITEMS);
     expect(S.requestOps(world.cloud).filter(Boolean)).toEqual([]);
   }
 
   it('a throwing normalize during load: read-failed, zero writes, no pull, edits write nothing', async () => {
     const { world, page } = await openSignedIn(withFixture('store-normalize.js', 'test/fixtures/normalize-throws.js'));
-    await expectFailedClosed(world, page);
+    await expectFailedClosed(world, page, 'read-failed');
   });
 
   it('a throwing snapshot mapping in loadAll: the page fails the store closed, no pull, edits write nothing', async () => {
     const { world, page } = await openSignedIn(withFixture('app.js', 'test/fixtures/deepclone-throws.js'));
-    await expectFailedClosed(world, page);
+    await expectFailedClosed(world, page, 'page-failed');
     expect(page.consoleLog.some((l) => l.includes('Failed to load data'))).toBe(true);
   });
 });

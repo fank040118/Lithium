@@ -3,15 +3,15 @@ import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
 import { jsonResponse, createRoutedFetch } from './helpers/mockFetch.js';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { installUiMocks } from './helpers/uiMocks.js';
-import { TEST_UID, setupSignedInFirebase as setupSignedInFirebaseBase, firestoreGetRoute, firestorePatchRoute, preconditionOf } from './helpers/setupSignedInFirebase.js';
+import { installGlobalsStore } from './helpers/globalsStore.js';
+import { TEST_UID, setupSignedInFirebase as setupSignedInFirebaseBase, firestoreGetRoute, firestorePatchRoute, preconditionOf, setBaseline, markSynced } from './helpers/setupSignedInFirebase.js';
 import { canonLink } from './helpers/canonicalItems.js';
 
 // Canonical fixtures (canonLink items, grid 8 on both sides): since stage 1 Task 5 firebase.js
 // compares and lands through LithiumNormalize (spec §4.6, D12) instead of an identity fallback
 // when app.js is not loaded, so a reshaped value would be re-uploaded.
 async function setupSignedInFirebase(fb, options) {
-  const result = await setupSignedInFirebaseBase(fb, options);
-  globalThis.mainGridColumns = 8;
+  const result = await setupSignedInFirebaseBase(fb, { gridColumns: 8, ...options });
   return result;
 }
 
@@ -57,7 +57,6 @@ afterEach(() => {
   delete globalThis.applyMainGridColumns;
   delete globalThis.render;
   delete globalThis.getSelectedEngine;
-  delete globalThis.sanitizeItemsShape;
   delete globalThis.normalizeFolderChildItemSizes;
   delete globalThis.clampMainGridColumns;
   delete globalThis.onSyncConflict;
@@ -266,8 +265,9 @@ describe('_compareSnapshots — engines', () => {
 });
 
 describe('_buildSyncSnapshot', () => {
-  it('reflects the current global values', () => {
+  it('is the store snapshot\'s fields (here the globals store double over the app globals)', () => {
     const fb = loadFirebaseModule();
+    installGlobalsStore();
     globalThis.items = [{ id: 'a', type: 'link' }];
     globalThis.customEngines = [{ id: 'e1', name: 'E' }];
     globalThis.selectedEngineId = 'e1';
@@ -366,9 +366,10 @@ describe('syncFromCloud conflict detection', () => {
       globalThis.render = () => {};
       globalThis.getSelectedEngine = () => ({ name: 'Google' });
       document.body.innerHTML = '<div id="engine-name"></div>';
+      installGlobalsStore();
 
       await fb.fbSignIn('x@example.com', 'pw');
-      await fb.markLocalCloudDataChanged();
+      fb.scheduleSyncToCloud();
       vi.clearAllTimers();
 
       const result = await fb.syncFromCloud({ trigger: 'sign-in' });
@@ -411,7 +412,7 @@ describe('syncFromCloud conflict detection', () => {
         ],
       });
       globalThis.items = [canonLink('cloud')];
-      await fb.markLocalCloudDataChanged();
+      fb.scheduleSyncToCloud();
       vi.clearAllTimers();
 
       const result = await fb.syncFromCloud();
@@ -449,8 +450,9 @@ describe('syncFromCloud conflict detection', () => {
           }),
         ],
       });
-      await fb._setCloudBaseline(fb._knownBaseline('2024-06-01T00:00:00.000000Z'));
-      await fb.markLocalCloudDataChanged();
+      await setBaseline(fb, '2024-06-01T00:00:00.000000Z');
+      globalThis.items = [canonLink('local-dirty')];
+      fb.scheduleSyncToCloud();
       vi.clearAllTimers();
 
       const result = await fb.syncFromCloud();
@@ -487,8 +489,8 @@ describe('syncFromCloud conflict detection', () => {
         ],
       });
       globalThis.items = [canonLink('local-only')];
-      await fb._setCloudBaseline(fb._knownBaseline('2024-06-01T00:00:00.000000Z'));
-      await fb.markLocalCloudDataChanged();
+      await setBaseline(fb, '2024-06-01T00:00:00.000000Z');
+      fb.scheduleSyncToCloud();
       vi.clearAllTimers();
 
       await fb.syncFromCloud();
@@ -523,14 +525,14 @@ describe('syncFromCloud conflict detection', () => {
         ],
       });
       globalThis.items = [canonLink('local-only')];
-      await fb._setCloudBaseline(fb._knownBaseline('2024-06-01T00:00:00.000000Z'));
-      await fb.markLocalCloudDataChanged();
+      await setBaseline(fb, '2024-06-01T00:00:00.000000Z');
+      fb.scheduleSyncToCloud();
       vi.clearAllTimers();
 
       await fb.syncFromCloud();
       expect(fb.fbGetSyncConflict()).not.toBeNull();
 
-      await fb.markLocalCloudDataChanged();   // 未决期间的用户编辑
+      fb.scheduleSyncToCloud();   // 未决期间的用户编辑
       expect(vi.getTimerCount()).toBe(0);
       await vi.advanceTimersByTimeAsync(2500);
       expect(patchCalls).toBe(0);
@@ -558,8 +560,8 @@ describe('syncFromCloud conflict detection', () => {
         ],
       });
       globalThis.items = [canonLink('local-only')];
-      await fb._setCloudBaseline(fb._knownBaseline('2024-06-01T00:00:00.000000Z'));
-      await fb.markLocalCloudDataChanged();
+      await setBaseline(fb, '2024-06-01T00:00:00.000000Z');
+      fb.scheduleSyncToCloud();
       vi.clearAllTimers();
 
       await expect(fb.syncFromCloud()).resolves.toBe(false);
@@ -590,8 +592,8 @@ describe('syncFromCloud conflict detection', () => {
         ],
       });
       globalThis.items = [canonLink('local-only')];
-      await fb._setCloudBaseline(fb._knownBaseline('2024-06-01T00:00:00.000000Z'));
-      await fb.markLocalCloudDataChanged();
+      await setBaseline(fb, '2024-06-01T00:00:00.000000Z');
+      fb.scheduleSyncToCloud();
       vi.clearAllTimers();
 
       const result = await fb.syncFromCloud();
@@ -627,7 +629,7 @@ describe('syncFromCloud conflict detection', () => {
         }))],
       });
       globalThis.items = [canonLink('local-only')];
-      await fb.markLocalCloudDataChanged();
+      fb.scheduleSyncToCloud();
       vi.clearAllTimers();
 
       await expect(fb.syncFromCloud()).rejects.toMatchObject({ code: 'firestore' });
@@ -672,9 +674,9 @@ describe('syncFromCloud conflict detection', () => {
     expect(fb.fbGetSyncConflict()).toBeNull();
     expect(conflictHook).not.toHaveBeenCalled();
     expect(globalThis.items).toEqual([canonLink('local-only')]);
-    // 迟到的响应不得复活云端时间戳，也不得改写基线
-    expect(storage._data._fb_cloud_sync_ts).toBeUndefined();
-    expect(storage._data._fb_cloud_update_time).toBeUndefined();
+    // 迟到的响应不得复活云端时间戳，也不得改写基线（阶段 2 Task 14：登出把存储的基线置为 Unknown，规格 §17 第 10 条）
+    expect(storage._data.lithium_sync_transit.baselineInvalid).toBe(true);
+    expect((await globalThis.LithiumStore.readSyncView()).view.baseline).toEqual({ kind: 'unknown' });
     expect(storage._data._fb_sync_baseline_uid).toBe(TEST_UID);
   });
 
@@ -705,7 +707,7 @@ describe('syncFromCloud conflict detection', () => {
       });
       globalThis.items = [canonLink('cloud')];
       globalThis.clocks = [{ id: 'c1', tz: 'UTC' }];
-      await fb.markLocalCloudDataChanged();
+      fb.scheduleSyncToCloud();
       vi.clearAllTimers();
 
       const result = await fb.syncFromCloud();
@@ -741,8 +743,8 @@ describe('syncFromCloud conflict detection', () => {
         ],
       });
       globalThis.items = [canonLink('local-only')];
-      await fb._setCloudBaseline(fb._knownBaseline('2024-06-01T00:00:00.000000Z'));
-      await fb.markLocalCloudDataChanged();
+      await setBaseline(fb, '2024-06-01T00:00:00.000000Z');
+      fb.scheduleSyncToCloud();
       vi.clearAllTimers();
 
       const result = await fb.syncFromCloud({ mode: 'forced', trigger: 'manual-pull' });
@@ -771,6 +773,7 @@ describe('syncFromCloud conflict detection', () => {
       })))],
     });
     globalThis.items = [canonLink('local-only')];
+    await markSynced(fb);
 
     const result = await fb.syncFromCloud({ mode: 'forced', trigger: 'manual-pull' });
 
@@ -791,10 +794,10 @@ describe('fbResolveSyncConflict', () => {
     if (patchResponder) routes.push(firestorePatchRoute(patchResponder));
     const setup = await setupSignedInFirebase(fb, { extraRoutes: routes });
     globalThis.items = localItems;
-    await fb.markLocalCloudDataChanged();
+    fb.scheduleSyncToCloud();
     // No-op under real timers; under fake timers this drops the auto-upload
-    // timer markLocalCloudDataChanged scheduled so a later syncFromCloud is the
-    // only thing that could queue a PATCH.
+    // timer just scheduled so a later syncFromCloud is the only thing that
+    // could queue a PATCH.
     vi.clearAllTimers();
     return setup;
   }
@@ -824,7 +827,8 @@ describe('fbResolveSyncConflict', () => {
       expect(storage._data._fb_sync_baseline_uid).toBe(TEST_UID);
 
       // Auto-upload resumes after resolution: a later edit is re-uploaded.
-      await fb.markLocalCloudDataChanged();
+      globalThis.items = [...globalThis.items, canonLink('later-edit')];
+      fb.scheduleSyncToCloud();
       await vi.advanceTimersByTimeAsync(2000);
       expect(patchCalls).toBe(1);
     } finally {
@@ -1045,7 +1049,7 @@ describe('fbResolveSyncConflict', () => {
       expect(patchCalls).toBe(1);
 
       // Automatic uploads stay paused while the conflict is pending.
-      await fb.markLocalCloudDataChanged();
+      fb.scheduleSyncToCloud();
       await vi.advanceTimersByTimeAsync(2000);
       expect(patchCalls).toBe(1);
     } finally {
@@ -1103,7 +1107,7 @@ describe('manual sync buttons while a conflict is pending', () => {
         ],
       });
       globalThis.items = [canonLink('local-only')];
-      await fb.markLocalCloudDataChanged();
+      fb.scheduleSyncToCloud();
       vi.clearAllTimers();
 
       await fb.syncFromCloud();
@@ -1141,7 +1145,7 @@ describe('manual sync buttons while a conflict is pending', () => {
         ],
       });
       globalThis.items = localItems;
-      await fb.markLocalCloudDataChanged();
+      fb.scheduleSyncToCloud();
       vi.clearAllTimers();
 
       await fb.syncFromCloud();
@@ -1174,7 +1178,7 @@ describe('manual sync buttons while a conflict is pending', () => {
         extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, cloudItems)))],
       });
       globalThis.items = [canonLink('local-only')];
-      await fb.markLocalCloudDataChanged();
+      fb.scheduleSyncToCloud();
       vi.clearAllTimers();
 
       await fb.syncFromCloud();
@@ -1201,7 +1205,7 @@ describe('fbGetSyncConflict copy semantics', () => {
         extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, [canonLink('cloud')])))],
       });
       globalThis.items = [canonLink('local-only')];
-      await fb.markLocalCloudDataChanged();
+      fb.scheduleSyncToCloud();
       vi.clearAllTimers();
 
       await fb.syncFromCloud();
@@ -1238,7 +1242,7 @@ describe('startup re-popup', () => {
         ],
       });
       globalThis.items = [canonLink('local-only')];
-      await fb.markLocalCloudDataChanged();
+      fb.scheduleSyncToCloud();
       vi.clearAllTimers();
 
       // 首次登录检测 → 未决（脏本地 + 云端不同）
@@ -1278,7 +1282,7 @@ describe('account switch end-to-end', () => {
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes });
     // 持久化基线仍指向上一次成功同步的账号 → 切号未解决
     storage._data._fb_sync_baseline_uid = 'account-a';
-    await fb._loadAuth();
+    await fb._loadCloudBaseline();
     return storage;
   }
 
@@ -1299,7 +1303,7 @@ describe('account switch end-to-end', () => {
       });
 
       globalThis.items = [canonLink('A-secret-leftover')];
-      await fb.markLocalCloudDataChanged();
+      fb.scheduleSyncToCloud();
       vi.clearAllTimers();
 
       await fb._pullAfterSignIn({ trigger: 'sign-in' });
@@ -1347,7 +1351,7 @@ describe('account switch end-to-end', () => {
 
       const localItems = [canonLink('A-secret-leftover')];
       globalThis.items = localItems;
-      await fb.markLocalCloudDataChanged();
+      fb.scheduleSyncToCloud();
       vi.clearAllTimers();
 
       await fb._pullAfterSignIn({ trigger: 'sign-in' });
@@ -1383,7 +1387,7 @@ describe('account switch end-to-end', () => {
       });
 
       globalThis.items = [canonLink('same')];
-      await fb.markLocalCloudDataChanged();   // 脏，但内容与云端相同
+      fb.scheduleSyncToCloud();   // 脏，但内容与云端相同
       vi.clearAllTimers();
 
       await fb._pullAfterSignIn({ trigger: 'sign-in' });
@@ -1417,10 +1421,10 @@ describe('account switch end-to-end', () => {
         ],
       });
       storage._data._fb_sync_baseline_uid = 'account-a';
-      await fb._loadAuth();
+      await fb._loadCloudBaseline();
 
       globalThis.items = [canonLink('A-secret-leftover')];
-      await fb.markLocalCloudDataChanged();
+      fb.scheduleSyncToCloud();
       vi.clearAllTimers();
 
       await fb._pullAfterSignIn({ trigger: 'sign-in' });
@@ -1457,7 +1461,7 @@ describe('account switch end-to-end', () => {
         ],
       });
       globalThis.items = [canonLink('local-only')];
-      await fb.markLocalCloudDataChanged();
+      fb.scheduleSyncToCloud();
       vi.clearAllTimers();
 
       await fb.syncFromCloud();   // 冲突检测 → 未决
@@ -1518,7 +1522,7 @@ describe('same-account re-login', () => {
       await setupRelogin(fb, [canonLink('cloud')], { patchCallsRef: patchCalls });
 
       globalThis.items = [canonLink('local-only')];
-      await fb.markLocalCloudDataChanged();
+      fb.scheduleSyncToCloud();
       vi.clearAllTimers();
 
       // 同账号重登：登出（清 ts）→ 重登同账号 → 拉取
@@ -1550,7 +1554,7 @@ describe('same-account re-login', () => {
       const storage = await setupRelogin(fb, [canonLink('same')], { patchCallsRef: patchCalls });
 
       globalThis.items = [canonLink('same')];
-      await fb.markLocalCloudDataChanged();
+      fb.scheduleSyncToCloud();
       vi.clearAllTimers();
 
       await fb.fbSignOut();
@@ -1621,8 +1625,9 @@ describe('conflict info fields', () => {
         { type: 'folder', children: [{ type: 'link' }, { type: 'link' }] },
         { type: 'link' },
       ];
-      vi.setSystemTime(new Date(2026, 9, 18, 14, 32));
-      await fb.markLocalCloudDataChanged();
+      // The record's editTs (stage 2: the store stamps it on commit; firebase.js only reads it).
+      globalThis.LithiumStore.editTs = new Date(2026, 9, 18, 14, 32).getTime();
+      fb.scheduleSyncToCloud();
       vi.clearAllTimers();
 
       expect(await fb.syncFromCloud()).toBe(false);
@@ -1645,10 +1650,7 @@ describe('conflict info fields', () => {
     vi.useFakeTimers();
     try {
       const fb = loadFirebaseModule();
-      const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routesFor(fb, [{ type: 'link' }]) });
-      storage._data._fb_edit_rev = 2;
-      storage._data._fb_synced_rev = 1;
-      await fb._loadRevState();
+      await setupSignedInFirebase(fb, { extraRoutes: routesFor(fb, [{ type: 'link' }]) });
       globalThis.items = [{ type: 'link' }, { type: 'link' }];
 
       expect(await fb.syncFromCloud()).toBe(false);
@@ -1658,11 +1660,11 @@ describe('conflict info fields', () => {
     }
   });
 
-  it('system resync does not bump edit time', async () => {
+  it('a system resync leaves the record (and its edit time) alone and the state dirty for re-upload', async () => {
     vi.useFakeTimers();
     try {
       const fb = loadFirebaseModule();
-      const { storage } = await setupSignedInFirebase(fb, {
+      await setupSignedInFirebase(fb, {
         extraRoutes: [
           firestoreGetRoute(async () => jsonResponse(200, {
             updateTime: CLOUD_TS,
@@ -1671,7 +1673,7 @@ describe('conflict info fields', () => {
               engines: fb._toFV(JSON.stringify([])),
               selected_engine: fb._toFV('google'),
               grid_columns: fb._toFV(8),
-              // clocks missing -> skipped field -> system resync (_editRev bump)
+              // clocks missing -> skipped field -> system resync (a synthetic synced cid)
             },
           })),
           firestorePatchRoute(async () => jsonResponse(200, { updateTime: PATCH_TS })),
@@ -1679,34 +1681,14 @@ describe('conflict info fields', () => {
       });
       globalThis.items = [canonLink('cloud')];
       globalThis.clocks = [{ id: 'c1', tz: 'UTC' }];
-      vi.setSystemTime(new Date(2026, 9, 18, 10, 0));
-      await fb.markLocalCloudDataChanged();
+      globalThis.LithiumStore.editTs = new Date(2026, 9, 18, 10, 0).getTime();
+      fb.scheduleSyncToCloud();
       vi.clearAllTimers();
-      const before = storage._data._fb_local_edit_ts;
-      const revBefore = storage._data._fb_edit_rev;
-      vi.setSystemTime(new Date(2026, 9, 18, 11, 0));
 
       expect(await fb.syncFromCloud()).toBe(true);
-      expect(storage._data._fb_edit_rev).toBeGreaterThan(revBefore);
-      expect(storage._data._fb_local_edit_ts).toBe(before);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it('edit time persists and survives sign-out', async () => {
-    vi.useFakeTimers();
-    try {
-      const fb = loadFirebaseModule();
-      const { storage } = await setupSignedInFirebase(fb);
-      const editedAt = new Date(2026, 9, 18, 14, 32).getTime();
-      vi.setSystemTime(editedAt);
-      await fb.markLocalCloudDataChanged();
-      vi.clearAllTimers();
-      expect(storage._data._fb_local_edit_ts).toBe(editedAt);
-
-      await fb._clearAuth();
-      expect(storage._data._fb_local_edit_ts).toBe(editedAt);
+      expect(fb._isDirty()).toBe(true);
+      expect(vi.getTimerCount()).toBe(1);
+      expect(globalThis.LithiumStore.snapshot().editTs).toBe(new Date(2026, 9, 18, 10, 0).getTime());
     } finally {
       vi.useRealTimers();
     }

@@ -4,6 +4,7 @@ import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { createRoutedFetch, jsonResponse } from './helpers/mockFetch.js';
 import { setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute, tokenRoute } from './helpers/setupSignedInFirebase.js';
 import { mountAuthDom } from './helpers/authDomFixture.js';
+import { installGlobalsStore } from './helpers/globalsStore.js';
 
 afterEach(() => {
   delete globalThis.chrome;
@@ -19,6 +20,7 @@ afterEach(() => {
   delete globalThis.getSelectedEngine;
   delete globalThis.normalizeFolderChildItemSizes;
   delete globalThis.onSyncConflict;
+  delete globalThis.LithiumStore;
   document.body.innerHTML = '';
 });
 
@@ -172,7 +174,10 @@ describe('_loadAuth', () => {
     expect(fb.fbGetEmail()).toBeNull();
   });
 
-  it('seeds the sync baseline from the persisted uid when the baseline is missing (upgrade)', async () => {
+  // Stage 2 Task 14: the upgrade seed (persisted uid, no baseline uid) moved into the stage-2
+  // migration's set (review I7; test/store.load-v2.test.js "baseline uid seed is written in the
+  // migration set"). _loadAuth writes nothing to the sync view.
+  it('does not seed the sync baseline from the persisted uid (the migration does, review I7)', async () => {
     const fb = loadFirebaseModule();
     const storage = createMockChromeStorage({
       _fb_refresh: 'refresh-token',
@@ -180,14 +185,15 @@ describe('_loadAuth', () => {
       _fb_email_verified: true,
     });
     globalThis.chrome = storage;
+    const setSpy = vi.spyOn(storage.storage.local, 'set');
 
     await fb._loadAuth();
 
-    expect(storage._data._fb_sync_baseline_uid).toBe('account-a');
-    expect(fb._needsSwitchPull()).toBe(false);
+    expect(setSpy).not.toHaveBeenCalled();
+    expect(storage._data).not.toHaveProperty('_fb_sync_baseline_uid');
   });
 
-  it('keeps an existing sync baseline untouched when loading auth', async () => {
+  it('the baseline account comes from the store\'s sync view, not from _loadAuth', async () => {
     const fb = loadFirebaseModule();
     const storage = createMockChromeStorage({
       _fb_refresh: 'refresh-token',
@@ -196,8 +202,11 @@ describe('_loadAuth', () => {
       _fb_sync_baseline_uid: 'account-x',
     });
     globalThis.chrome = storage;
+    installGlobalsStore();
 
     await fb._loadAuth();
+    expect(fb._needsSwitchPull()).toBe(false);
+    await fb._loadCloudBaseline();
 
     expect(storage._data._fb_sync_baseline_uid).toBe('account-x');
     expect(fb._needsSwitchPull()).toBe(true);
@@ -222,9 +231,6 @@ describe('_saveAuth', () => {
       _fb_uid: 'user-uid',
       _fb_email_verified: true,
       _fb_email: 'user@example.com',
-      // Pre-existing baseline so _loadAuth() does not seed one; the spy count
-      // below stays focused on _saveAuth()'s own write.
-      _fb_sync_baseline_uid: 'user-uid',
     });
     globalThis.chrome = mock;
     const setSpy = vi.spyOn(mock.storage.local, 'set');
@@ -254,7 +260,9 @@ describe('_saveAuth', () => {
 });
 
 describe('_clearAuth', () => {
-  it('resets internal state and removes auth keys plus both cloud baseline keys from storage', async () => {
+  // Stage 2 Task 14: the auth keys are removed directly (until 3a); the baseline becomes Unknown
+  // through LithiumStore.updateSync (spec §17 row 10: keys kept, transit flagged baselineInvalid).
+  it('resets internal state, removes the auth keys and marks the stored baseline Unknown', async () => {
     const fb = loadFirebaseModule();
     const mock = createMockChromeStorage({
       _fb_refresh: 'refresh-token',
@@ -265,6 +273,7 @@ describe('_clearAuth', () => {
       _fb_cloud_update_time: '1970-01-02T10:17:36.789Z',
     });
     globalThis.chrome = mock;
+    installGlobalsStore();
 
     const removeSpy = vi.spyOn(mock.storage.local, 'remove');
 
@@ -282,15 +291,13 @@ describe('_clearAuth', () => {
       '_fb_uid',
       '_fb_email_verified',
       '_fb_email',
-      '_fb_cloud_sync_ts',
-      '_fb_cloud_update_time',
     ]);
     expect(mock._data).not.toHaveProperty('_fb_refresh');
     expect(mock._data).not.toHaveProperty('_fb_uid');
     expect(mock._data).not.toHaveProperty('_fb_email_verified');
     expect(mock._data).not.toHaveProperty('_fb_email');
-    expect(mock._data).not.toHaveProperty('_fb_cloud_sync_ts');
-    expect(mock._data).not.toHaveProperty('_fb_cloud_update_time');
+    expect(mock._data.lithium_sync_transit).toMatchObject({ baselineInvalid: true });
+    expect((await globalThis.LithiumStore.readSyncView()).view.baseline).toEqual({ kind: 'unknown' });
   });
 
   it('resets internal state and skips storage removal when storage is unavailable', async () => {
@@ -978,6 +985,8 @@ describe('_fsSet', () => {
   it('a signed-out upload rejects not-signed-in without fetching', async () => {
     const fb = loadFirebaseModule();
     globalThis.chrome = createMockChromeStorage({});
+    // The §8 re-read goes through the store's sync view (stage 2 Task 14).
+    installGlobalsStore();
     let fetchCalls = 0;
     globalThis.fetch = async () => {
       fetchCalls++;

@@ -344,6 +344,13 @@ export function createSessionStorage({
     seed: (obj) => backend.seed(obj),
     restartBrowser: () => backend.clear(),
     failWrites: (n = Infinity) => backend.failWrites(n),
+    // One-shot faults, as on the local area: the next `op` call rejects / is delayed (T4 recipes).
+    failNext: (op, error) => backend.addFault({
+      type: 'fail', op, error: error ?? new Error(`storage.session.${op}: injected failure`),
+    }),
+    delayNext: (op, { commitMs = 0, settleMs, eventMs = 0 } = {}) => backend.addFault({
+      type: 'delay', op, commitMs, settleMs, eventMs,
+    }),
     writes,
   };
 }

@@ -1,37 +1,44 @@
-// Lithium data store, stage-1 skeleton (spec §4.3, §8.1; D19, P-L3).
+// Lithium data store (spec §4.3, §8; D19, P-L3).
 //
-// Owns reading the legacy `startpage_*` keys, the load status, the wallpaper
-// preferences and the field-scoped write entry point. There are no locks and
-// no new data keys yet (`lithium_data` / `lithium_sync` / `lithium_auth` come
-// in later stages); the only extra keys are `lithium_quarantine` and the
-// `lithium_backup_<ms>` copies written before any lossy data is rewritten (§6.7).
+// Owns the load status, the wallpaper preferences, the quarantine and the
+// data write entry points. load() reads the `lithium_data` state matrix (§4.3);
+// v1 data (`startpage_*`, sp_ localStorage) is migrated by the plan of
+// store-migrate.js (§8) and is read-only afterwards (D20). Every write
+// (commit, rebuild, replace, updateSync, the quarantine API, prefs.set) holds
+// the data lock and goes through the lock client's guardedWrite; change
+// events, refresh() and read-only recovery follow them.
+//
+// Pages without a lock broker (e.g. newtab.html opened as a file:// page
+// outside the extension, no runtime to connect to) get a lock client that
+// reports lock-unavailable, so they load read-only (readOnlyReason
+// 'lock-unavailable'): data is shown but never written (stage 2 Task 7/11).
+//
+// Parts (Task 11c, ruling R-T8a): store-load.js (the v2 load and pending
+// initialization), store-events.js (the storage listener, D17 hold, refresh)
+// and store-writers.js (the write frame, commit / rebuild / replace /
+// updateSync). This file keeps the storage area, the state, the quarantine
+// API, prefs and the public API, and assembles the parts over one shared
+// context (see "context" below).
 //
 // Classic script, mounted as globalThis.LithiumStore (frozen) so loaders that
-// use indirect eval see it. Loads after store-normalize.js, before firebase.js.
+// use indirect eval see it. Loads after store-normalize.js, store-records.js,
+// store-lock-client.js, store-migrate.js and the three parts, before firebase.js.
 (function () {
   'use strict';
 
-  // Legacy key of each synced field.
-  const FIELD_KEYS = Object.freeze({
-    items: 'startpage_items',
-    engines: 'startpage_engines',
-    selected_engine: 'startpage_selected_engine',
-    clocks: 'startpage_clocks',
-    grid_columns: 'startpage_grid_columns',
-  });
-  const WEATHER_CITIES_KEY = 'startpage_weather_cities';
+  // Test loaders only (test/helpers/loadStoreModule.js): the lock client
+  // double. Undefined in production.
+  const BOOT = globalThis.LithiumStoreBootConfig || {};
+
+  const KEYS = LithiumRecords.KEYS;
   const WALLPAPER_KEY = 'startpage_wallpaper';
   const BLUR_KEY = 'startpage_wallpaper_blur';
   const DIM_KEY = 'startpage_wallpaper_dim';
-  const QUARANTINE_KEY = 'lithium_quarantine';
   const BACKUP_PREFIX = 'lithium_backup_';
-  // Read only to tell "fresh install" from "existing user"; never written here.
-  const FRESH_PROBE_KEYS = Object.freeze(['_fb_refresh', '_fb_edit_rev']);
-  // What the old app.js migrateLegacyLocalStorage() moved out of localStorage.
-  const LEGACY_LOCAL_STORAGE_KEYS = Object.freeze([
-    ...Object.values(FIELD_KEYS), WALLPAPER_KEY, WEATHER_CITIES_KEY,
-  ]);
+  // What the old app.js migrateLegacyLocalStorage() moved out of localStorage (sp_ keys, §8.1).
+  const LEGACY_LOCAL_STORAGE_KEYS = LithiumMigrate.LOCAL_STORAGE_KEYS;
 
+  const PREF_KEYS = Object.freeze([WALLPAPER_KEY, BLUR_KEY, DIM_KEY]);
   const MAX_BLUR = 20;
   const MAX_DIM = 80;
 
@@ -101,6 +108,19 @@
     };
   }
 
+  // The local area's change events (store-events.js), from the same storage API as the area.
+  // Without a storage event API (page opened outside the extension) nothing is registered.
+  function listenLocalChanges(onChanges) {
+    const storage = (globalThis.browser ?? globalThis.chrome)?.storage;
+    if (storage?.onChanged) {
+      storage.onChanged.addListener((changes, areaName) => {
+        if (areaName === 'local') onChanges(changes);
+      });
+    } else if (storage?.local?.onChanged) {
+      storage.local.onChanged.addListener((changes) => onChanges(changes));
+    }
+  }
+
   // ---- state ------------------------------------------------------------------
 
   const state = {
@@ -109,11 +129,32 @@
     readOnlyReason: null,
     quarantined: false,
     quarantineRecord: null,
-    snapshot: Object.freeze({ fields: null }),
+    snapshot: null, // freezeSnapshot(null), right after its definition
+    // v2: the lithium_data record the snapshot was read from or written as (null when none).
+    record: null,
+    // v2, lock-timeout during the load (review B1): which initialization is still owed, and the
+    // plan whose view is on display (its generated ids are reused, review #2 m11).
+    pendingInit: null,
+    pendingPlan: null,
   };
   const listeners = new Set();
-  let loading = null;
+  // Bumped on every adoption of a lithium_data record / a quarantine view, so an unlocked read
+  // that started before a newer adoption does not overwrite it (refreshRecords).
+  let recordGen = 0;
+  let quarantineGen = 0;
   let lastBackupMs = 0;
+
+  // Adopts a lithium_data record (null: none) with the fields on display.
+  function setRecord(record, fields) {
+    recordGen += 1;
+    state.record = record;
+    state.snapshot = freezeSnapshot(fields, record);
+  }
+
+  // The adoption counters, read by an unlocked re-read (store-events.js refreshRecords).
+  function generations() {
+    return { record: recordGen, quarantine: quarantineGen };
+  }
 
   function deepFreeze(value) {
     if (value && typeof value === 'object' && !Object.isFrozen(value)) {
@@ -123,9 +164,23 @@
     return value;
   }
 
-  function freezeSnapshot(fields) {
-    return Object.freeze({ fields: fields === null ? null : deepFreeze(LithiumNormalize.deepClone(fields)) });
+  // snapshot() = { fields, inc, rev, cid, anc, pristine, editTs }, deep-frozen. `fields` is the
+  // normalized view on display; the version fields come from the lithium_data record it was read
+  // from or written as, and are null when there is none (read-only, pending init).
+  function freezeSnapshot(fields, record = null) {
+    const R = LithiumRecords;
+    const rec = record && R.isValidDataRecord(record) ? record : null;
+    return deepFreeze({
+      fields: fields === null ? null : LithiumNormalize.deepClone(fields),
+      inc: rec ? rec.inc : null,
+      rev: rec ? rec.rev : null,
+      cid: rec ? rec.cid : null,
+      anc: rec ? [...rec.anc] : null,
+      pristine: rec ? rec.pristine === true : null,
+      editTs: rec && Number.isFinite(rec.editTs) ? rec.editTs : null,
+    });
   }
+  state.snapshot = freezeSnapshot(null);
 
   function emit(event) {
     for (const listener of [...listeners]) {
@@ -133,12 +188,26 @@
     }
   }
 
+  // Loads during which the write entry points may run (addendum A "unified predicate"):
+  // 'initializing' too, because they complete the pending initialization under their lock.
+  const WRITABLE_LOADS = Object.freeze(['fresh', 'ok', 'initializing']);
+
+  // load: 'loading' | 'initializing' | 'fresh' | 'ok' | 'read-failed' | 'lock-unavailable'
+  //   | 'unsupported-schema'. 'fresh' is the load-time classification (ruling F4): it does NOT
+  //   flip to 'ok' after the first commit, only a new load() changes it.
+  // readOnlyReason: null | 'read-failed' | 'page-failed' | 'lock-unavailable' | 'unsupported-schema'
+  //   ('page-failed' with load 'read-failed', see failClosed; spec §17 row 28).
+  // pendingInit: null | 'fresh' | 'migration' | 'lossy' | 'shell' — set while the load's
+  //   initialization waits for the data lock (lock-timeout); not read-only (review B1, D26).
+  // canWrite: derived, !readOnly && load is fresh / ok / initializing.
   function status() {
     return {
       load: state.load,
       readOnly: state.readOnly,
       readOnlyReason: state.readOnlyReason,
       quarantined: state.quarantined,
+      pendingInit: state.pendingInit,
+      canWrite: !state.readOnly && WRITABLE_LOADS.includes(state.load),
     };
   }
 
@@ -152,101 +221,40 @@
     return () => { listeners.delete(listener); };
   }
 
-  // ---- load -------------------------------------------------------------------
+  // ---- helpers ------------------------------------------------------------------
 
   function isPlainObject(v) {
     return !!v && typeof v === 'object' && !Array.isArray(v);
   }
 
-  // Port of app.js migrateLegacyLocalStorage (§8.1): move `sp_*` values into
-  // extension storage only where the extension has none, and remove the
-  // localStorage copies only after the write succeeded. Best effort (controller
-  // ruling): an unreadable localStorage or a rejected migration write leaves the
-  // sp_* copies untouched and the load continues; the next load retries. Only
-  // the extension-storage get (the same storage as the main read) may throw out
-  // of here, and the caller then treats it as a failed read.
-  async function migrateLegacyLocalStorage(area) {
-    if (!extensionArea() || !localStorageOrNull()) return;
-    let legacyData;
-    try {
-      legacyData = readLegacyLocalStorage(LEGACY_LOCAL_STORAGE_KEYS);
-    } catch (err) {
-      console.warn('[Lithium] Failed to read legacy localStorage, skipping migration:', err);
-      return;
-    }
-    const legacyKeys = Object.keys(legacyData);
-    if (legacyKeys.length === 0) return;
-
-    const current = await area.get(legacyKeys);
-    const migrated = {};
-    for (const key of legacyKeys) {
-      if (typeof current[key] === 'undefined') migrated[key] = legacyData[key];
-    }
-    try {
-      if (Object.keys(migrated).length > 0) await area.set(migrated);
-    } catch (err) {
-      console.warn('[Lithium] Legacy localStorage migration failed, keeping sp_ keys:', err);
-      return;
-    }
-    removeLegacyLocalStorage(legacyKeys);
-  }
-
-  function hasNearbyWeatherCity(list, lat, lon) {
-    for (const item of list) {
-      if (item.type === 'weather' && item.city
-        && Math.abs(item.city.lat - lat) < 0.0001 && Math.abs(item.city.lon - lon) < 0.0001) return true;
-      if (Array.isArray(item.children) && hasNearbyWeatherCity(item.children, lat, lon)) return true;
-    }
-    return false;
-  }
-
-  // Port of the loadAll() weather-cities merge. Cities go through the same
-  // numeric validation as weather items (§8.2): an unusable one is dropped and
-  // reported (lossy) instead of being turned into a broken item.
-  function mergeLegacyWeatherCities(items, cities) {
-    const out = { items, added: false, dropped: 0 };
-    for (const c of cities) {
-      if (!isPlainObject(c) || !Number.isFinite(c.lat) || !Number.isFinite(c.lon)) {
-        out.dropped += 1;
-        continue;
-      }
-      if (hasNearbyWeatherCity(out.items, c.lat, c.lon)) continue;
-      out.items = [...out.items, {
-        id: LithiumNormalize.generateId(),
-        type: 'weather',
-        name: String(c.name ?? ''),
-        size: '1x2',
-        city: {
-          name: c.name,
-          lat: c.lat,
-          lon: c.lon,
-          tz: c.tz || 'auto',
-          country: c.country || '',
-          admin1: c.admin1 || '',
-        },
-      }];
-      out.added = true;
-    }
-    return out;
-  }
-
   // ---- quarantine (§6.7, D12; overview P11) -----------------------------------
+
+  const MAX_CLOUD_BACKUP_KEYS = 3;
 
   // Reads a stored `lithium_quarantine` value into the public record shape.
   // Fail closed: a malformed record still quarantines (consent stays null)
-  // instead of silently lifting the pause.
+  // instead of silently lifting the pause. A consent with rawHash null is
+  // only accepted for a record without a backup key (spec §17 row 29), so a
+  // broken record can still be resolved. cloudBackupKeys (spec §17 row 31):
+  // non-array -> [], non-strings dropped, the last 3 kept.
   function parseQuarantine(value) {
     if (value === undefined || value === null) return null;
     const src = isPlainObject(value) ? value : {};
-    const consent = isPlainObject(src.consent) && typeof src.consent.rawHash === 'string'
-      ? { at: src.consent.at, rawHash: src.consent.rawHash }
+    const backupKey = typeof src.backupKey === 'string' ? src.backupKey : null;
+    const c = src.consent;
+    const consent = isPlainObject(c) && (typeof c.rawHash === 'string' || (c.rawHash === null && backupKey === null))
+      ? { at: c.at, rawHash: c.rawHash }
       : null;
+    const cloudBackupKeys = Array.isArray(src.cloudBackupKeys)
+      ? src.cloudBackupKeys.filter((k) => typeof k === 'string').slice(-MAX_CLOUD_BACKUP_KEYS)
+      : [];
     return deepFreeze({
       origin: src.origin === 'cloud' ? 'cloud' : 'local',
       droppedCount: Number.isFinite(src.droppedCount) ? src.droppedCount : 0,
-      backupKey: typeof src.backupKey === 'string' ? src.backupKey : null,
+      backupKey,
       consent,
       at: Number.isFinite(src.at) ? src.at : 0,
+      cloudBackupKeys,
     });
   }
 
@@ -256,15 +264,6 @@
     return lastBackupMs;
   }
 
-  // The part of a raw read that backups keep: the legacy data keys.
-  function pickRawData(raw) {
-    const out = {};
-    for (const key of [...Object.values(FIELD_KEYS), WEATHER_CITIES_KEY]) {
-      if (raw[key] !== undefined) out[key] = raw[key];
-    }
-    return out;
-  }
-
   // SHA-256 hex of the canonical JSON of a backup's raw content (P11).
   async function rawHashOf(raw) {
     const bytes = new TextEncoder().encode(LithiumNormalize.canonicalJson(raw));
@@ -272,302 +271,196 @@
     return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
   }
 
-  function isWritable() {
-    return !state.readOnly && (state.load === 'ok' || state.load === 'fresh');
-  }
-
-  // Writes `raw` under a fresh backup key; resolves the key, rejects on a
-  // storage failure.
-  async function writeBackup(raw) {
-    const backupKey = BACKUP_PREFIX + nextBackupStamp();
-    await getArea().set({ [backupKey]: raw === undefined ? null : raw });
-    return backupKey;
-  }
-
   function adoptQuarantine(record) {
+    quarantineGen += 1;
     state.quarantineRecord = record;
     state.quarantined = record !== null && record.consent === null;
   }
 
+  // Lock statuses of the quarantine API, which has no 'aborted' (its holderIds are fresh, so
+  // 'lock-order' cannot happen; a sync grant passed in out of order is reported unavailable).
+  function quarantineStatus(out) {
+    return out.status === 'aborted' ? 'lock-unavailable' : out.status;
+  }
+
+  // All writes hold the data lock (addendum A "隔离 API 进入数据锁"); they skip the lithium_data
+  // record check and never return 'aborted' (review I5).
   const quarantine = Object.freeze({
     get() {
       return state.quarantineRecord;
     },
 
-    // 'continue' writes the consent credential and lifts the quarantine;
-    // 'not-now' writes nothing and only notifies (the UI hides its prompt, the
-    // quarantine and the sync pause stay in force).
-    async resolve(choice) {
+    // 'continue' writes the consent credential and lifts the quarantine; 'not-now' takes no lock,
+    // writes nothing and only notifies (the UI hides its prompt; quarantine and sync pause stay).
+    // `prompted`: the record quarantine.get() returned when the prompt was shown. If the locked
+    // re-read differs from it in at, backupKey or cloudBackupKeys, nothing is written and
+    // 'record-changed' tells the UI to ask again (spec §17 row 31). Omitted: no comparison.
+    // Resolves 'ok' | 'record-changed' | 'read-only' | 'lock-unavailable' | 'lock-timeout'
+    //   | 'lock-lost' | 'write-failed'.
+    async resolve(choice, { prompted } = {}) {
       if (choice !== 'continue' && choice !== 'not-now') {
         throw new TypeError("LithiumStore.quarantine.resolve: choice must be 'continue' or 'not-now'");
       }
-      if (!isWritable()) return 'read-only';
-      const record = state.quarantineRecord;
-      if (!record || record.consent !== null) return 'ok';
+      if (!status().canWrite) return 'read-only';
       if (choice === 'not-now') {
-        emit({ type: 'quarantine' });
+        const record = state.quarantineRecord;
+        if (record && record.consent === null) emit({ type: 'quarantine' });
         return 'ok';
       }
-
-      let rawHash;
-      try {
-        if (record.backupKey === null) throw new Error('quarantine record has no backup');
-        const stored = await getArea().get([record.backupKey]);
-        if (!stored || stored[record.backupKey] === undefined) throw new Error('backup missing');
-        rawHash = await rawHashOf(stored[record.backupKey]);
-      } catch (err) {
-        console.warn('[Lithium] Failed to hash the quarantine backup:', err);
-        return 'write-failed';
-      }
-      if (state.quarantineRecord !== record) return 'write-failed'; // replaced while hashing; retry
-      const next = { ...record, consent: { at: Date.now(), rawHash } };
-      try {
-        await getArea().set({ [QUARANTINE_KEY]: next });
-      } catch (err) {
-        console.warn('[Lithium] Failed to write quarantine consent:', err);
-        return 'write-failed';
-      }
-      adoptQuarantine(parseQuarantine(next));
-      emit({ type: 'quarantine' });
-      return 'ok';
+      const out = await storeWriters.withWriteLock({}, (grant, area) => resolveContinueLocked(grant, area, prompted));
+      return quarantineStatus(out);
     },
 
-    // Cloud landing (firebase.js, before its landing writes): back up the
-    // cloud's raw document, then record a cloud-origin quarantine. Two writes
-    // here; stage 2 folds this into the landing's single `set`.
-    // A pending quarantine (consent === null) is kept as it is: its backup and
-    // the user's open choice stay authoritative, and the sync pause already
-    // holds. The cloud raw is still backed up, so the landing never drops
-    // anything that is not on disk.
-    async recordCloudLossy({ droppedCount, raw } = {}) {
-      if (!isWritable()) return 'read-only';
-      if (state.quarantined) {
-        try {
-          await writeBackup(raw);
-        } catch (err) {
-          console.warn('[Lithium] Failed to back up lossy cloud data:', err);
-          return 'write-failed';
-        }
-        return 'ok';
-      }
-      const now = nextBackupStamp();
-      const backupKey = BACKUP_PREFIX + now;
-      const record = {
-        origin: 'cloud',
-        droppedCount: Number.isFinite(droppedCount) ? droppedCount : 0,
-        backupKey,
-        consent: null,
-        at: now,
-      };
-      try {
-        await getArea().set({ [backupKey]: raw === undefined ? null : raw });
-        await getArea().set({ [QUARANTINE_KEY]: record });
-      } catch (err) {
-        console.warn('[Lithium] Failed to record cloud-lossy quarantine:', err);
-        return 'write-failed';
-      }
-      adoptQuarantine(parseQuarantine(record));
-      emit({ type: 'quarantine' });
-      return 'ok';
-    },
-
-    // Conflict path (firebase.js): a lossy cloud that is not landed is still
-    // backed up (§6.7), with no quarantine record (the local data is intact).
-    // Resolves { status: 'ok', backupKey } | { status: 'read-only' | 'write-failed' }.
-    async backupCloudRaw(raw) {
-      if (!isWritable()) return { status: 'read-only' };
-      try {
-        return { status: 'ok', backupKey: await writeBackup(raw) };
-      } catch (err) {
-        console.warn('[Lithium] Failed to back up lossy cloud data:', err);
-        return { status: 'write-failed' };
-      }
+    // Conflict path (firebase.js): a lossy cloud that is not landed is still backed up (§6.7),
+    // with no quarantine record (the local data is intact). `syncGrant` as for replace().
+    // Resolves { status: 'ok', backupKey } | { status: 'read-only' | 'lock-unavailable'
+    //   | 'lock-timeout' | 'lock-lost' | 'write-failed' }.
+    async backupCloudRaw(raw, { syncGrant = null } = {}) {
+      if (!status().canWrite) return { status: 'read-only' };
+      const out = await storeWriters.withWriteLock({ syncGrant }, async (grant, area) => {
+        const { key } = await allocBackupKeyLocked(area);
+        const value = raw === undefined ? null : raw;
+        const w = await storeWriters.settleUncertain(
+          await storeWriters.writeLocked(storeWriters.chainGrants(grant, syncGrant), () => area.set({ [key]: value })), area, { [key]: value });
+        return w === 'ok' ? { status: 'ok', backupKey: key } : storeWriters.writeStatus(w);
+      });
+      return out.status === 'ok' ? { status: 'ok', backupKey: out.backupKey } : { status: quarantineStatus(out) };
     },
   });
 
-  // D11: read-only until reload, with no data and no pending quarantine view
-  // (review m3: a quarantine prompt on a read-only page only has dead buttons).
-  function setReadFailed() {
-    const wasQuarantined = state.quarantined;
-    state.load = 'read-failed';
-    state.readOnly = true;
-    state.readOnlyReason = 'read-failed';
-    state.snapshot = freezeSnapshot(null);
-    adoptQuarantine(null);
-    emit({ type: 'status' });
-    if (wasQuarantined) emit({ type: 'quarantine' });
-    return status();
-  }
-
-  async function doLoad() {
-    const area = getArea();
-    let raw;
-    try {
-      await migrateLegacyLocalStorage(area);
-      raw = await area.get([
-        ...Object.values(FIELD_KEYS), WEATHER_CITIES_KEY, QUARANTINE_KEY, ...FRESH_PROBE_KEYS,
-      ]);
-    } catch (err) {
-      console.warn('[Lithium] Failed to read storage, store is read-only:', err);
-      return setReadFailed();
-    }
-
-    // Review I1: everything after the read fails closed. The store becomes
-    // writable only once the whole processing has succeeded; any unexpected
-    // throw (normalize, merge, freeze) leaves it read-failed with no data.
-    let outcome;
-    try {
-      outcome = await processRead(area, raw || {});
-    } catch (err) {
-      console.error('[Lithium] Failed to process stored data, store is read-only:', err);
-      return setReadFailed();
-    }
-    if (outcome === null) return setReadFailed(); // a lossy backup/quarantine write failed
-
-    const wasQuarantined = state.quarantined;
-    state.readOnly = false;
-    state.readOnlyReason = null;
-    state.load = outcome.load;
-    state.snapshot = outcome.snapshot;
-    adoptQuarantine(outcome.quarantineRecord);
-    emit({ type: 'status' });
-    if (outcome.newQuarantine || state.quarantined !== wasQuarantined) emit({ type: 'quarantine' });
-    return status();
-  }
-
-  // Normalizes the raw read and performs the load's write-back. Touches no
-  // store state; the caller commits the result. Resolves
-  // { load, snapshot, quarantineRecord, newQuarantine }, or null when a lossy
-  // backup/quarantine write failed (the raw keys are then intact).
-  async function processRead(area, raw) {
+  // The record the prompt showed differs from the locked re-read (spec §17 row 31): compared by
+  // content, since an append at the cap of 3 keeps the length.
+  function changedSincePrompt(record, prompted) {
     const N = LithiumNormalize;
-    const present = (key) => raw[key] !== undefined;
-    const isFresh = !Object.values(FIELD_KEYS).some(present)
-      && !present(WEATHER_CITIES_KEY) && !present(QUARANTINE_KEY)
-      && !FRESH_PROBE_KEYS.some(present);
-    let quarantineRecord = parseQuarantine(raw[QUARANTINE_KEY]);
-
-    if (isFresh) {
-      return {
-        load: 'fresh',
-        snapshot: freezeSnapshot(N.normalize({}, 'local').fields),
-        quarantineRecord,
-        newQuarantine: false,
-      };
-    }
-
-    const input = {};
-    for (const [name, key] of Object.entries(FIELD_KEYS)) input[name] = raw[key];
-    const result = N.normalize(input, 'local');
-    let fields = result.fields;
-    let lossy = result.lossy;
-
-    const legacyCities = Array.isArray(raw[WEATHER_CITIES_KEY]) ? raw[WEATHER_CITIES_KEY] : [];
-    let droppedCount = result.droppedCount;
-    if (present(WEATHER_CITIES_KEY) && raw[WEATHER_CITIES_KEY] !== null && !Array.isArray(raw[WEATHER_CITIES_KEY])) {
-      lossy = true;
-      droppedCount += 1;
-    }
-    const merge = mergeLegacyWeatherCities(fields.items, legacyCities);
-    if (merge.dropped > 0) {
-      lossy = true;
-      droppedCount += merge.dropped;
-    }
-    fields = { ...fields, items: merge.items };
-
-    const writes = {};
-    for (const [name, key] of Object.entries(FIELD_KEYS)) {
-      // Never materialize a missing key; null counts as missing (stage-1
-      // ruling, review m2).
-      if (raw[key] === undefined || raw[key] === null) continue;
-      if (N.canonicalJson(raw[key]) !== N.canonicalJson(fields[name])) writes[key] = fields[name];
-    }
-    if (merge.added) writes[FIELD_KEYS.items] = fields.items;
-
-    let newQuarantine = false;
-    if (lossy) {
-      // D5a / §6.7, stage-1 form: back up the raw read first (its own `set`,
-      // so a failed backup writes nothing else), then record the quarantine
-      // together with the normalized legacy keys in ONE `set`. No later write
-      // can persist dropped data without a backup already on disk. A failure
-      // of either write leaves the store read-only: the raw keys are intact.
-      const now = nextBackupStamp();
-      const backupKey = BACKUP_PREFIX + now;
-      const record = { origin: 'local', droppedCount, backupKey, consent: null, at: now };
-      const lossyWrites = { ...writes, [QUARANTINE_KEY]: record };
-      // The legacy cities now live in items (or were dropped into the backup).
-      if (raw[WEATHER_CITIES_KEY] !== undefined && raw[WEATHER_CITIES_KEY] !== null) lossyWrites[WEATHER_CITIES_KEY] = [];
-      try {
-        await area.set({ [backupKey]: pickRawData(raw) });
-        await area.set(lossyWrites);
-      } catch (err) {
-        console.warn('[Lithium] Failed to back up or quarantine lossy data, store is read-only:', err);
-        return null;
-      }
-      quarantineRecord = parseQuarantine(record);
-      newQuarantine = true;
-      if (legacyCities.length > 0) {
-        try { await area.remove([WEATHER_CITIES_KEY]); } catch { /* best effort: emptied above */ }
-      }
-    } else {
-      try {
-        if (Object.keys(writes).length > 0) await area.set(writes);
-        if (legacyCities.length > 0) await area.remove([WEATHER_CITIES_KEY]);
-      } catch (err) {
-        // Not fatal: the normalized view is still correct, the next load
-        // repeats the write-back.
-        console.warn('[Lithium] Failed to write back normalized data:', err);
-      }
-    }
-    return { load: 'ok', snapshot: freezeSnapshot(fields), quarantineRecord, newQuarantine };
+    const keys = Array.isArray(prompted.cloudBackupKeys) ? prompted.cloudBackupKeys : [];
+    return record.at !== prompted.at || record.backupKey !== prompted.backupKey
+      || N.canonicalJson(record.cloudBackupKeys) !== N.canonicalJson(keys);
   }
 
-  function load() {
-    if (!loading) {
-      // Never rejects (review I1): doLoad fails closed, this is the backstop.
-      loading = doLoad()
-        .catch((err) => {
-          console.error('[Lithium] Store load failed, store is read-only:', err);
-          return setReadFailed();
-        })
-        .finally(() => { loading = null; });
+  async function resolveContinueLocked(grant, area, prompted) {
+    const read = await area.get([KEYS.quarantine]);
+    const record = parseQuarantine(read ? read[KEYS.quarantine] : undefined);
+    const events = adoptQuarantineRead(record);
+    if (!record || record.consent !== null) return { status: 'ok', events }; // nothing pending
+    if (isPlainObject(prompted) && changedSincePrompt(record, prompted)) return { status: 'record-changed', events };
+    // rawHash: of the stored backup, whatever its shape (spec §17 row 30); null for a record
+    // without a backup key (row 29).
+    let rawHash = null;
+    if (record.backupKey !== null) {
+      const stored = await area.get([record.backupKey]);
+      if (!stored || stored[record.backupKey] === undefined) {
+        console.warn('[Lithium] Quarantine backup missing, consent not written:', record.backupKey);
+        return { status: 'write-failed', events };
+      }
+      rawHash = await rawHashOf(stored[record.backupKey]);
     }
-    return loading;
+    const next = { ...record, consent: { at: Date.now(), rawHash } };
+    const w = await storeWriters.settleUncertain(
+      await storeWriters.writeLocked([grant], () => area.set({ [KEYS.quarantine]: next })), area, { [KEYS.quarantine]: next });
+    if (w !== 'ok') return { ...storeWriters.writeStatus(w), events };
+    // source 'self': this page wrote the consent (firebase.js uploads what it held back only here,
+    // ruling R-T13e; other pages adopt the same record through the storage listener). Always sent
+    // (ruling R-FIN6): an unlocked refresh that ran while the write settled may have adopted the
+    // record already, which leaves nothing to adopt here and its own event untagged.
+    const consented = adoptQuarantineRead(parseQuarantine(next)).map((e) => ({ ...e, source: 'self' }));
+    if (!consented.some((e) => e.type === 'quarantine')) consented.push({ type: 'quarantine', source: 'self' });
+    return { status: 'ok', events: [...events, ...consented] };
   }
 
-  // ---- writes -----------------------------------------------------------------
+  function emitAll(events) {
+    for (const event of events) emit(event);
+  }
 
-  // Stage 1 only; stage 2 replaces this with mutations. Normalizes just the
-  // fields present in `partial` and writes just their legacy keys, so a save
-  // never rewrites fields the caller did not touch (review m11).
-  async function saveFields(partial) {
-    if (state.readOnly || (state.load !== 'ok' && state.load !== 'fresh')) return 'read-only';
+  // ---- lock client (ruling F3) --------------------------------------------------
+
+  const PAGE_ID = LithiumRecords.newId();
+  let lockClient = BOOT.lockClient || null;
+
+  // Production builds the real client on first use from the page's runtime
+  // (ruling F3); tests inject a double through the loader. Without a runtime
+  // (page opened outside the extension) the client reports lock-unavailable.
+  function getLockClient() {
+    if (!lockClient) {
+      const api = globalThis.browser ?? globalThis.chrome;
+      lockClient = LithiumLockClient.create({
+        runtime: api?.runtime,
+        params: LITHIUM_LOCK_PARAMS,
+        pageId: PAGE_ID,
+        now: () => performance.now(),
+        wallNow: () => Date.now(),
+        setTimeout: (fn, ms) => setTimeout(fn, ms),
+        clearTimeout: (id) => clearTimeout(id),
+        log: (...args) => console.debug('[Lithium] lock:', ...args),
+      });
+    }
+    return lockClient;
+  }
+
+  function acquireDataLock() {
+    return getLockClient().acquire('data', { holderId: LithiumRecords.newId() });
+  }
+
+  function isLockError(err, code) {
+    return !!err && err.name === 'LockError' && (code === undefined || err.code === code);
+  }
+
+  // F16: the one allocator of backup keys. Call only while holding the data lock: the key
+  // `lithium_backup_<ms>` is checked against storage in the same lock and moved one ms on
+  // while taken (another page may have used the same ms, review m10 / m14).
+  async function allocBackupKeyLocked(area) {
+    let ms = nextBackupStamp();
+    for (;;) {
+      const key = BACKUP_PREFIX + ms;
+      const found = await area.get([key]);
+      if (!found || found[key] === undefined) {
+        lastBackupMs = Math.max(lastBackupMs, ms);
+        return { key, ms };
+      }
+      ms += 1;
+    }
+  }
+
+  // ---- records and cids shared by the parts --------------------------------------
+
+  // Cids this page wrote (review I10, T4): registered BEFORE the `set` is issued, since its
+  // storage event may arrive before the `set` resolves. Read by the event classification (Task 9).
+  const ownCids = new Set();
+  // Own cids a fork event reported overwritten (D29). The onChanged listener fills it (Task 9);
+  // the verdict of a write whose grant was lost after it was issued reads it.
+  const forkedCids = new Set();
+
+  function isOwnCid(cid) {
+    return ownCids.has(cid);
+  }
+
+  function recordOptions(grant) {
+    return { pageId: PAGE_ID, grant, params: LITHIUM_LOCK_PARAMS, wallNow: () => Date.now() };
+  }
+
+  // I3: a write never runs over a record it cannot chain on (D11: no mutator over defaults); the
+  // entry returns aborted with zero writes and the store reloads after the release.
+  function recordProblem(raw) {
+    if (!LithiumRecords.isValidDataRecord(raw)) return 'record-invalid';
+    if (raw.schema > LithiumRecords.SCHEMA) return 'record-unsupported';
+    return null;
+  }
+
+  // Makes `record` the cache and its normalized fields the snapshot; true when the fields on
+  // display changed.
+  function adoptRecord(record, fields = LithiumNormalize.normalize(record.fields, 'local').fields) {
     const N = LithiumNormalize;
-    const input = {};
-    const names = [];
-    if (isPlainObject(partial)) {
-      for (const name of N.SYNC_FIELDS) {
-        if (partial[name] !== undefined) {
-          input[name] = partial[name];
-          names.push(name);
-        }
-      }
-    }
-    if (names.length === 0) return 'ok';
+    const shown = state.snapshot.fields;
+    setRecord(record, fields);
+    return N.canonicalJson(shown) !== N.canonicalJson(state.snapshot.fields);
+  }
 
-    const normalized = N.normalize(input, 'local').fields;
-    const writes = {};
-    for (const name of names) writes[FIELD_KEYS[name]] = normalized[name];
-    try {
-      await getArea().set(writes);
-    } catch (err) {
-      console.warn('[Lithium] Failed to save fields:', err);
-      return 'write-failed';
-    }
-    const next = { ...state.snapshot.fields };
-    for (const name of names) next[name] = normalized[name];
-    state.snapshot = freezeSnapshot(next);
-    return 'ok';
+  // A locked (or refreshed) re-read of lithium_quarantine; the event when the view changed.
+  function adoptQuarantineRead(record) {
+    const N = LithiumNormalize;
+    if (state.readOnly) return [];
+    if (N.canonicalJson(record) === N.canonicalJson(state.quarantineRecord)) return [];
+    adoptQuarantine(record);
+    return [{ type: 'quarantine' }];
   }
 
   // ---- prefs (P-L3): independent of the data status ----------------------------
@@ -577,8 +470,10 @@
   }
 
   const prefs = Object.freeze({
+    // { wallpaper, blur, dim, readFailed }: a failed read shows 0 / null but says so, so the page
+    // can keep its sliders from committing the zeros (addendum C prefs row).
     async get() {
-      const out = { wallpaper: null, blur: 0, dim: 0 };
+      const out = { wallpaper: null, blur: 0, dim: 0, readFailed: false };
       try {
         const data = await getArea().get([WALLPAPER_KEY, BLUR_KEY, DIM_KEY]);
         if (typeof data[WALLPAPER_KEY] === 'string' && data[WALLPAPER_KEY] !== '') out.wallpaper = data[WALLPAPER_KEY];
@@ -586,13 +481,16 @@
         if (typeof data[DIM_KEY] === 'number') out.dim = clampPref(data[DIM_KEY], MAX_DIM);
       } catch (err) {
         console.warn('[Lithium] Failed to read preferences:', err);
-        return { wallpaper: null, blur: 0, dim: 0 };
+        return { wallpaper: null, blur: 0, dim: 0, readFailed: true };
       }
       return out;
     },
 
+    // Writes only the keys present in `partial`, under the data lock through guardedWrite. Not
+    // gated on the data status (P-L3; addendum A "unified predicate"): a read-only page can still
+    // change its wallpaper. Resolves 'ok' | 'lock-unavailable' | 'lock-timeout' | 'lock-lost'
+    // | 'write-failed'.
     async set(partial) {
-      const area = getArea();
       const writes = {};
       let removeWallpaper = false;
       if (isPlainObject(partial)) {
@@ -603,31 +501,81 @@
         if (partial.blur !== undefined) writes[BLUR_KEY] = clampPref(partial.blur, MAX_BLUR);
         if (partial.dim !== undefined) writes[DIM_KEY] = clampPref(partial.dim, MAX_DIM);
       }
-      try {
-        if (Object.keys(writes).length > 0) await area.set(writes);
-        if (removeWallpaper) await area.remove(WALLPAPER_KEY);
-      } catch (err) {
-        console.warn('[Lithium] Failed to save preferences:', err);
-        return 'write-failed';
-      }
-      return 'ok';
+      if (Object.keys(writes).length === 0 && !removeWallpaper) return 'ok';
+      const out = await storeWriters.withWriteLock({ gated: false }, async (grant, area) => {
+        // The set and the removal touch disjoint keys and are issued together under one lease
+        // check, so a lost grant cannot split them (Task 8 review Minor 3).
+        const ops = [];
+        if (Object.keys(writes).length > 0) ops.push(() => area.set(writes));
+        if (removeWallpaper) ops.push(() => area.remove(WALLPAPER_KEY));
+        const expected = { ...writes, ...(removeWallpaper ? { [WALLPAPER_KEY]: undefined } : {}) };
+        const w = await storeWriters.settleUncertain(
+          await storeWriters.writeLocked([grant], () => storeWriters.allLanded(ops.map((op) => op())), { gated: false }), area, expected);
+        return { status: w };
+      });
+      return out.status === 'aborted' ? 'lock-unavailable' : out.status;
     },
   });
 
-  // Review I1, page-side backstop: the page could not adopt the loaded data
-  // (its mapping threw), so the store must not accept writes or let sync run
-  // against globals that do not hold the real data. Read-only until reload.
+  // Review I1, page-side backstop (spec §17 row 28): the page could not adopt
+  // the loaded data (its mapping threw), so the store must not accept writes
+  // or let sync run against globals that do not hold the real data.
+  // load 'read-failed' with reason 'page-failed', read-only until reload (no
+  // automatic recovery). An earlier read-failed / lock-unavailable is upgraded;
+  // unsupported-schema is kept (it is frozen and never recovers either).
   function failClosed() {
-    if (state.load === 'read-failed') return status();
-    return setReadFailed();
+    if (state.readOnlyReason === 'page-failed' || state.load === 'unsupported-schema') return status();
+    emitAll(storeLoad.enterReadOnly('read-failed', 'page-failed', null));
+    return status();
   }
 
+  // The lock client's state ('ready' | 'connecting' | 'unavailable' | 'terminal' | ...), for the
+  // page's read-only notice: 'terminal' (the extension context is gone) needs a page reload.
+  function lockState() {
+    try {
+      return getLockClient().state();
+    } catch {
+      return null;
+    }
+  }
+
+  // ---- context ------------------------------------------------------------------
+  //
+  // What the store's parts share (Task 11c): the state, the storage area, the lock client, the
+  // emitter and the record / quarantine helpers. The parts reach each other through it at call
+  // time (ctx.load, ctx.events), so the order they are created in does not matter. Every
+  // storage access stays in this file (getArea, listenLocalChanges), so the parts never touch the
+  // storage API themselves (D1 writer funnel, test/store.writers.test.js).
+
+  const ctx = {
+    KEYS, state, PAGE_ID, PREF_KEYS, LEGACY_LOCAL_STORAGE_KEYS, MAX_CLOUD_BACKUP_KEYS,
+    getArea, hasExtensionArea: () => !!extensionArea(), listenLocalChanges,
+    readLegacyLocalStorage, removeLegacyLocalStorage,
+    getLockClient, acquireDataLock, isLockError, recordOptions,
+    status, emitAll, ownCids, forkedCids, deepFreeze, isPlainObject, freezeSnapshot, setRecord, adoptRecord, recordProblem, generations,
+    parseQuarantine, adoptQuarantine, adoptQuarantineRead, allocBackupKeyLocked, nextBackupStamp,
+    load: null, // store-load.js
+    events: null, // store-events.js
+  };
+  const storeLoad = LithiumStoreLoad.create(ctx);
+  const storeEvents = LithiumStoreEvents.create(ctx);
+  const storeWriters = LithiumStoreWriters.create(ctx);
+  ctx.load = storeLoad;
+  ctx.events = storeEvents;
+
   globalThis.LithiumStore = Object.freeze({
-    load,
+    load: storeLoad.reload,
     failClosed,
     status,
+    lockState,
     snapshot,
-    saveFields,
+    commit: storeWriters.commit,
+    rebuild: storeWriters.rebuild,
+    replace: storeWriters.replace,
+    updateSync: storeWriters.updateSync,
+    readSyncView: storeWriters.readSyncView,
+    isOwnCid,
+    refresh: storeEvents.refresh,
     prefs,
     quarantine,
     subscribe,

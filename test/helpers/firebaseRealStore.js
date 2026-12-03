@@ -1,0 +1,38 @@
+import { loadStoreModule } from './loadStoreModule.js';
+import { seedStoreRecords } from './seedStoreRecords.js';
+import { createInProcessLockClient } from './inProcessLockClient.js';
+
+// Captured at import, before a test can install fake timers: the lock double's hand-offs then run
+// on real macrotasks, so a test on fake timers neither has to drive them nor sees them counted.
+const realSetTimeout = globalThis.setTimeout;
+const realClearTimeout = globalThis.clearTimeout;
+
+// firebase.js unit tests against the REAL store (stage 2 Task 11): seeds a lithium_data record over
+// `fields` into the test's mock chrome storage (the one setupSignedInFirebase(fb, { store: false })
+// installed), boots the store on that same storage with the in-process lock double, loads it, and
+// mirrors its snapshot onto the app globals on every `data` event — what app.js's applySnapshot does
+// on the page — so assertions on globalThis.items etc. see what the store landed.
+// Call unloadStoreModule() in afterEach.
+// `lockClient`: a lock double the test controls (default: an in-process one on real timers).
+export async function bootRealStore(mockChrome, fields = {}, seedOptions = {}, { lockClient: given = null } = {}) {
+  Object.assign(mockChrome._data, seedStoreRecords(fields, seedOptions));
+  const lockClient = given || createInProcessLockClient({ setTimeout: realSetTimeout, clearTimeout: realClearTimeout });
+  const store = loadStoreModule({ storage: mockChrome.storage, lockClient });
+  await store.load();
+  const mirror = () => {
+    const f = store.snapshot().fields;
+    if (!f) return;
+    const clone = (v) => JSON.parse(JSON.stringify(v));
+    globalThis.items = clone(f.items);
+    globalThis.customEngines = clone(f.engines);
+    globalThis.selectedEngineId = f.selected_engine;
+    globalThis.clocks = clone(f.clocks);
+    globalThis.mainGridColumns = f.grid_columns;
+    if (typeof globalThis.render === 'function') globalThis.render();
+  };
+  mirror();
+  store.subscribe((event) => { if (event.type === 'data') mirror(); });
+  return store;
+}
+
+export { realSetTimeout, realClearTimeout };

@@ -11,8 +11,10 @@ import {
   firestorePatchRoute,
   SEED_UPDATE_TIME,
   SEED_UPDATE_MS,
+  TEST_UID,
 } from './helpers/setupSignedInFirebase.js';
 import { canonLink } from './helpers/canonicalItems.js';
+import { installGlobalsStore } from './helpers/globalsStore.js';
 
 // Spec §3.1 / §4 / §9: the cloud baseline is the raw updateTime string
 // (Known / Absent / Unknown), persisted together with the millisecond key in
@@ -57,12 +59,6 @@ async function seedMigrationState(fb, storage, ms) {
   await fb._loadCloudBaseline();
 }
 
-async function seedDirty(fb, storage) {
-  storage._data._fb_edit_rev = 3;
-  storage._data._fb_synced_rev = 2;
-  await fb._loadRevState();
-}
-
 afterEach(() => {
   vi.useRealTimers();
   delete globalThis.chrome;
@@ -77,6 +73,7 @@ afterEach(() => {
   delete globalThis.render;
   delete globalThis.getSelectedEngine;
   delete globalThis.onSyncConflict;
+  delete globalThis.LithiumStore;
   document.body.innerHTML = '';
 });
 
@@ -121,68 +118,73 @@ describe('updateTime parsing', () => {
   });
 });
 
-describe('_baselineFromStorage', () => {
-  it('maps every persisted combination to the right baseline (I1 load check)', () => {
+// Stage 2 Task 14: firebase.js reads the baseline only through the store's sync view
+// (LithiumStore.readSyncView); the I1 load check lives in the store's mapping (ruling F9).
+describe('baseline load through the store\'s sync view (I1 load check)', () => {
+  const KNOWN_MS = Date.parse('2024-06-02T00:00:00Z');
+  const cases = [
+    ['absent, ms 0', 'absent', 0, { baseline: { kind: 'absent' }, lastCloudTs: 0 }],
+    ['absent, no ms', 'absent', undefined, { baseline: { kind: 'absent' }, lastCloudTs: 0 }],
+    ['absent, ms set', 'absent', 123, { baseline: { kind: 'unknown' }, lastCloudTs: 0 }],
+    ['known', CLOUD_TS, KNOWN_MS, { baseline: { kind: 'known', raw: CLOUD_TS, ns: 1717286400000000000n }, lastCloudTs: KNOWN_MS }],
+    // Raw and ms disagree (downgrade, or an old tab wrote only the ms key): Unknown.
+    ['raw and ms disagree', CLOUD_TS, KNOWN_MS + 1, { baseline: { kind: 'unknown' }, lastCloudTs: 0 }],
+    ['garbage raw', 'garbage', KNOWN_MS, { baseline: { kind: 'unknown' }, lastCloudTs: 0 }],
+    // The pre-1.0.5 ms-only state is Unknown, its ms not shown (ruling F9).
+    ['ms only (migration state)', undefined, KNOWN_MS, { baseline: { kind: 'unknown' }, lastCloudTs: 0 }],
+    ['neither key', undefined, undefined, { baseline: { kind: 'unknown' }, lastCloudTs: 0 }],
+  ];
+
+  it.each(cases)('%s', async (_name, raw, ms, expected) => {
     const fb = loadFirebaseModule();
-    const knownMs = Date.parse('2024-06-02T00:00:00Z');
-    expect(fb._baselineFromStorage('absent', 0))
-      .toEqual({ baseline: { kind: 'absent' }, lastCloudTs: 0 });
-    expect(fb._baselineFromStorage('absent', undefined))
-      .toEqual({ baseline: { kind: 'absent' }, lastCloudTs: 0 });
-    expect(fb._baselineFromStorage('absent', 123))
-      .toEqual({ baseline: { kind: 'unknown' }, lastCloudTs: 0 });
-    expect(fb._baselineFromStorage(CLOUD_TS, knownMs)).toEqual({
-      baseline: { kind: 'known', raw: CLOUD_TS, ns: 1717286400000000000n },
-      lastCloudTs: knownMs,
-    });
-    // Raw and ms disagree (downgrade, or an old tab wrote only the ms key):
-    // Unknown, and the ms value must not be reused as a migration state.
-    expect(fb._baselineFromStorage(CLOUD_TS, knownMs + 1))
-      .toEqual({ baseline: { kind: 'unknown' }, lastCloudTs: 0 });
-    expect(fb._baselineFromStorage('garbage', knownMs))
-      .toEqual({ baseline: { kind: 'unknown' }, lastCloudTs: 0 });
-    expect(fb._baselineFromStorage(undefined, knownMs))
-      .toEqual({ baseline: { kind: 'unknown' }, lastCloudTs: knownMs });
-    expect(fb._baselineFromStorage(undefined, undefined))
-      .toEqual({ baseline: { kind: 'unknown' }, lastCloudTs: 0 });
+    const seed = {};
+    if (raw !== undefined) seed[RAW_KEY] = raw;
+    if (ms !== undefined) seed[MS_KEY] = ms;
+    globalThis.chrome = createMockChromeStorage(seed);
+    installGlobalsStore();
+
+    await fb._loadCloudBaseline();
+
+    expect(fb._getCloudBaseline()).toEqual(expected);
   });
 });
 
-describe('_setCloudBaseline / _clearAuth storage writes (I1)', () => {
-  it('writes Known and Absent with one set carrying both keys, Unknown with one remove', async () => {
+describe('baseline adoption / _clearAuth storage writes (I1)', () => {
+  // Stage 2 ruling F8: an adoption goes through LithiumStore.updateSync, which writes the two
+  // baseline keys (I1), the baseline account and the synced cid in ONE set.
+  it('an upload adopts its baseline, the account and the synced cid in one set', async () => {
+    const fb = loadFirebaseModule();
+    const { storage } = await setupSignedInFirebase(fb, { extraRoutes: [patchRecorder().route] });
+    const setSpy = vi.spyOn(storage.storage.local, 'set');
+
+    await fb.syncToCloud({ force: true });
+
+    const baselineSets = setSpy.mock.calls.map(([v]) => v).filter((v) => RAW_KEY in v);
+    expect(baselineSets).toHaveLength(1);
+    expect(baselineSets[0]).toMatchObject({
+      [RAW_KEY]: PATCH_TS,
+      [MS_KEY]: Date.parse('2024-06-03T00:00:00Z'),
+      _fb_sync_baseline_uid: TEST_UID,
+      lithium_sync_transit: { syncedCid: globalThis.LithiumStore.snapshot().cid, baselineInvalid: false },
+    });
+  });
+
+  // Stage 2 Task 14 (spec §17 row 10): sign-out makes the stored baseline Unknown through
+  // updateSync (one set flagging lithium_sync_transit.baselineInvalid); the keys stay.
+  it('_clearAuth marks the stored baseline Unknown in one sync view write', async () => {
     const fb = loadFirebaseModule();
     const { storage } = await setupSignedInFirebase(fb);
     const setSpy = vi.spyOn(storage.storage.local, 'set');
     const removeSpy = vi.spyOn(storage.storage.local, 'remove');
 
-    await fb._setCloudBaseline(fb._knownBaseline(CLOUD_TS));
-    expect(setSpy).toHaveBeenCalledTimes(1);
-    expect(setSpy).toHaveBeenLastCalledWith({ [RAW_KEY]: CLOUD_TS, [MS_KEY]: CLOUD_MS });
-
-    await fb._setCloudBaseline({ kind: 'absent' });
-    expect(setSpy).toHaveBeenCalledTimes(2);
-    expect(setSpy).toHaveBeenLastCalledWith({ [RAW_KEY]: 'absent', [MS_KEY]: 0 });
-
-    await fb._setCloudBaseline({ kind: 'unknown' });
-    expect(setSpy).toHaveBeenCalledTimes(2);
-    expect(removeSpy).toHaveBeenCalledTimes(1);
-    expect(removeSpy.mock.calls[0][0]).toEqual(expect.arrayContaining([RAW_KEY, MS_KEY]));
-    expect(storage._data).not.toHaveProperty(RAW_KEY);
-    expect(storage._data).not.toHaveProperty(MS_KEY);
-  });
-
-  it('_clearAuth removes both baseline keys in the same remove call', async () => {
-    const fb = loadFirebaseModule();
-    const { storage } = await setupSignedInFirebase(fb);
-    const removeSpy = vi.spyOn(storage.storage.local, 'remove');
-
     await fb._clearAuth();
 
-    const call = removeSpy.mock.calls.find((c) => c[0].includes(RAW_KEY));
-    expect(call).toBeDefined();
-    expect(call[0]).toContain(MS_KEY);
-    expect(storage._data).not.toHaveProperty(RAW_KEY);
-    expect(storage._data).not.toHaveProperty(MS_KEY);
+    expect(removeSpy.mock.calls.some(([keys]) => keys.includes(RAW_KEY) || keys.includes(MS_KEY))).toBe(false);
+    const baselineSets = setSpy.mock.calls.map(([v]) => v).filter((v) => RAW_KEY in v || 'lithium_sync_transit' in v);
+    expect(baselineSets).toHaveLength(1);
+    expect(baselineSets[0].lithium_sync_transit).toMatchObject({ baselineInvalid: true });
+    expect(storage._data[RAW_KEY]).toBe(SEED_UPDATE_TIME);
+    expect((await globalThis.LithiumStore.readSyncView()).view.baseline).toEqual({ kind: 'unknown' });
     expect(fb._getCloudBaseline()).toEqual({ baseline: { kind: 'unknown' }, lastCloudTs: 0 });
   });
 });
@@ -267,43 +269,18 @@ describe('§4 fast path', () => {
   });
 });
 
+// Ruling F9 (stage 2): the store's sync view reads the pre-1.0.5 ms-only state as Unknown, so it
+// no longer has a fast path of its own: the first pull compares (dirty) or lands (clean).
 describe('§9 migration state (ms key only)', () => {
-  it('equal ms adopts the raw string and releases the dirty upload', async () => {
-    vi.useFakeTimers();
-    const fb = loadFirebaseModule();
-    const { patches, route } = patchRecorder();
-    const { storage } = await setupSignedInFirebase(fb, {
-      baseline: null,
-      extraRoutes: [
-        firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, [canonLink('cloud')]))),
-        route,
-      ],
-    });
-    await seedMigrationState(fb, storage, CLOUD_MS);
-    await seedDirty(fb, storage);
-    globalThis.items = [{ id: 'local' }];
-    const render = vi.fn();
-    globalThis.render = render;
-
-    expect(await fb.syncFromCloud()).toBe(true);
-
-    expect(render).not.toHaveBeenCalled();
-    expect(storage._data[RAW_KEY]).toBe(CLOUD_TS);
-    expect(fb._getCloudBaseline().baseline.kind).toBe('known');
-    expect(patches).toHaveLength(0);
-    await vi.advanceTimersByTimeAsync(2000);
-    expect(patches).toHaveLength(1);
-  });
-
-  it('different ms falls through to content comparison (dirty and different -> pending)', async () => {
+  it('loads as Unknown: a dirty different local is compared into a conflict, never skipped', async () => {
     const fb = loadFirebaseModule();
     const { storage } = await setupSignedInFirebase(fb, {
       baseline: null,
       extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, [canonLink('cloud')])))],
     });
     globalThis.onSyncConflict = vi.fn();
-    await seedMigrationState(fb, storage, CLOUD_MS - 1000);
-    await seedDirty(fb, storage);
+    await seedMigrationState(fb, storage, CLOUD_MS);
+    expect(fb._getCloudBaseline()).toEqual({ baseline: { kind: 'unknown' }, lastCloudTs: 0 });
     globalThis.items = [{ id: 'local' }];
 
     expect(await fb.syncFromCloud()).toBe(false);
@@ -339,7 +316,7 @@ describe('§9 migration state (ms key only)', () => {
     const pull = fb.syncFromCloud();
     await vi.advanceTimersByTimeAsync(0);
     globalThis.items = [{ id: 'edited' }];
-    await fb.markLocalCloudDataChanged();
+    fb.scheduleSyncToCloud();
     await vi.advanceTimersByTimeAsync(2500);
 
     expect(patches).toHaveLength(0);
@@ -383,9 +360,9 @@ describe('error handling', () => {
       extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, cloudItems)))],
     });
     // Dirty but equal to the cloud: the landing would mark it clean.
-    await seedDirty(fb, storage);
     globalThis.items = [canonLink('same')];
     globalThis.mainGridColumns = 8;
+    const syncedBefore = storage._data.lithium_sync_transit.syncedCid;
     const realSet = storage.storage.local.set;
     let failNext = true;
     storage.storage.local.set = async (values) => {
@@ -396,9 +373,10 @@ describe('error handling', () => {
       return realSet(values);
     };
 
-    await expect(fb.syncFromCloud()).rejects.toThrow('QUOTA_BYTES exceeded');
+    // The landing's one set (data and sync view) failed: nothing written (stage 2 Task 11).
+    await expect(fb.syncFromCloud()).rejects.toMatchObject({ code: 'storage-unavailable' });
 
-    expect(storage._data._fb_synced_rev).toBe(2);
+    expect(storage._data.lithium_sync_transit.syncedCid).toBe(syncedBefore);
     expect(fb._isDirty()).toBe(true);
     expect(storage._data[RAW_KEY]).toBe(SEED_UPDATE_TIME);
     expect(fb._getCloudBaseline()).toEqual({
@@ -430,9 +408,9 @@ describe('session reset', () => {
     expect(storage._data[MS_KEY]).toBe(SEED_UPDATE_MS);
   });
 
-  it('a session reset during _setCloudBaseline keeps the new session baseline Unknown', async () => {
+  it('a session reset during an upload\'s baseline adoption keeps the new session baseline Unknown', async () => {
     const fb = loadFirebaseModule();
-    const { storage } = await setupSignedInFirebase(fb, { baseline: null });
+    const { storage } = await setupSignedInFirebase(fb, { extraRoutes: [patchRecorder().route] });
     const realSet = storage.storage.local.set;
     const reached = deferred();
     const gate = deferred();
@@ -444,11 +422,11 @@ describe('session reset', () => {
       return realSet(values);
     };
 
-    const write = fb._setCloudBaseline(fb._knownBaseline(CLOUD_TS));
+    const upload = fb.syncToCloud({ force: true });
     await reached.promise;
     fb._resetSession();
     gate.resolve();
-    await write;
+    await upload;
 
     expect(fb._getCloudBaseline()).toEqual({ baseline: { kind: 'unknown' }, lastCloudTs: 0 });
   });
@@ -465,8 +443,8 @@ describe('fbInit', () => {
     mountAuthDom();
     installFbInitEventTracking();
     globalThis.chrome = createMockChromeStorage({ [RAW_KEY]: CLOUD_TS, [MS_KEY]: CLOUD_MS });
+    installGlobalsStore();
     globalThis._loadAuth = vi.fn(async () => {});
-    globalThis._loadRevState = vi.fn(async () => {});
     globalThis._updateSyncUI = vi.fn();
     globalThis._bindSyncActionButtons = vi.fn();
     globalThis.fbIsSignedIn = vi.fn(() => false);

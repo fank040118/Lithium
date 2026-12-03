@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
 import { canonLink } from './helpers/canonicalItems.js';
 import { jsonResponse } from './helpers/mockFetch.js';
-import { setupSignedInFirebase, firestorePatchRoute } from './helpers/setupSignedInFirebase.js';
+import { setupSignedInFirebase, firestorePatchRoute, isSyncedNow, localEdit } from './helpers/setupSignedInFirebase.js';
 
 function firestoreDoc(fb, { items, updateTime }) {
   return {
@@ -45,7 +45,7 @@ describe('syncToCloud', () => {
 
     const expectedMs = new Date('2024-06-01T12:00:00.500Z').getTime();
     expect(result).toEqual({ ok: true, skipped: false, ts: expectedMs });
-    expect(await fb._loadRevState()).toEqual({ editRev: 0, syncedRev: 0 });
+    expect(isSyncedNow(storage)).toBe(true);
     expect(storage._data._fb_cloud_update_time).toBe('2024-06-01T12:00:00.500000000Z');
     expect(storage._data._fb_cloud_sync_ts).toBe(expectedMs);
     expect(fb._getCloudBaseline().lastCloudTs).toBe(expectedMs);
@@ -98,7 +98,7 @@ describe('syncToCloud', () => {
       let patchCalls = 0;
       let releaseFirstPatch;
       const firstPatchGate = new Promise((resolve) => { releaseFirstPatch = resolve; });
-      await setupSignedInFirebase(fb, {
+      const { storage } = await setupSignedInFirebase(fb, {
         extraRoutes: [firestorePatchRoute(async () => {
           patchCalls += 1;
           if (patchCalls === 1) await firstPatchGate;
@@ -106,14 +106,14 @@ describe('syncToCloud', () => {
         })],
       });
 
-      await fb.markLocalCloudDataChanged();          // 编辑 1
+      localEdit(fb, { id: 'e1' });          // 编辑 1
       await vi.advanceTimersByTimeAsync(2000);       // 触发上传（挂起在网关上）
-      await fb.markLocalCloudDataChanged();          // 编辑 2（上传在途）
+      localEdit(fb, { id: 'e2' });          // 编辑 2（上传在途）
       releaseFirstPatch();
       await vi.advanceTimersByTimeAsync(4000);       // 第二次上传
 
       expect(patchCalls).toBe(2);
-      expect(await fb._loadRevState()).toEqual({ editRev: 2, syncedRev: 2 });
+      expect(isSyncedNow(storage)).toBe(true);
     } finally {
       vi.useRealTimers();
     }
@@ -157,9 +157,9 @@ describe('syncToCloud', () => {
       });
 
       globalThis.items = [{ id: 'A-secret-leftover' }];
-      await fb.markLocalCloudDataChanged();          // 编辑 1 → U1
+      fb.scheduleSyncToCloud();          // 编辑 1 → U1
       await vi.advanceTimersByTimeAsync(2000);       // U1 开始并挂起在网关上
-      await fb.markLocalCloudDataChanged();          // 编辑 2 → 续跑排在 U1 之后
+      fb.scheduleSyncToCloud();          // 编辑 2 → 续跑排在 U1 之后
       await vi.advanceTimersByTimeAsync(2000);
       expect(patches.length).toBe(1);
 
@@ -231,12 +231,12 @@ describe('syncToCloud', () => {
 
       // 本机当前状态基于已登录的 A 账号
       storage._data._fb_sync_baseline_uid = uid;
-      await fb._loadAuth();
+      await fb._loadCloudBaseline();
 
       globalThis.items = [{ id: 'A-secret-leftover' }];
-      await fb.markLocalCloudDataChanged();          // 编辑 1 → U1
+      fb.scheduleSyncToCloud();          // 编辑 1 → U1
       await vi.advanceTimersByTimeAsync(2000);       // U1 开始并挂起在网关上
-      await fb.markLocalCloudDataChanged();          // 编辑 2 → 续跑排在 U1 之后
+      fb.scheduleSyncToCloud();          // 编辑 2 → 续跑排在 U1 之后
       await vi.advanceTimersByTimeAsync(2000);
       expect(patches.length).toBe(1);
 
@@ -247,8 +247,8 @@ describe('syncToCloud', () => {
 
       // 迟到的响应不得覆写切换信号与云端时间戳
       expect(storage._data._fb_sync_baseline_uid).toBe(uid);
-      expect(storage._data._fb_cloud_sync_ts).toBeUndefined();
-      expect(storage._data._fb_cloud_update_time).toBeUndefined();
+      // Stage 2 Task 14 (spec §17 row 10): the sign-out left the stored baseline Unknown.
+      expect((await globalThis.LithiumStore.readSyncView()).view.baseline).toEqual({ kind: 'unknown' });
 
       // 下一次登录仍能识别账号切换并强制拉取 B 的云端快照
       await fb.fbSignIn('b@example.com', 'password123');
@@ -262,8 +262,8 @@ describe('syncToCloud', () => {
       expect(patches.filter((p) => p.url.includes('account-b'))).toEqual([]);
       // 迟到的 U1 簿记未落：切号基线仍指向 A，云端时间戳仍缺席
       expect(storage._data._fb_sync_baseline_uid).toBe(uid);
-      expect(storage._data._fb_cloud_sync_ts).toBeUndefined();
-      expect(storage._data._fb_cloud_update_time).toBeUndefined();
+      // Stage 2 Task 14 (spec §17 row 10): the sign-out left the stored baseline Unknown.
+      expect((await globalThis.LithiumStore.readSyncView()).view.baseline).toEqual({ kind: 'unknown' });
 
       // resolve tail：选「用云端」落地 B 快照、baseline 跟进到 B、零 PATCH 进 B
       await fb.fbResolveSyncConflict('cloud');
@@ -304,7 +304,7 @@ describe('syncToCloud', () => {
       };
 
       globalThis.items = [{ id: 'local-edit' }];
-      await fb.markLocalCloudDataChanged();
+      fb.scheduleSyncToCloud();
       vi.clearAllTimers();
       const uploadPromise = fb.syncToCloud();
 

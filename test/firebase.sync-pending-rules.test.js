@@ -9,6 +9,7 @@ import {
   preconditionOf,
   SEED_UPDATE_TIME,
   TEST_UID,
+  markSynced,
 } from './helpers/setupSignedInFirebase.js';
 
 // Spec §7.3 "pull-class tasks while a conflict is pending", §5.1 choose-local /
@@ -30,8 +31,7 @@ const LOCAL_ITEMS = [canonLink('local')];
 const CLOUD_ITEMS = [canonLink('cloud')];
 
 async function setupSignedInFirebase(fb, options) {
-  const result = await setupSignedInFirebaseBase(fb, options);
-  globalThis.mainGridColumns = 8;
+  const result = await setupSignedInFirebaseBase(fb, { gridColumns: 8, ...options });
   return result;
 }
 
@@ -73,16 +73,13 @@ async function flush() {
   for (let i = 0; i < 20; i += 1) await vi.advanceTimersByTimeAsync(0);
 }
 
+// (Stage 2 Task 13: different globals are a new cid against the synced one.)
 async function seedDirty(fb, storage, items = LOCAL_ITEMS) {
   globalThis.items = items;
-  storage._data._fb_edit_rev = 3;
-  storage._data._fb_synced_rev = 2;
-  await fb._loadRevState();
 }
 
-async function markClean(fb, storage) {
-  storage._data._fb_synced_rev = storage._data._fb_edit_rev;
-  await fb._loadRevState();
+async function markClean(fb) {
+  await markSynced(fb);
 }
 
 // Signed in, dirty local state, and a pending conflict against CLOUD_V1.
@@ -197,18 +194,17 @@ describe('pulls while a conflict is pending (§7.3)', () => {
     });
   });
 
-  it('an edit during the same-content landing stays dirty (revAtApply)', async () => {
+  it('an edit during the same-content landing stays dirty (a new cid)', async () => {
     const fb = loadFirebaseModule();
-    const { net, storage } = await setupConflict(fb);
+    const { net } = await setupConflict(fb);
     net.get = getDoc(cloudDoc(fb, LOCAL_ITEMS, CLOUD_V2));
-    const realSet = storage.storage.local.set;
     let edited = false;
-    storage.storage.local.set = async (obj) => {
-      if (!edited && 'startpage_items' in obj) {
-        edited = true;
-        await fb.markLocalCloudDataChanged();
-      }
-      return realSet(obj);
+    // Right after the landing's data write (the page re-renders from it): an edit cannot interleave
+    // with the write itself since stage 2 Task 11 (both hold the data lock).
+    globalThis.render = () => {
+      if (edited) return;
+      edited = true;
+      globalThis.items = [...globalThis.items, { id: 'during-landing' }];
     };
 
     await fb.syncFromCloud({ mode: 'forced' });
@@ -310,7 +306,7 @@ describe('choose-local as an executor task', () => {
     const net = network();
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: net.routes });
     storage._data._fb_sync_baseline_uid = 'account-a';
-    await fb._loadAuth();
+    await fb._loadCloudBaseline();
     await seedDirty(fb, storage);
     net.get = getDoc(cloudDoc(fb, CLOUD_ITEMS, CLOUD_V1));
     await fb._pullAfterSignIn({ trigger: 'sign-in' });
@@ -507,6 +503,7 @@ describe('choose-cloud as an executor task', () => {
     const { net } = await setupConflict(fb);
     net.get = get404;
     globalThis.LithiumStore = {
+      ...globalThis.LithiumStore,
       status: () => ({ load: 'ok', readOnly: false, readOnlyReason: null, quarantined: true }),
     };
 
@@ -524,6 +521,7 @@ describe('choose-cloud as an executor task', () => {
     const fb = loadFirebaseModule();
     const { net } = await setupConflict(fb);
     globalThis.LithiumStore = {
+      ...globalThis.LithiumStore,
       status: () => ({ load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false }),
     };
     globalThis.markStorageLoadRecovered = vi.fn();
@@ -550,7 +548,8 @@ describe('no self-wait: resolutions never call the public entry points', () => {
       await expect(fb.fbResolveSyncConflict('cloud')).resolves.toEqual({ ok: true, code: 'no-cloud-data' });
 
       // A fresh conflict for choose-local.
-      await fb.markLocalCloudDataChanged();
+      globalThis.items = [...globalThis.items, { id: 'edit' }];
+      fb.scheduleSyncToCloud();
       vi.clearAllTimers();
       net.get = getDoc(cloudDoc(fb, CLOUD_ITEMS, CLOUD_V2));
       await fb._runPullTask({ mode: 'forced' });

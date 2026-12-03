@@ -47,47 +47,249 @@ let clocks = [];
 let mainGridColumns = DEFAULT_MAIN_GRID_COLUMNS;
 let currentFolderId = null;
 let dragState = null;
-let editingItem = null;
-let itemToDelete = null;
-let contextTarget = null;
+// UI state about items holds ids only (spec §4.7): the item is resolved from the mirror when it is
+// needed, and a write names the id, so another page's edits to other items are never carried back.
+let editingItemId = null;   // the item the edit modal edits; null while adding one
+// What the edit modal showed for that item when it opened ({ type, name, url, icon }); the form's
+// DOM is the draft, and a save commits only the fields that differ from this (spec §4.7).
+let editingShown = null;
+let editingParentId = null; // the folder an add opened inside a folder goes to (fixed at open, Q10)
+let itemToDeleteId = null;
+let contextTargetId = null;
 let pendingIcon = '';
 let tempClocks = [];
 let toastTimer = null;
 
 // Data persistence goes through LithiumStore only (D1: the store is the single
-// writer of the synced fields and the wallpaper prefs).
+// writer of the synced fields and the wallpaper prefs). The data globals below
+// (items, customEngines, selectedEngineId, clocks, mainGridColumns) are a
+// mirror of the store snapshot (D9), assigned by applySnapshot() from the
+// store's events. Write entries submit a LithiumMutations mutator through
+// runCommit(); what the page then shows comes back as a `data` event. No
+// entry edits the mirror in place: items are changed by id (spec §4.7, D13).
 
-// Set after the first blocked write so the read-only toast is shown only once
-// per page session; repeated edits must not spam the user.
-let _storageReadOnlyToastShown = false;
+// Read-only notices already shown in the current outage (one per notice key):
+// repeated blocked edits must not spam the user. Re-armed once the store can
+// write again (rearmReadOnlyNotices), so a later outage is announced too
+// (ruling R-FIN6).
+const _readOnlyNoticesShown = new Set();
 
-async function markSyncedDataChanged(options = {}) {
-  // A read-only page (failed read) holds an empty view; marking it as a local
-  // change would upload that and overwrite the real cloud data.
-  if (LithiumStore.status().readOnly) return;
-  if (typeof globalThis.markLocalCloudDataChanged !== 'function') return;
-  await globalThis.markLocalCloudDataChanged(options);
+// The store took a write, or says it can write again: the next refusal is a
+// new outage.
+function rearmReadOnlyNotices() {
+  _readOnlyNoticesShown.clear();
 }
 
-// Writes the given synced fields through the store. Marks a sync change only
-// when the store accepted the write; otherwise tells the user (read-only: once
-// per page, write failure: every time). Resolves true when persisted.
-async function persistFields(partial) {
-  const result = await LithiumStore.saveFields(partial);
-  if (result === 'ok') {
-    await markSyncedDataChanged();
-    return true;
-  }
-  if (result === 'read-only') {
-    console.warn('[Lithium] Storage write skipped: the store is read-only, not overwriting stored data.');
-    if (!_storageReadOnlyToastShown) {
-      _storageReadOnlyToastShown = true;
-      showToast(t('toast.syncStorageReadOnly'), 'error');
-    }
+// Commits `mutator` (LithiumMutations) through the store; every result but
+// 'ok' is reported. The sync layer follows the store's own data event (the new
+// record's cid is what makes the state dirty, stage 2 Task 13).
+// `hooks.onPreconditionFailed(result)`: the entry's own answer to an
+// aborted('precondition-failed') (the clock panel's overwrite / discard
+// question). Resolves the CommitResult.
+async function runCommit(mutator, opts, hooks = {}) {
+  const result = await LithiumStore.commit(mutator, opts);
+  if (result.status === 'ok') {
+    rearmReadOnlyNotices();
   } else {
-    showToast(t('store.toast.writeFailed'), 'error');
+    reportCommitResult(result, {
+      // "Save again" re-runs the same mutator (a fresh commit at the queue tail), only for a mutator
+      // declared idempotent (ruling R-T11h): a whole-field replay would revert other tabs' edits.
+      onRetry: mutator.idempotent === true ? () => runCommit(mutator, opts, hooks) : null,
+      onPreconditionFailed: hooks.onPreconditionFailed,
+    });
   }
-  return false;
+  return result;
+}
+
+// Aborts the user caused by acting on something another page changed (spec §4.4).
+const TARGET_MISSING_REASONS = Object.freeze(['target-missing', 'parent-missing']);
+
+// The notice for a page that refuses writes, by why it is read-only (Task 11
+// read-only reason table). A lock client that can never reconnect (the
+// extension was reloaded or updated) needs a page reload whatever the reason.
+// null: no reason yet (the first load is still running), nothing to say.
+// `status`: the refused write's status. A lock-unavailable result on a page that
+// is not (yet) read-only (the broker went away after the load) still gets the
+// lock-unavailable notice.
+function readOnlyNoticeKey(status) {
+  const lockState = typeof LithiumStore.lockState === 'function' ? LithiumStore.lockState() : null;
+  if (lockState === 'terminal') return 'store.toast.reloadRequired';
+  switch (LithiumStore.status().readOnlyReason) {
+    case 'read-failed':
+    case 'page-failed':
+      return 'toast.syncStorageReadOnly';
+    case 'lock-unavailable': return 'store.toast.lockUnavailable';
+    case 'unsupported-schema': return 'store.toast.updateRequired';
+    default: return status === 'lock-unavailable' ? 'store.toast.lockUnavailable' : null;
+  }
+}
+
+// Once per page and notice key.
+function showReadOnlyNotice(status) {
+  const key = readOnlyNoticeKey(status);
+  if (!key) {
+    console.warn('[Lithium] Write skipped: the store has not finished loading.');
+    return;
+  }
+  console.warn(status === 'lock-unavailable'
+    ? '[Lithium] Storage write skipped: the lock broker is unavailable.'
+    : '[Lithium] Storage write skipped: the store is read-only, not overwriting stored data.');
+  if (_readOnlyNoticesShown.has(key)) return;
+  _readOnlyNoticesShown.add(key);
+  showToast(t(key), 'error');
+}
+
+// Tells the user about a non-ok write result (ruling F22) and puts the page
+// back on what the store holds: what an entry showed ahead of the commit (a
+// slider value, a dropped item) must not stay on screen when the write did not
+// land. Accepts a status string (prefs.set) or
+// a result object. `onRetry`: re-runs the write (offered for write-unknown);
+// `onPreconditionFailed`: see runCommit.
+function reportCommitResult(result, { onRetry = null, onPreconditionFailed = null } = {}) {
+  const r = typeof result === 'string' ? { status: result } : (result || { status: 'write-failed' });
+  if (r.status === 'ok') return;
+  resyncFromStore({ force: true });
+  switch (r.status) {
+    case 'stale':
+    case 'unchanged':
+      return;
+    case 'lock-timeout':
+    case 'lock-lost':
+      showToast(t('store.toast.busy'), 'error');
+      return;
+    case 'read-only':
+    case 'lock-unavailable':
+      showReadOnlyNotice(r.status);
+      return;
+    case 'write-unknown':
+      console.warn('[Lithium] Write outcome unknown:', r.cid || '', r.forked ? '(forked)' : '');
+      showWriteUnknownDialog(r, onRetry);
+      return;
+    case 'aborted':
+      if (TARGET_MISSING_REASONS.includes(r.reason)) {
+        showToast(t('store.toast.targetMissing'), 'error');
+        return;
+      }
+      if (r.reason === 'precondition-failed' && typeof onPreconditionFailed === 'function') {
+        onPreconditionFailed(r);
+        return;
+      }
+      break;
+    case 'write-failed':
+      showToast(t('store.toast.writeFailed'), 'error');
+      return;
+    default:
+      break;
+  }
+  console.warn('[Lithium] Write not saved:', r.status, r.reason || '');
+  showToast(t('store.toast.writeFailed'), 'error');
+}
+
+// ---- Store dialog (stage-2 temporary UI, overview P9) ----
+// One alert dialog for the store's questions (write outcome unknown, clocks
+// changed elsewhere), built on the stage-1 quarantine prompt's overlay and
+// dialog classes; stage 4 replaces it with the designed dialogs. A new
+// question replaces the one on display. `key` identifies what it is about.
+let _storeDialog = null; // { key } while shown
+
+function storeDialogElements() {
+  let overlay = document.getElementById('store-dialog-overlay');
+  if (!overlay) {
+    overlay = document.createElement('div');
+    overlay.id = 'store-dialog-overlay';
+    overlay.className = 'overlay overlay-mid hidden';
+    overlay.setAttribute('role', 'alertdialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-labelledby', 'store-dialog-title');
+    overlay.innerHTML = '<div class="dialog-card"><h2 id="store-dialog-title" class="dialog-title"></h2>'
+      + '<p id="store-dialog-body" class="dialog-text"></p><div id="store-dialog-actions" class="dialog-actions"></div></div>';
+    document.body.appendChild(overlay);
+  }
+  return {
+    overlay,
+    title: overlay.querySelector('#store-dialog-title'),
+    body: overlay.querySelector('#store-dialog-body'),
+    actions: overlay.querySelector('#store-dialog-actions'),
+  };
+}
+
+// actions: [{ id, labelKey, onClick }] in display order; every action closes the dialog first.
+function showStoreDialog({ key = null, titleKey, bodyKey, bodyParams, actions }) {
+  const el = storeDialogElements();
+  el.title.textContent = t(titleKey);
+  el.body.textContent = t(bodyKey, bodyParams);
+  el.actions.replaceChildren(...actions.map((action) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn-secondary';
+    btn.dataset.action = action.id;
+    btn.textContent = t(action.labelKey);
+    btn.addEventListener('click', () => {
+      hideStoreDialog();
+      if (typeof action.onClick === 'function') action.onClick();
+    });
+    return btn;
+  }));
+  el.overlay.classList.remove('hidden');
+  _storeDialog = { key, spec: { key, titleKey, bodyKey, bodyParams, actions } };
+  return _storeDialog;
+}
+
+// Language change: the open question is rendered again in the new language.
+function rerenderStoreDialog() {
+  if (_storeDialog) showStoreDialog(_storeDialog.spec);
+}
+
+function hideStoreDialog() {
+  document.getElementById('store-dialog-overlay')?.classList.add('hidden');
+  _storeDialog = null;
+}
+
+// ---- Write outcome unknown and data forks (spec §4.4 commit verdict, D29; R5-n4) ----
+// cids this page already asked about, and writes it already told of a fork of: one notice each.
+const _writeUnknownCids = new Set();
+const _forkNoticeCids = new Set();
+
+const writeUnknownKey = (cid) => `write-unknown:${cid}`;
+
+function showWriteUnknownDialog(result, onRetry) {
+  const cid = result.cid || null;
+  if (cid !== null) {
+    // One notice per write (spec §4.4): asked already, or its fork already told.
+    if (_writeUnknownCids.has(cid) || _forkNoticeCids.has(cid)) return;
+    _writeUnknownCids.add(cid);
+  }
+  const actions = [{ id: 'ignore', labelKey: 'store.dialog.writeUnknown.ignore' }];
+  if (typeof onRetry === 'function') {
+    actions.push({
+      id: 'resave',
+      labelKey: 'store.dialog.writeUnknown.resave',
+      onClick: () => { Promise.resolve(onRetry()).catch((err) => console.warn('[Lithium] Save again failed:', err)); },
+    });
+  }
+  showStoreDialog({
+    key: cid === null ? null : writeUnknownKey(cid),
+    titleKey: 'store.dialog.writeUnknown.title',
+    bodyKey: result.forked ? 'store.dialog.writeUnknown.forkedBody' : 'store.dialog.writeUnknown.body',
+    actions,
+  });
+}
+
+// A write of this page was overwritten by another one (fork, D29). The open
+// question about that write switches to the fork copy; otherwise one toast per
+// overwritten write. A read-only page says nothing (ruling R-T11a): it cannot
+// act on it and already shows its read-only notice.
+function handleForkEvent(event) {
+  if (!event.mine || LithiumStore.status().readOnly) return;
+  const cid = event.overwrittenCid;
+  if (_storeDialog && _storeDialog.key === writeUnknownKey(cid)) {
+    _storeDialog.spec.bodyKey = 'store.dialog.writeUnknown.forkedBody';
+    document.getElementById('store-dialog-body').textContent = t('store.dialog.writeUnknown.forkedBody');
+    return;
+  }
+  if (_writeUnknownCids.has(cid) || _forkNoticeCids.has(cid)) return; // already asked / told
+  _forkNoticeCids.add(cid);
+  showToast(t('store.toast.forked'), 'error');
 }
 
 const $ = (sel) => document.querySelector(sel);
@@ -203,39 +405,56 @@ function getMainGridMaxWidth(columns = mainGridColumns) {
   return columns * MAIN_GRID_TRACK_SIZE + (columns - 1) * MAIN_GRID_GAP;
 }
 
-function updateGridColumnsControls() {
+function updateGridColumnsControls(columns = mainGridColumns) {
   const slider = $('#grid-columns-range');
   const value = $('#grid-columns-value');
-  if (slider) slider.value = String(mainGridColumns);
-  if (value) value.textContent = `${mainGridColumns}`;
+  if (slider) slider.value = String(columns);
+  if (value) value.textContent = `${columns}`;
 }
 
-function applyMainGridColumns() {
+// `columns`: a preview value while the slider is dragged; the stored value otherwise.
+function applyMainGridColumns(columns = mainGridColumns) {
   const root = document.documentElement;
-  const gridWidth = getMainGridMaxWidth();
+  const gridWidth = getMainGridMaxWidth(columns);
   // The configured column count is treated as an upper bound: it caps the
   // grid container's max-width while auto-fill in CSS picks the actual track
   // count based on available width (see .grid-area > div in style.css).
   root.style.setProperty('--rt-main-grid-max-width', `${gridWidth}px`);
   root.style.setProperty('--rt-main-content-max-width', `${gridWidth + MAIN_CONTENT_SIDE_PADDING}px`);
-  updateGridColumnsControls();
+  updateGridColumnsControls(columns);
 }
 
-async function saveMainGridColumns() {
-  await persistFields({ grid_columns: mainGridColumns });
+// The grid slider's value while it is being dragged (null otherwise): a data
+// event during the drag re-renders around it instead of snapping it back.
+let _gridColumnsPreview = null;
+
+// persist=false: the slider is still moving (`input`), only the preview changes
+// (the mirror keeps the stored value). persist=true: the drag ended (`change`):
+// commits the value once (spec §4.4 "continuous controls commit when the
+// operation ends"); the page follows the store's data event.
+// A drag that ends without a `change` event (the value went back to where it
+// started, e.g. 8 -> 11 -> 8) still ends: on pointerup / pointercancel / blur,
+// checked after the gesture's own `change` could have run, the page goes back
+// to following the store.
+function endGridColumnsDrag() {
+  setTimeout(() => {
+    if (_gridColumnsPreview === null) return;
+    _gridColumnsPreview = null;
+    applyMainGridColumns();
+    updateGridItemSizes();
+  }, 0);
 }
 
 function setMainGridColumns(value, persist = false) {
   const nextValue = clampMainGridColumns(value);
-  if (nextValue === mainGridColumns) {
-    updateGridColumnsControls();
-    if (persist) saveMainGridColumns();
-    return;
+  if (!persist) {
+    _gridColumnsPreview = nextValue;
+    applyMainGridColumns(nextValue);
+    updateGridItemSizes();
+    return Promise.resolve(null);
   }
-  mainGridColumns = nextValue;
-  applyMainGridColumns();
-  updateGridItemSizes();
-  if (persist) saveMainGridColumns();
+  _gridColumnsPreview = null;
+  return runCommit(LithiumMutations.setGridColumns(nextValue));
 }
 
 const SIZES = LithiumNormalize.SIZES;
@@ -246,16 +465,6 @@ function getItemSize(item) {
 
 function normalizeFolderChildItemSizes(list, insideFolder = false) {
   return LithiumNormalize.normalizeFolderChildItemSizes(list, insideFolder);
-}
-
-// Items-field wrapper over LithiumNormalize.normalize. firebase.js no longer
-// uses it (it calls LithiumNormalize directly since stage 1 Task 5); stage 2
-// removes it with saveFields. Returns { items, changed }; `changed` also
-// covers dropped entries (unknown types, invalid weather, ...), which no longer
-// get coerced into links (§9 stage 1). Pure: never mutates the input, persists nothing.
-function sanitizeItemsShape(list) {
-  const result = LithiumNormalize.normalize({ items: list }, 'local');
-  return { items: result.fields.items, changed: result.changed };
 }
 
 // Slot layout for folder preview on large-size cards.
@@ -270,47 +479,17 @@ const FOLDER_SLOT_LAYOUTS = {
   '4x2': { cols: 2, rows: 4 },
 };
 
+// Tree helpers live in mutations.js (LithiumMutations); these are thin aliases.
 function findItem(list, id) {
-  for (const item of list) {
-    if (item.id === id) return item;
-    if (item.children) {
-      const found = findItem(item.children, id);
-      if (found) return found;
-    }
-  }
-  return null;
+  return LithiumMutations.findItem(list, id);
 }
 
 function removeItem(list, id) {
-  for (let i = 0; i < list.length; i++) {
-    if (list[i].id === id) return list.splice(i, 1)[0];
-    if (list[i].children) {
-      const removed = removeItem(list[i].children, id);
-      if (removed) return removed;
-    }
-  }
-  return null;
+  return LithiumMutations.removeItem(list, id);
 }
 
 function insertOrCombineItem(list, targetId, action, itemObj) {
-  for (let i = 0; i < list.length; i++) {
-    if (list[i].id === targetId) {
-      if (action === 'before') list.splice(i, 0, itemObj);
-      else if (action === 'after') list.splice(i + 1, 0, itemObj);
-      else if (action === 'combine') {
-        if (itemObj.type === 'folder') {
-          list.splice(i + 1, 0, itemObj);
-        } else if (list[i].type === 'folder') {
-          list[i].children.push(itemObj);
-        } else {
-          list[i] = { id: generateId(), type: 'folder', name: t('folder.defaultName'), size: '1x1', children: [list[i], itemObj] };
-        }
-      }
-      return true;
-    }
-    if (list[i].children && insertOrCombineItem(list[i].children, targetId, action, itemObj)) return true;
-  }
-  return false;
+  return LithiumMutations.insertOrCombineItem(list, targetId, action, itemObj);
 }
 
 function clearDataGlobals() {
@@ -321,52 +500,177 @@ function clearDataGlobals() {
   mainGridColumns = DEFAULT_MAIN_GRID_COLUMNS;
 }
 
-// Maps the store's frozen snapshot onto the mutable globals. The snapshot is
-// deep-frozen but this file mutates items/engines/clocks in place (non-strict
-// mode would silently ignore writes to frozen objects, `push`/`splice` throw),
-// so everything is deep-cloned (review I4). A failed read leaves the globals
-// empty: no default fallback (spec 9 stage 1), the page is read-only (D11).
-async function loadAll() {
-  await LithiumStore.load();
-  const fields = LithiumStore.snapshot().fields;
+// Page-side fail-closed (spec §17 row 28, review I1): the page could not adopt
+// the stored data, so the store goes read-only (page-failed) and the mirror is
+// emptied: nothing is written or synced from globals that do not hold the real
+// data. The caller re-renders when it needs to.
+function failPageClosed() {
+  LithiumStore.failClosed();
+  clearDataGlobals();
+}
+
+// The snapshot the mirror was last assigned from (identity), so a status event
+// that changed nothing is not re-rendered.
+let _appliedSnapshot = null;
+
+// Maps the store's frozen snapshot onto the mirror globals (the only place they
+// are assigned). The snapshot is deep-frozen but this file mutates
+// items/engines/clocks in place (non-strict mode would silently ignore writes
+// to frozen objects, `push`/`splice` throw), so everything is deep-cloned
+// (review I4). No data (read-only after a failed read) empties the globals: no
+// default fallback (spec §9 stage 1), the page is read-only (D11).
+function applySnapshot(snapshot) {
+  const fields = snapshot ? snapshot.fields : null;
   if (fields === null) {
     clearDataGlobals();
+  } else {
+    items = deepClone(fields.items);
+    customEngines = deepClone(fields.engines);
+    selectedEngineId = fields.selected_engine;
+    clocks = deepClone(fields.clocks);
+    mainGridColumns = clampMainGridColumns(fields.grid_columns);
+  }
+  _appliedSnapshot = snapshot;
+}
+
+async function loadAll() {
+  await LithiumStore.load();
+  applySnapshot(LithiumStore.snapshot());
+}
+
+// Everything on the page that shows the synced fields (D9: the values the store read).
+function renderDataViews() {
+  applyMainGridColumns(_gridColumnsPreview ?? mainGridColumns);
+  render();
+  const engineName = $('#engine-name');
+  if (engineName) engineName.textContent = getSelectedEngine().name;
+  if (!$('#engine-dropdown')?.classList.contains('hidden')) renderEngineDropdown();
+  updateClock();
+}
+
+// Re-assigns the mirror from the store's current snapshot and re-renders. Page-
+// side fail-closed (spec §17 row 28): a mapping that throws turns the store
+// read-only (page-failed) and the page empty, so nothing is written or synced
+// from globals that do not hold the real data. `force`: also when the snapshot
+// is the one already applied (the mirror may have been edited in place).
+function resyncFromStore({ force = false } = {}) {
+  const snapshot = LithiumStore.snapshot();
+  if (!force && snapshot === _appliedSnapshot) return;
+  try {
+    applySnapshot(snapshot);
+  } catch (err) {
+    console.error('[Lithium] Failed to apply the stored data, page is read-only:', err);
+    failPageClosed();
+    renderDataViews();
     return;
   }
-  items = deepClone(fields.items);
-  customEngines = deepClone(fields.engines);
-  selectedEngineId = fields.selected_engine;
-  clocks = deepClone(fields.clocks);
-  mainGridColumns = clampMainGridColumns(fields.grid_columns);
+  closeUiOnMissingTargets();
+  renderDataViews();
+}
+
+// Q10 (spec §4.7, §6.2): what is open on an item that is gone from the mirror
+// (removed by another page) closes with a notice, its edit discarded; an open
+// folder that is gone returns the page to the main grid. Only over data the
+// store holds: a page emptied by a failed read is read-only, nothing was removed.
+function closeUiOnMissingTargets() {
+  if (!LithiumStore.snapshot()?.fields) return;
+  const gone = (id) => id !== null && !findItem(items, id);
+  let targetGone = false;
+  if (gone(editingItemId) || gone(editingParentId)) { hideEditModal(); targetGone = true; }
+  if (gone(itemToDeleteId)) { hideDeleteConfirm(); targetGone = true; }
+  if (gone(contextTargetId)) { hideContextMenu(); targetGone = true; }
+  if (currentFolderId !== null && findItem(items, currentFolderId)?.type !== 'folder') {
+    currentFolderId = null;
+    _folderRename = null; // its input goes with the folder; a late blur must not commit it
+    showToast(t('store.toast.folderDeleted'), 'error');
+  } else if (targetGone) {
+    showToast(t('store.toast.targetMissing'), 'error');
+  }
+}
+
+// Store events (spec §4.4 "通知"): `data` from any source and `status` (a
+// recovery load or a read-only transition may change the snapshot without a
+// data event) re-sync the page; `prefs` re-reads the wallpaper (cross-page).
+// Another page's change (or a refresh) during a drag cancels the drag (§6.2):
+// the drop would be planned on a grid the user no longer sees.
+function handleStoreEvent(event) {
+  if (event.type === 'fork') handleForkEvent(event);
+  if (event.type === 'data' && dragState && (event.source === 'other-page' || event.source === 'refresh')) handleDragEnd();
+  if (event.type === 'data' || event.type === 'status') resyncFromStore();
+  if (event.type === 'status') {
+    syncReadFailedNotice();
+    if (LithiumStore.status().canWrite) rearmReadOnlyNotices();
+  }
+  if (event.type === 'prefs') {
+    refreshPrefsFromStore().catch((err) => console.warn('[Lithium] Failed to apply preferences:', err));
+  }
 }
 
 // Wallpaper and its blur/dim effects are preferences, independent of the data
 // status (P-L3): they load even when the data read failed.
+// A failed preference read shows 0 / no wallpaper but says so (addendum C
+// prefs row): the effect sliders are then disabled so they cannot commit the
+// zeros over the stored values.
+let _prefsReadFailed = false;
+// The effect slider being dragged ('blur' | 'dim' | null): a prefs event during
+// the drag keeps its value.
+let _effectDragging = null;
+
+function updateEffectSlidersEnabled() {
+  for (const id of ['#wallpaper-blur-range', '#wallpaper-dim-range']) {
+    const range = $(id);
+    if (range) range.disabled = _prefsReadFailed;
+  }
+}
+
+// As endGridColumnsDrag, for the effect sliders.
+function endEffectDrag() {
+  setTimeout(() => {
+    if (_effectDragging === null) return;
+    _effectDragging = null;
+    refreshPrefsFromStore().catch((err) => console.warn('[Lithium] Failed to apply preferences:', err));
+  }, 0);
+}
+
 async function loadPrefs() {
   const prefs = await LithiumStore.prefs.get();
+  _prefsReadFailed = prefs.readFailed === true;
   wallpaper = prefs.wallpaper;
   wallpaperBlur = prefs.blur;
   wallpaperDim = prefs.dim;
+  updateEffectSlidersEnabled();
 }
 
-async function saveItems() {
-  await persistFields({ items });
+// A wallpaper changed by another page (or by this one) is applied without a
+// reload (review m14). A failed read keeps what the page shows.
+async function refreshPrefsFromStore() {
+  const prefs = await LithiumStore.prefs.get();
+  if (prefs.readFailed) return;
+  _prefsReadFailed = false;
+  wallpaper = prefs.wallpaper;
+  if (_effectDragging !== 'blur') wallpaperBlur = prefs.blur;
+  if (_effectDragging !== 'dim') wallpaperDim = prefs.dim;
+  updateEffectSlidersEnabled();
+  applyWallpaper();
+  applyWallpaperEffects();
 }
 
-async function saveEngines() {
-  await persistFields({ engines: customEngines, selected_engine: selectedEngineId });
+// Writes the wallpaper preference. Never throws (addendum C, review m9):
+// resolves prefs.set's status, the callers report it and roll back.
+function saveWallpaper() {
+  return LithiumStore.prefs.set({ wallpaper });
 }
 
-async function saveWallpaper() {
-  const result = await LithiumStore.prefs.set({ wallpaper });
-  // The message names the storage so getWallpaperUploadErrorMessage() reports
-  // the usual cause (the quota) to the user.
-  if (result !== 'ok') throw new Error('Wallpaper storage write failed');
-}
-
-async function saveWallpaperEffects() {
-  const result = await LithiumStore.prefs.set({ blur: wallpaperBlur, dim: wallpaperDim });
-  if (result !== 'ok') showToast(t('store.toast.writeFailed'), 'error');
+// Commits only the effect whose slider was released (`key`: 'blur' | 'dim';
+// addendum C prefs row): a slider never writes the other value. Nothing is
+// committed after a failed preference read. Resolves the status ('read-failed'
+// when nothing was committed for that reason).
+async function saveWallpaperEffect(key) {
+  if (_prefsReadFailed) return 'read-failed';
+  const value = key === 'blur' ? wallpaperBlur : wallpaperDim;
+  const result = await LithiumStore.prefs.set({ [key]: value });
+  if (result !== 'ok') reportCommitResult(result);
+  return result;
 }
 
 function applyWallpaperEffects() {
@@ -387,10 +691,6 @@ function applyWallpaperEffects() {
   if (dimRange) dimRange.value = String(wallpaperDim);
   if (blurVal) blurVal.textContent = String(wallpaperBlur);
   if (dimVal) dimVal.textContent = `${wallpaperDim}%`;
-}
-
-async function saveClocks() {
-  await persistFields({ clocks });
 }
 
 function bindCityToItem(item, location) {
@@ -447,7 +747,6 @@ async function fetchWeatherForAllCities() {
 
 globalThis.fetchWeatherForAllCities = fetchWeatherForAllCities;
 globalThis.pruneWeatherCache = pruneWeatherCache;
-globalThis.sanitizeItemsShape = sanitizeItemsShape;
 globalThis.clampMainGridColumns = clampMainGridColumns;
 
 function getAllEngines() {
@@ -459,10 +758,8 @@ function getSelectedEngine() {
 }
 
 function selectEngine(id) {
-  selectedEngineId = id;
-  $('#engine-name').textContent = getAllEngines().find(e => e.id === id)?.name || 'Google';
-  saveEngines();
   hideEngineDropdown();
+  return runCommit(LithiumMutations.selectEngine(id));
 }
 
 function isValidUrl(url) {
@@ -500,14 +797,9 @@ function hideEngineDropdown() {
   $('#engine-dropdown').classList.add('hidden');
 }
 
+// Deleting the selected engine falls back to the first one (in the mutator).
 function deleteEngine(id) {
-  customEngines = customEngines.filter(e => e.id !== id);
-  if (selectedEngineId === id) {
-    selectedEngineId = getAllEngines()[0]?.id || 'google';
-    $('#engine-name').textContent = getSelectedEngine().name;
-  }
-  saveEngines();
-  renderEngineDropdown();
+  return runCommit(LithiumMutations.deleteEngine(id));
 }
 
 function addEngine() {
@@ -535,12 +827,11 @@ function addEngine() {
     return;
   }
 
-  customEngines.push({ id: generateId(), name, url });
-  saveEngines();
-  renderEngineDropdown();
+  const pending = runCommit(LithiumMutations.addEngine({ id: generateId(), name, url }));
   nameInput.value = '';
   urlInput.value = '';
   $('#add-engine-form').classList.add('hidden');
+  return pending;
 }
 
 // Q14: an empty stored list is a real state the store keeps as-is; only the
@@ -953,28 +1244,39 @@ async function handleWallpaperUpload(e) {
   const file = e.target.files[0];
   if (!file) return;
   const previous = wallpaper;
+  e.target.value = '';
+  let processed;
   try {
-    wallpaper = await processWallpaper(file);
-    await saveWallpaper();
-    applyWallpaper();
+    processed = await processWallpaper(file);
   } catch (err) {
-    wallpaper = previous; // not persisted: keep memory consistent with what is stored
+    // Only the image processing step reports through getWallpaperUploadErrorMessage().
     console.error('Wallpaper upload failed:', err);
     showToast(getWallpaperUploadErrorMessage(err), 'error');
+    return;
   }
-  e.target.value = '';
+  wallpaper = processed;
+  const result = await saveWallpaper();
+  if (result !== 'ok') {
+    // Not persisted: show what is stored (another tab may have saved one meanwhile).
+    wallpaper = previous;
+    await refreshPrefsFromStore().catch((err) => console.warn('[Lithium] Failed to re-read preferences:', err));
+    // A failed write of a large image is almost always the quota (addendum C, review m3).
+    if (result === 'write-failed') showToast(t('toast.wallpaperSaveFailedQuota'), 'error');
+    else reportCommitResult(result);
+  }
+  applyWallpaper();
 }
 
 async function removeWallpaperAction() {
   const previous = wallpaper;
   wallpaper = null;
-  try {
-    await saveWallpaper();
-  } catch (err) {
+  const result = await saveWallpaper();
+  if (result !== 'ok') {
     // Not persisted: keep memory and view consistent with what is stored.
-    console.warn('[Lithium] Failed to remove the wallpaper:', err);
+    console.warn('[Lithium] Failed to remove the wallpaper:', result);
     wallpaper = previous;
-    showToast(t('store.toast.writeFailed'), 'error');
+    await refreshPrefsFromStore().catch((err) => console.warn('[Lithium] Failed to re-read preferences:', err));
+    reportCommitResult(result); // write-failed -> store.toast.writeFailed
   }
   applyWallpaper();
 }
@@ -1228,7 +1530,11 @@ function render() {
       const overlay = $('#folder-overlay');
       const wasHidden = overlay.classList.contains('hidden');
       overlay.classList.remove('hidden');
-      $('#folder-title').innerHTML = `
+      // A rename in progress keeps its input and typing (ruling R-T12b); the title is rendered
+      // again when it ends. A title replaced for any other reason abandons the rename.
+      const keepTitle = !wasHidden && _folderRename !== null && _folderRename.folderId === folder.id && _folderRename.input.isConnected;
+      if (!keepTitle) _folderRename = null;
+      if (!keepTitle) $('#folder-title').innerHTML = `
         <div class="folder-title-icon">
           <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
         </div>
@@ -1296,10 +1602,16 @@ function closeFolderWithAnimation() {
 // Checking `isConnected` lets the second invocation no-op cleanly.
 const FOLDER_NAME_MAX_LEN = 50;
 
+// The folder rename in progress ({ folderId, input }) or null: while it lasts, render() leaves the
+// folder title alone, so another page's write does not wipe the typing (ruling R-T12b).
+let _folderRename = null;
+
 function enterFolderRenameMode() {
   if (!currentFolderId) return;
   const folder = findItem(items, currentFolderId);
   if (!folder) return;
+  const folderId = folder.id;
+  const originalName = folder.name;
   const display = $('#folder-title .folder-name-display');
   const renameBtn = $('#folder-title .folder-rename-btn');
   if (!display || !renameBtn) return;
@@ -1307,26 +1619,32 @@ function enterFolderRenameMode() {
   const input = document.createElement('input');
   input.type = 'text';
   input.className = 'folder-name-input';
-  input.value = folder.name;
+  input.value = originalName;
   input.maxLength = FOLDER_NAME_MAX_LEN;
   input.setAttribute('aria-label', t('folder.renameTitle'));
 
   display.replaceWith(input);
   renameBtn.style.display = 'none';
+  const rename = { folderId, input };
+  _folderRename = rename;
+  // Only the rename this input belongs to may end it (an abandoned one's late blur does nothing).
+  const end = () => {
+    if (!input.isConnected || _folderRename !== rename) return false;
+    _folderRename = null;
+    return true;
+  };
   input.focus();
   input.select();
 
   const commit = () => {
-    if (!input.isConnected) return;
+    if (!end()) return;
     const next = input.value.trim().slice(0, FOLDER_NAME_MAX_LEN);
-    if (next && next !== folder.name) {
-      folder.name = next;
-      saveItems();   // markSyncedDataChanged() inside saveItems handles cloud sync
-    }
-    render();   // restores display span + rename button
+    // By id (spec §6.2): applied to the folder as stored; one removed meanwhile aborts (Q10).
+    if (next && next !== originalName) runCommit(LithiumMutations.setItemFields(folderId, { name: next }));
+    render();   // restores display span + rename button from the store; the data event shows the new name
   };
   const cancel = () => {
-    if (!input.isConnected) return;
+    if (!end()) return;
     render();
   };
   const restoreFocus = () => {
@@ -1349,7 +1667,9 @@ function setUrlFieldVisible(visible) {
 }
 
 function showEditModal(item, isInsideFolder) {
-  editingItem = item;
+  editingItemId = item ? item.id : null;
+  editingShown = item ? { type: item.type, name: item.name || '', url: item.url || '', icon: item.icon || '' } : null;
+  editingParentId = !item && isInsideFolder ? currentFolderId : null;
   pendingIcon = '';
   const overlay = $('#edit-overlay');
   overlay.classList.remove('hidden');
@@ -1382,7 +1702,12 @@ function showEditModal(item, isInsideFolder) {
 }
 
 function hideEditModal() {
-  editingItem = null;
+  // The icon cropper is only opened from this modal: it closes with it (cancelled), so a later
+  // confirm cannot set pendingIcon on a hidden modal (Q10, ruling R-FIN6).
+  _iconCropCancel?.();
+  editingItemId = null;
+  editingShown = null;
+  editingParentId = null;
   pendingIcon = '';
   $('#edit-overlay').classList.add('hidden');
   resetTypeToggle();
@@ -1420,6 +1745,9 @@ function getCurrentType() {
 // Driven by LithiumStore's `quarantine` events. Reuses the existing overlay /
 // dialog / button classes only; stage 4 replaces it with the designed dialog.
 let quarantinePromptDismissedAt = null; // `at` of the record the user chose "not now" for
+// The record the prompt shows (spec §17 row 31): a choice is made about THIS record, so resolve()
+// gets it as `prompted` and answers 'record-changed' if the stored one moved on since.
+let quarantinePromptRecord = null;
 let quarantineUiBound = false;
 
 function getQuarantineStore() {
@@ -1427,14 +1755,19 @@ function getQuarantineStore() {
   return store && store.quarantine ? store : null;
 }
 
+// With cloud backups referenced (cloudBackupKeys, M-2) the prompt says the cloud
+// has unrecognized content too: one "continue" covers both (user ruling 2026-12-03).
 function renderQuarantinePromptText(q) {
   const body = $('#store-quarantine-body');
-  if (body) body.textContent = t('store.quarantine.body', { count: q ? q.droppedCount : 0 });
+  if (!body) return;
+  const cloudLossy = !!q && Array.isArray(q.cloudBackupKeys) && q.cloudBackupKeys.length > 0;
+  body.textContent = t(cloudLossy ? 'store.quarantine.bodyWithCloud' : 'store.quarantine.body', { count: q ? q.droppedCount : 0 });
 }
 
 function showQuarantinePrompt(q) {
   const overlay = $('#store-quarantine-overlay');
   if (!overlay) return;
+  quarantinePromptRecord = q;
   renderQuarantinePromptText(q);
   overlay.classList.remove('hidden');
 }
@@ -1461,21 +1794,26 @@ function syncQuarantineUi() {
 async function handleQuarantineChoice(choice) {
   const store = getQuarantineStore();
   if (!store) return;
+  const prompted = quarantinePromptRecord;
   if (choice === 'not-now') {
-    const q = store.quarantine.get();
-    if (q) quarantinePromptDismissedAt = q.at;
+    if (prompted) quarantinePromptDismissedAt = prompted.at;
     hideQuarantinePrompt();
   }
-  const result = await store.quarantine.resolve(choice);
+  const result = await store.quarantine.resolve(choice, { prompted });
+  // The stored record moved on since the prompt was shown (a cloud backup was appended, another
+  // page replaced it): ask again about the current one, nothing was written.
+  if (result === 'record-changed') {
+    const current = store.quarantine.get();
+    if (current && current.consent === null) showQuarantinePrompt(current);
+    else syncQuarantineUi();
+    return;
+  }
   // 'not-now' saves nothing, so it has nothing to report as failed (ledger T3).
   if (result !== 'ok' && choice === 'continue') {
     showToast(t('store.quarantine.writeFailed'), 'error');
     return;
   }
   syncQuarantineUi();
-  // §6.7: consent lifts the sync pause; schedule the upload it was holding back
-  // (stage 2 Task 13 moves this into firebase.js, review I9).
-  if (choice === 'continue') await markSyncedDataChanged();
 }
 
 // Safe to call before the store has loaded (nothing is shown until a
@@ -1494,7 +1832,7 @@ function setupQuarantineUi() {
 }
 
 function openDeleteConfirm(id) {
-  itemToDelete = id;
+  itemToDeleteId = id;
   $('#delete-overlay').classList.remove('hidden');
 }
 
@@ -1507,72 +1845,56 @@ function isEscapeBlockedByModal() {
 }
 
 function hideDeleteConfirm() {
-  itemToDelete = null;
+  itemToDeleteId = null;
   $('#delete-overlay').classList.add('hidden');
 }
 
+// Resolves the CommitResult (undefined when nothing was to delete). A target
+// already removed elsewhere aborts as target-missing (Q10).
 function confirmDelete() {
-  if (!itemToDelete) return;
-  const removeFromList = (list) => {
-    for (let i = list.length - 1; i >= 0; i--) {
-      if (list[i].id === itemToDelete) {
-        list.splice(i, 1);
-        return true;
-      }
-      if (list[i].children) removeFromList(list[i].children);
-    }
-    return false;
-  };
-  removeFromList(items);
-  saveItems();
+  if (!itemToDeleteId) return undefined;
+  const pending = runCommit(LithiumMutations.removeItemById(itemToDeleteId));
   hideDeleteConfirm();
-  render();
-  if (window.iconCache) {
-    Promise.resolve().then(() => window.iconCache.pruneOrphans(items).catch(() => {}));
-  }
+  return pending.then((result) => {
+    // The data event has re-assigned the mirror by now: prune against what is stored.
+    if (result.status === 'ok' && window.iconCache) window.iconCache.pruneOrphans(items).catch(() => {});
+    return result;
+  });
 }
 
 function handleSaveItem(e) {
   e.preventDefault();
   const name = $('#edit-name').value.trim();
-  if (!name) return;
+  if (!name) return undefined;
 
-  const isExisting = !!editingItem;
-  const isInsideFolder = !!currentFolderId && !isExisting;
-  const type = isExisting ? editingItem.type : (isInsideFolder ? 'link' : getCurrentType());
+  const isExisting = editingItemId !== null;
+  const isInsideFolder = !isExisting && editingParentId !== null;
+  const type = isExisting ? editingShown.type : (isInsideFolder ? 'link' : getCurrentType());
   const url = type === 'link' ? $('#edit-url').value.trim() : undefined;
   const icon = pendingIcon || '';
 
-  if (type === 'link' && (!url || !isValidUrl(url))) return;
+  if (type === 'link' && (!url || !isValidUrl(url))) return undefined;
 
+  // An edit names the item's id and only the fields the user changed (spec §4.7): other items, and
+  // other fields of this one, changed elsewhere survive; a target removed meanwhile aborts as
+  // target-missing (Q10). A new item gets its id here (an add re-run never adds a second copy) and
+  // goes to the folder the modal was opened in; a folder removed meanwhile aborts as parent-missing.
+  let pending;
   if (isExisting) {
-    const updateList = (list) => list.map(item => {
-      if (item.id === editingItem.id) return { ...item, name, url, icon };
-      if (item.children) return { ...item, children: updateList(item.children) };
-      return item;
-    });
-    items = updateList(items);
+    const changed = {};
+    if (name !== editingShown.name) changed.name = name;
+    if (type === 'link' && url !== editingShown.url) changed.url = url;
+    if (icon !== editingShown.icon) changed.icon = icon;
+    pending = Object.keys(changed).length > 0
+      ? runCommit(LithiumMutations.setItemFields(editingItemId, changed))
+      : Promise.resolve({ status: 'unchanged' });
   } else {
-    const newItem = {
-      id: generateId(),
-      type,
-      name,
-      url,
-      icon,
-      size: '1x1',
-      ...(type === 'folder' ? { children: [] } : {}),
-    };
-    if (currentFolderId && isInsideFolder) {
-      const folder = findItem(items, currentFolderId);
-      if (folder) folder.children.push(newItem);
-    } else {
-      items.push(newItem);
-    }
+    pending = runCommit(LithiumMutations.addItem(
+      { id: generateId(), type, name, url, icon, size: '1x1', ...(type === 'folder' ? { children: [] } : {}) },
+      isInsideFolder ? { parentId: editingParentId } : {},
+    ));
   }
-
-  saveItems();
   hideEditModal();
-  render();
 
   // For links without a user-uploaded custom icon, fetch the favicon. On edit
   // we force a re-fetch so the user can use "edit → save" to refresh a stale
@@ -1585,6 +1907,7 @@ function handleSaveItem(e) {
       } catch {}
     });
   }
+  return pending;
 }
 
 // --- FLIP drag animation helpers ---
@@ -1623,6 +1946,16 @@ function animateGridFlip(oldPositions) {
     el.addEventListener('transitionend', cleanup, { once: true });
     setTimeout(cleanup, DURATION + 60);
   });
+}
+
+// Commits a mutator that moves grid items and, once it lands (its data event has
+// re-rendered the grid), animates the moves from the positions before. Resolves
+// the CommitResult.
+async function commitWithFlip(mutator, opts) {
+  const flipSnap = captureGridPositions();
+  const result = await runCommit(mutator, opts);
+  if (result.status === 'ok') animateGridFlip(flipSnap);
+  return result;
 }
 
 function clearDragVisuals() {
@@ -1665,8 +1998,11 @@ function applyDragVisuals() {
   }
 }
 
+// The drag records the rev it started on: the drop commits with it as expectRev
+// (spec §4.7), so a drop planned on a grid changed since writes nothing (stale).
 function handleDragStart(e, id) {
-  dragState = { activeId: id, overId: null, action: null };
+  // The rev of the snapshot on display (not a newer one whose event has not been applied yet).
+  dragState = { activeId: id, overId: null, action: null, rev: _appliedSnapshot?.rev };
   e.dataTransfer.setData('text/plain', id);
   e.dataTransfer.effectAllowed = 'move';
   requestAnimationFrame(() => applyDragVisuals());
@@ -1732,6 +2068,10 @@ function getGridDropTargetAtPoint(target, clientX, clientY) {
   return closest;
 }
 
+// Where a drop over an item puts the dragged one (updateDragStateForTarget).
+const DROP_ACTIONS = Object.freeze(['before', 'after', 'combine']);
+
+// Resolves the CommitResult (undefined when nothing was dropped).
 function handleDrop(e, targetId) {
   e.preventDefault();
   e.stopPropagation();
@@ -1739,23 +2079,15 @@ function handleDrop(e, targetId) {
   if (!dragState || !resolvedTargetId || dragState.activeId === resolvedTargetId) {
     dragState = null;
     clearDragVisuals();
-    return;
+    return undefined;
   }
 
-  const { activeId, action } = dragState;
+  const { activeId, action, rev } = dragState;
   dragState = null;
   clearDragVisuals();
+  if (!DROP_ACTIONS.includes(action)) return undefined;
 
-  const newItems = deepClone(items);
-  const activeItemObj = removeItem(newItems, activeId);
-  if (!activeItemObj) { render(); return; }
-
-  insertOrCombineItem(newItems, resolvedTargetId, action, activeItemObj);
-  items = newItems;
-  saveItems();
-  const flipSnap = captureGridPositions();
-  render();
-  animateGridFlip(flipSnap);
+  return commitWithFlip(LithiumMutations.moveItem(activeId, resolvedTargetId, action), { expectRev: rev });
 }
 
 function handleDragEnd() {
@@ -1778,23 +2110,14 @@ function handleDragOverFolderBg(e) {
   }
 }
 
+// Resolves the CommitResult (undefined when nothing was dropped).
 function handleDropFolderBg(e) {
   e.preventDefault();
-  if (!dragState || dragState.action !== 'move-to-main') return;
-  const { activeId } = dragState;
+  if (!dragState || dragState.action !== 'move-to-main') return undefined;
+  const { activeId, rev } = dragState;
   dragState = null;
   clearDragVisuals();
-
-  const newItems = deepClone(items);
-  const activeItemObj = removeItem(newItems, activeId);
-  if (activeItemObj) {
-    newItems.push(activeItemObj);
-    items = newItems;
-    saveItems();
-  }
-  const flipSnap = captureGridPositions();
-  render();
-  animateGridFlip(flipSnap);
+  return commitWithFlip(LithiumMutations.moveItemToMain(activeId), { expectRev: rev });
 }
 
 // Continent grouping for the timezone picker. Order = the order optgroups
@@ -1874,7 +2197,12 @@ function renderClockSettings() {
     : `<p class="clock-limit-msg">${escapeHtml(t('dialog.clockSettings.atLimit', { max: MAX_CLOCKS }))}</p>`);
 }
 
+// The stored clocks the open panel started from (Q5): a submit commits only
+// while the store still holds them.
+let clockPanelExpected = null;
+
 function showClockSettings() {
+  clockPanelExpected = deepClone(clocks);
   tempClocks = deepClone(getDisplayClocks());
   renderClockSettings();
   $('#clock-overlay').classList.remove('hidden');
@@ -1896,10 +2224,39 @@ function saveClockSettings() {
       key: opt.dataset.key || getCityKeyForTz(sel.value) || null,
     });
   });
-  clocks = newClocks;
-  saveClocks();
+  const expectedPrev = clockPanelExpected ?? deepClone(clocks);
   hideClockSettings();
-  updateClock();
+  clockPanelExpected = null;
+  return commitClocks(expectedPrev, newClocks);
+}
+
+// Commits the clock list while the store still holds `expectedPrev`. If another
+// page changed the clocks since the panel opened, the user is asked (Q5):
+// overwrite re-submits against the clocks stored now, discard keeps theirs.
+function commitClocks(expectedPrev, next) {
+  return runCommit(LithiumMutations.setClocks(expectedPrev, next), undefined, {
+    onPreconditionFailed: () => askClocksOverwrite(next),
+  });
+}
+
+function askClocksOverwrite(next) {
+  showStoreDialog({
+    key: 'clocks-changed',
+    titleKey: 'store.dialog.clocksChanged.title',
+    bodyKey: 'store.dialog.clocksChanged.body',
+    actions: [
+      { id: 'discard', labelKey: 'store.dialog.clocksChanged.discard' },
+      {
+        id: 'overwrite',
+        labelKey: 'store.dialog.clocksChanged.overwrite',
+        onClick: () => {
+          // A page that became read-only meanwhile still submits: runCommit reports why it cannot.
+          const current = LithiumStore.snapshot().fields;
+          commitClocks(current ? current.clocks : [], next);
+        },
+      },
+    ],
+  });
 }
 
 const SVG_EXTERNAL_LINK = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>';
@@ -1921,6 +2278,7 @@ function showContextMenu(e) {
   let html = '';
 
   if (clockArea) {
+    contextTargetId = null;
     html += `<div class="ctx-item" data-ctx="clock-settings">${SVG_EDIT} ${escapeHtml(t('contextMenu.clockSettings'))}</div>`;
   } else if (gridItem) {
     const id = gridItem.dataset.id;
@@ -1929,7 +2287,7 @@ function showContextMenu(e) {
       : findItem(items, id);
     if (!item) return;
 
-    contextTarget = item;
+    contextTargetId = item.id;
 
     if (item.type === 'link') {
       html += `<div class="ctx-item" data-ctx="open-new-tab">${SVG_EXTERNAL_LINK} ${escapeHtml(t('contextMenu.openInNewTab'))}</div>`;
@@ -1948,7 +2306,7 @@ function showContextMenu(e) {
     html += `<div class="ctx-item ctx-danger" data-ctx="delete">${SVG_TRASH} ${escapeHtml(t('contextMenu.delete'))}</div>`;
   } else {
     if (currentFolderId) return;
-    contextTarget = null;
+    contextTargetId = null;
     html += `<div class="ctx-item" data-ctx="add">${SVG_PLUS} ${escapeHtml(t('contextMenu.addShortcut'))}</div>`;
     html += `<div class="ctx-item" data-ctx="wallpaper">${SVG_IMAGE} ${escapeHtml(t('contextMenu.changeWallpaper'))}</div>`;
     if (wallpaper) {
@@ -1974,27 +2332,19 @@ function showContextMenu(e) {
 
 function hideContextMenu() {
   $('#context-menu').classList.add('hidden');
-  contextTarget = null;
+  contextTargetId = null;
 }
 
+// Resolves the CommitResult of a size change (undefined for the other actions).
 function handleContextAction(action) {
-  const item = contextTarget;
+  const id = contextTargetId;
   hideContextMenu();
+  const item = id === null ? null : findItem(items, id);
 
   if (action.startsWith('size-')) {
     const newSize = action.slice(5);
-    if (currentFolderId || !SIZES.includes(newSize) || !item) return;
-    const updateSize = (list) => list.map(it => {
-      if (it.id === item.id) return { ...it, size: newSize };
-      if (it.children) return { ...it, children: updateSize(it.children) };
-      return it;
-    });
-    items = updateSize(items);
-    saveItems();
-    const flipSnap = captureGridPositions();
-    render();
-    animateGridFlip(flipSnap);
-    return;
+    if (currentFolderId || !SIZES.includes(newSize) || !item) return undefined;
+    return commitWithFlip(LithiumMutations.setItemSize(item.id, newSize));
   }
 
   switch (action) {
@@ -2246,17 +2596,27 @@ function setupEventListeners() {
   const dimRange = $('#wallpaper-dim-range');
   if (blurRange) {
     blurRange.addEventListener('input', (e) => {
+      _effectDragging = 'blur';
       wallpaperBlur = parseInt(e.target.value, 10);
       applyWallpaperEffects();
     });
-    blurRange.addEventListener('change', () => saveWallpaperEffects());
+    blurRange.addEventListener('change', () => {
+      _effectDragging = null;
+      saveWallpaperEffect('blur');
+    });
+    for (const type of ['pointerup', 'pointercancel', 'blur']) blurRange.addEventListener(type, endEffectDrag);
   }
   if (dimRange) {
     dimRange.addEventListener('input', (e) => {
+      _effectDragging = 'dim';
       wallpaperDim = parseInt(e.target.value, 10);
       applyWallpaperEffects();
     });
-    dimRange.addEventListener('change', () => saveWallpaperEffects());
+    dimRange.addEventListener('change', () => {
+      _effectDragging = null;
+      saveWallpaperEffect('dim');
+    });
+    for (const type of ['pointerup', 'pointercancel', 'blur']) dimRange.addEventListener(type, endEffectDrag);
   }
 
   $('#icon-upload-btn').addEventListener('click', () => {
@@ -2340,6 +2700,7 @@ function setupEventListeners() {
     gridColumnsRange.addEventListener('change', (e) => {
       setMainGridColumns(e.target.value, true);
     });
+    for (const type of ['pointerup', 'pointercancel', 'blur']) gridColumnsRange.addEventListener(type, endGridColumnsDrag);
   }
 
   // Centralized Escape handler. Walks dialogs top-down (highest z-index
@@ -2400,9 +2761,13 @@ function setupEventListeners() {
 // Persistent read-failed notice at the sync hint's position (stage-1 temporary
 // UI, overview P9). Not a toast: a toast fades while the page stays empty and
 // read-only (review m11).
+// Only for a failed read of the data (read-failed) or a page that could not
+// adopt it (page-failed); a pending initialization, lock-unavailable and
+// unsupported-schema are not "could not read" (addendum A, third round I4).
 function syncReadFailedNotice() {
-  const { load } = LithiumStore.status();
-  $('#store-read-failed-hint')?.classList.toggle('hidden', load === 'ok' || load === 'fresh');
+  const { readOnlyReason } = LithiumStore.status();
+  const failed = readOnlyReason === 'read-failed' || readOnlyReason === 'page-failed';
+  $('#store-read-failed-hint')?.classList.toggle('hidden', !failed);
 }
 
 async function init() {
@@ -2410,13 +2775,14 @@ async function init() {
     await loadAll();
   } catch (err) {
     // The store never rejects, so this is the page failing to adopt the data.
-    // Fail closed (review I1): the store goes read-failed, so nothing is
+    // Fail closed (review I1): the store goes page-failed, so nothing is
     // written, fbInit skips its pull and the notice below explains the empty
     // page. No default fallback (spec 9 stage 1).
     console.error('[Lithium] Failed to load data:', err);
-    LithiumStore.failClosed();
-    clearDataGlobals();
+    failPageClosed();
   }
+  // From here on the page follows the store's events (D9).
+  LithiumStore.subscribe(handleStoreEvent);
   try {
     await loadPrefs();
   } catch (err) {
@@ -2518,7 +2884,7 @@ window.addEventListener('lithium:langchange', () => {
   const editOverlay = $('#edit-overlay');
   if (editOverlay && !editOverlay.classList.contains('hidden')) {
     const titleEl = $('#edit-title');
-    if (titleEl) titleEl.textContent = editingItem ? t('dialog.edit.edit') : t('dialog.edit.add');
+    if (titleEl) titleEl.textContent = editingItemId !== null ? t('dialog.edit.edit') : t('dialog.edit.add');
     const iconBtn = $('#icon-upload-btn');
     if (iconBtn) {
       iconBtn.textContent = pendingIcon ? t('dialog.edit.iconUploadDone') : t('dialog.edit.iconUpload');
@@ -2530,8 +2896,11 @@ window.addEventListener('lithium:langchange', () => {
   // Quarantine prompt (if open): the body text carries the localized count.
   const quarantineOverlay = $('#store-quarantine-overlay');
   if (quarantineOverlay && !quarantineOverlay.classList.contains('hidden')) {
-    renderQuarantinePromptText(getQuarantineStore()?.quarantine.get() ?? null);
+    renderQuarantinePromptText(quarantinePromptRecord ?? getQuarantineStore()?.quarantine.get() ?? null);
   }
+
+  // Store dialog (if open): its question in the new language.
+  rerenderStoreDialog();
 
   // Toast: in-flight messages already committed are intentionally left as-is.
 });

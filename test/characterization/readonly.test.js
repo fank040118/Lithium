@@ -49,7 +49,8 @@ describe('read-only firewall (current behavior)', () => {
     expect(toastOf(page).classList.contains('hidden')).toBe(false);
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     expect(startpageWrites(world)).toEqual([]);
-    expect(world.storage.dump()).toMatchObject({ startpage_grid_columns: 8, _fb_edit_rev: 0, _fb_synced_rev: 0 });
+    expect(world.storage.dump()).toMatchObject({ startpage_grid_columns: 8 });
+    expect(world.storage.dump()).not.toHaveProperty('lithium_data');
     expect(S.requestsOf(world.cloud, 'PATCH')).toHaveLength(0);
     expect(world.cloud.getDoc(S.UID).updateTime).toBe(doc.updateTime);
     expect(page.consoleLog.some((l) => l.includes('Storage write skipped'))).toBe(true);

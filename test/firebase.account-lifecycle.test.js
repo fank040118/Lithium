@@ -3,7 +3,8 @@ import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
 import { canonLink } from './helpers/canonicalItems.js';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { createRoutedFetch, jsonResponse } from './helpers/mockFetch.js';
-import { TEST_UID, setupSignedInFirebase, firestoreGetRoute } from './helpers/setupSignedInFirebase.js';
+import { installGlobalsStore } from './helpers/globalsStore.js';
+import { TEST_UID, setupSignedInFirebase, firestoreGetRoute, markSynced } from './helpers/setupSignedInFirebase.js';
 
 // Re-derived locally: setupSignedInFirebase.js keeps this as a private const,
 // not exported. Same shape as the Firestore doc URL fragment _docUrl() builds
@@ -23,6 +24,7 @@ afterEach(() => {
   delete globalThis.render;
   delete globalThis.getSelectedEngine;
   delete globalThis.normalizeFolderChildItemSizes;
+  delete globalThis.LithiumStore;
   document.body.innerHTML = '';
 });
 
@@ -176,6 +178,7 @@ describe('fbSignOut', () => {
       _fb_cloud_update_time: '1970-01-02T10:17:36.789Z',
     });
     globalThis.chrome = storage;
+    installGlobalsStore();
     const removeSpy = vi.spyOn(storage.storage.local, 'remove');
 
     await fb._loadAuth();
@@ -190,15 +193,13 @@ describe('fbSignOut', () => {
       '_fb_uid',
       '_fb_email_verified',
       '_fb_email',
-      '_fb_cloud_sync_ts',
-      '_fb_cloud_update_time',
     ]);
     expect(storage._data).not.toHaveProperty('_fb_refresh');
     expect(storage._data).not.toHaveProperty('_fb_uid');
     expect(storage._data).not.toHaveProperty('_fb_email_verified');
     expect(storage._data).not.toHaveProperty('_fb_email');
-    expect(storage._data).not.toHaveProperty('_fb_cloud_sync_ts');
-    expect(storage._data).not.toHaveProperty('_fb_cloud_update_time');
+    // Stage 2 Task 14 (spec §17 row 10): the baseline goes Unknown through the store's sync view.
+    expect(storage._data.lithium_sync_transit).toMatchObject({ baselineInvalid: true });
   });
 
   it('cancels a pending sync timer on sign out', async () => {
@@ -263,6 +264,7 @@ describe('fbSignOut', () => {
     storage._data._fb_email_verified = true;
     storage._data._fb_email = 'user@example.com';
     globalThis.items = [{ id: 'leftover-from-account-a' }];
+    await markSynced(fb); // clean leftovers: the landing replaces them silently
     await fb._loadAuth();
 
     const pulled = await fb.syncFromCloud();
@@ -295,7 +297,7 @@ describe('fbSignOut', () => {
       }))],
     });
     globalThis.items = [{ id: 'local-only' }];
-    await fb.markLocalCloudDataChanged();
+    fb.scheduleSyncToCloud();
 
     await fb.syncFromCloud();
     expect(fb.fbGetSyncConflict()).not.toBeNull();

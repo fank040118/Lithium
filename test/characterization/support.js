@@ -1,6 +1,10 @@
 import { createWorld } from '../helpers/world.js';
 import { createCloudDouble } from '../helpers/cloudDouble.js';
 
+// Since stage 2 Task 11 the page loads and writes lithium_data (the startpage_* seeds below are
+// migrated on load and then only read, D20): the synced fields a storage dump holds.
+export { storedFields } from '../helpers/seedStoreRecords.js';
+
 // Shared fixtures for the stage-0 characterization tests (spec §10.2): a multi-page world on the real
 // newtab scripts, one cloud double on the world's clock, and a "signed-in device" storage seed.
 
@@ -90,4 +94,23 @@ export async function signInThroughForm(world, page, email, password = 'pw') {
   page.document.getElementById('login-password').value = password;
   page.document.getElementById('login-submit-btn').click();
   await world.clock.flush();
+}
+
+// Runs `code` on the page and advances the world clock in small steps until the promise it returns
+// settles. Store writes hold the data lock (stage 2 Task 8), and the lock round trip to the
+// background runs on the world clock, so awaiting page.run() alone would never settle.
+// Hazard: every step advances the whole world clock, so unrelated timers (e.g. the upload debounce)
+// may fire before the caller's assertions; assert final state, not "nothing else ran yet".
+export async function runSettled(world, page, code, { stepMs = 10, maxMs = 10000 } = {}) {
+  let settled = false;
+  let value;
+  let error;
+  Promise.resolve(page.run(code)).then(
+    (v) => { settled = true; value = v; },
+    (e) => { settled = true; error = e; },
+  );
+  for (let waited = 0; !settled && waited < maxMs; waited += stepMs) await world.clock.advance(stepMs);
+  if (!settled) throw new Error(`runSettled: ${code} did not settle within ${maxMs} ms`);
+  if (error) throw error;
+  return value;
 }
