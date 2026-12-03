@@ -50,6 +50,16 @@ describe('lock params (spec 4.4 rule 8)', () => {
     expect(validate({ ...P, WAIT_TIMEOUT_MS: sum + 1 })).toEqual([]);
   });
 
+  // Ruling R-FIN3 (final review lock m6): the H rule is NaN-safe like the other rules.
+  it('validateLockParams reports the H rule for a missing or non-numeric H, L or delta', () => {
+    const hRule = (p) => validate(p).some((s) => /must be <= \(L_MS - DELTA_MS\) \/ 3/.test(s));
+    expect(hRule(P)).toBe(false);
+    expect(hRule({ ...P, H_MS: NaN })).toBe(true);
+    expect(hRule({ ...P, H_MS: undefined })).toBe(true);
+    expect(hRule({ ...P, L_MS: undefined })).toBe(true);
+    expect(hRule({ ...P, DELTA_MS: 'x' })).toBe(true);
+  });
+
   it('params object is frozen', () => {
     expect(Object.isFrozen(P)).toBe(true);
     expect(Object.isFrozen(P.RECONNECT_BACKOFF_MS)).toBe(true);

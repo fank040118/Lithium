@@ -28,7 +28,7 @@ const LithiumLockBroker = (() => {
   // is used only for the persisted dataLease, which must outlive this instance (spec 4.4 后台重启).
   function create({ runtime, session, now, wallNow, setTimeout, clearTimeout, params, log }) {
     const say = typeof log === 'function' ? log : () => {};
-    const { L_MS, Q_MS, U_MS, SESSION_FAIL_LIMIT, RECONNECT_BACKOFF_MS } = params;
+    const { L_MS, Q_MS, U_MS, W_MS, SESSION_FAIL_LIMIT, RECONNECT_BACKOFF_MS } = params;
     const instanceId = randomId();
     let grantSeq = 0;
     let ready = false; // lithium_lock_state has been read
@@ -217,6 +217,17 @@ const LithiumLockBroker = (() => {
       return RECONNECT_BACKOFF_MS[Math.min(Math.max(i, 0), RECONNECT_BACKOFF_MS.length - 1)];
     }
 
+    // A session call that has not settled after W counts as failed (ruling R-FIN3): a hung read or
+    // write must reach the existing failure paths (read: wait L + Q; write: failure count, backoff,
+    // unavailable) instead of blocking the broker. A write that times out may still land later.
+    function sessionCall(op, call) {
+      let timer = null;
+      const timeout = new Promise((resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`storage.session.${op} timed out`)), W_MS);
+      });
+      return Promise.race([call(), timeout]).finally(() => clearTimeout(timer));
+    }
+
     // Writes { instanceId, dataLease } and resolves true once it is stored, false if the write
     // failed or the broker is unavailable (the retry loop then writes currentLease). A lease counts
     // as stored from the moment its write is issued; it counts as cleared only once a clear lands.
@@ -240,7 +251,7 @@ const LithiumLockBroker = (() => {
     function writeState(dataLease) {
       const run = writeChain.then(async () => {
         try {
-          await session.set({ [STATE_KEY]: { instanceId, dataLease } });
+          await sessionCall('set', () => session.set({ [STATE_KEY]: { instanceId, dataLease } }));
         } catch (err) {
           sessionFailures += 1;
           say('writing lock state failed', sessionFailures, err && err.message);
@@ -541,7 +552,7 @@ const LithiumLockBroker = (() => {
         started = (async () => {
           let waitMs = 0;
           try {
-            const got = await session.get(STATE_KEY);
+            const got = await sessionCall('get', () => session.get(STATE_KEY));
             const state = got ? got[STATE_KEY] ?? null : null;
             if (state !== null && !isLockState(state)) throw new Error('malformed lock state');
             const lease = state === null ? null : state.dataLease;

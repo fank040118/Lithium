@@ -447,6 +447,41 @@ describe('background lock broker: restart', () => {
     expect(c.grantFor('c1').at).toBe(startAt + L_MS + Q_MS);
   });
 
+  // Ruling R-FIN3 (final review lock m5): a session call that never settles is a failure after W.
+  it('a start read that never settles counts as failed after W, then waits L + Q', async () => {
+    let startAt = 0;
+    startWorld({ before: (w) => { startAt = w.clock.now(); w.session.delayNext('get', { commitMs: Infinity }); } });
+    const { L_MS, Q_MS, W_MS } = params();
+    const a = await hello('page-a');
+    await request(a, 'a1', 'data', 'ha');
+    await advanceTo(startAt + W_MS - 1);
+    expect(logged('reading lock state failed')).toBe(false);
+    await advanceTo(startAt + W_MS);
+    expect(logged('reading lock state failed')).toBe(true);
+    await advanceTo(startAt + W_MS + L_MS + Q_MS - 1);
+    expect(a.grantFor('a1')).toBeNull();
+    await advanceTo(startAt + W_MS + L_MS + Q_MS);
+    expect(a.grantFor('a1').at).toBe(startAt + W_MS + L_MS + Q_MS);
+  });
+
+  it('a lease write that never settles counts as failed after W: the grant is retried after a backoff', async () => {
+    startWorld();
+    const { RECONNECT_BACKOFF_MS, W_MS } = params();
+    const a = await hello('page-a');
+    world.session.delayNext('set', { commitMs: Infinity });
+    const t0 = world.clock.now();
+    await request(a, 'a1', 'data', 'ha');
+    await advanceTo(t0 + W_MS - 1);
+    expect(logged('writing lock state failed')).toBe(false);
+    await advanceTo(t0 + W_MS);
+    expect(logged('writing lock state failed')).toBe(true);
+    expect(a.grantFor('a1')).toBeNull();
+    expect(debugState().unavailable).toBe(false);
+    await advanceTo(t0 + W_MS + RECONNECT_BACKOFF_MS[0]);
+    expect(a.grantFor('a1').at).toBe(t0 + W_MS + RECONNECT_BACKOFF_MS[0]);
+    expect(lockState().dataLease.grantId).toBe(a.grantFor('a1').grantId);
+  });
+
   it('consecutive session failures deny with unavailable and suppress welcome, recovery resumes', async () => {
     startWorld();
     const { H_MS, SESSION_FAIL_LIMIT, RECONNECT_BACKOFF_MS } = params();
@@ -534,7 +569,8 @@ describe('background lock broker: unsettled reports across a restart', () => {
   });
 
   it('the U cap of a report received before the start read counts from the hello', async () => {
-    const { b, t0, helloAt } = await restartScenario((g) => g.grantId, { readMs: 5000 });
+    // A slow read, still under W (ruling R-FIN3: a read that takes W counts as failed).
+    const { b, t0, helloAt } = await restartScenario((g) => g.grantId, { readMs: 4000 });
     const { L_MS, Q_MS, U_MS } = params();
     expect(helloAt + U_MS).toBeGreaterThan(t0 + L_MS + Q_MS);
     await advanceTo(helloAt + U_MS - 1);
@@ -544,15 +580,15 @@ describe('background lock broker: unsettled reports across a restart', () => {
   });
 
   it('a page disconnecting before the start read still holds the data lock until disconnect + Q', async () => {
-    // Killed 1s before the lease ends and the read takes 5s, so the lease wait (t0 + L + Q) is over
-    // before the read finishes; only the reporting page's disconnect + Q holds B back.
-    const { a2, b, t0 } = await restartScenario((g) => g.grantId, { killAfter: 19000, readMs: 5000 });
+    // Killed 1s before the lease ends and the read takes 4s (under W), so the lease wait (t0 + L + Q)
+    // is over before the read finishes; only the reporting page's disconnect + Q holds B back.
+    const { a2, b, t0 } = await restartScenario((g) => g.grantId, { killAfter: 19000, readMs: 4000 });
     const { L_MS, Q_MS } = params();
     const disconnectAt = t0 + 22000;
     await advanceTo(disconnectAt);
     a2.port.disconnect();
     await world.clock.flush();
-    expect(disconnectAt + Q_MS).toBeGreaterThan(t0 + 19000 + 5000);
+    expect(disconnectAt + Q_MS).toBeGreaterThan(t0 + 19000 + 4000);
     expect(disconnectAt + Q_MS).toBeGreaterThan(t0 + L_MS + Q_MS);
     await advanceTo(disconnectAt + Q_MS - 1);
     expect(b.grantFor('b1')).toBeNull();

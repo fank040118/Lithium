@@ -33,7 +33,7 @@
   // Returns the violations of spec 4.4 rule 8 as strings; an empty array means the params are valid.
   function validateLockParams(p) {
     const problems = [];
-    if (p.H_MS > (p.L_MS - p.DELTA_MS) / 3) {
+    if (!(p.H_MS <= (p.L_MS - p.DELTA_MS) / 3)) {
       problems.push(`H_MS (${p.H_MS}) must be <= (L_MS - DELTA_MS) / 3 (${(p.L_MS - p.DELTA_MS) / 3})`);
     }
     if (!(p.H_MS < 30000)) {
