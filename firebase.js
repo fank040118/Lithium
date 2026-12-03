@@ -692,7 +692,7 @@ function _getCloudBaseline() {
 // baseline written) since this page loaded its baseline into memory.
 
 // StorageRead = { ok: false }
-//             | { ok: true, authCleared, baselinePresent, stored, storedValid }
+//             | { ok: true, view, authCleared, baselinePresent, stored, storedValid }
 // One fresh LithiumStore.readSyncView (one storage get, no cache): authCleared
 // from its authPresent; stored is the view's baseline. The store reads a
 // missing, flagged or I1-failing baseline as Unknown (ruling F9), so
@@ -712,6 +712,7 @@ async function _readSyncStorage() {
   const stored = _baselineFromView(read.view.baseline);
   return {
     ok: true,
+    view: read.view,
     authCleared: !read.authPresent,
     baselinePresent: stored.kind !== 'unknown',
     stored,
@@ -1289,6 +1290,12 @@ function _clearConflictPending() {
   _conflictPending = null;
 }
 
+// Addendum B 0.9: the account switch's empty-cloud conflict (its own dialog
+// variant, "bring the current shortcuts" / "start blank").
+function _isSwitchEmptyConflict(info) {
+  return !!info && !!info.isAccountSwitch && _isConflictCloudAbsent(info);
+}
+
 // Shallow copy so callers can read the pending conflict without mutating it.
 // Returns null when no conflict is pending.
 function fbGetSyncConflict() {
@@ -1313,11 +1320,17 @@ function _notifySyncConflict(info) {
 // Resolve a pending sync conflict by explicit user choice:
 //   'cloud' — apply the cloud snapshot unconditionally (drops local edits).
 //   'local' — upload the local state over the cloud version the user saw.
-// Both are executor tasks (spec §5.1); this entry point only validates and
+//   'blank' — only for the account switch's empty-cloud conflict (addendum B
+//     0.9): back up the local record and start the new account from the
+//     default data, uploading nothing until the first edit.
+// All are executor tasks (spec §5.1); this entry point only validates and
 // queues. Returns { ok: boolean, code?: string } so the host can react to each
-// failure mode. Both branches are fail-safe: a failure never silently picks a
+// failure mode. Every branch is fail-safe: a failure never silently picks a
 // winner.
-async function fbResolveSyncConflict(choice) {
+// options.keepLocalCid: the local cid the switch-empty dialog showed when it
+// offered "bring the current shortcuts" (R4-3); that choice then uploads only
+// that very record (_keepLocalRefusal). Ordinary conflicts pass none.
+async function fbResolveSyncConflict(choice, { keepLocalCid = null } = {}) {
   // From here to _enqueueSync is one synchronous block (no await): the pending
   // conflict choose-local captures is the one these checks saw.
   if (!fbIsSignedIn() || !fbIsEmailVerified()) {
@@ -1326,7 +1339,13 @@ async function fbResolveSyncConflict(choice) {
   if (!_conflictPending) {
     return { ok: false, code: 'no-conflict' };
   }
-  if (choice !== 'cloud' && choice !== 'local') {
+  if (choice !== 'cloud' && choice !== 'local' && choice !== 'blank') {
+    return { ok: false, code: 'invalid-choice' };
+  }
+  // R3-5: "start blank" answers only the switch-empty conflict; a pending one
+  // re-recorded since the dialog rendered (e.g. the cloud filled meanwhile) is
+  // not turned into another choice.
+  if (choice === 'blank' && !_isSwitchEmptyConflict(_conflictPending)) {
     return { ok: false, code: 'invalid-choice' };
   }
 
@@ -1336,7 +1355,19 @@ async function fbResolveSyncConflict(choice) {
     const captured = { cloudState: _conflictPending.cloudState, cloudRaw: _conflictPending.cloudRaw };
     task = _enqueueSync({
       kind: 'resolve-local', auto: false, captured,
-      run: (ctx) => _resolveLocalTask(ctx, captured).catch(_markSyncErrorAndThrow),
+      run: (ctx) => {
+        ctx.keepLocalCid = typeof keepLocalCid === 'string' ? keepLocalCid : null;
+        return _resolveLocalTask(ctx, captured).catch(_markSyncErrorAndThrow);
+      },
+    });
+  } else if (choice === 'blank') {
+    // As choose-local, the empty-cloud mark the user saw is checked at dequeue;
+    // the record replaced is the one on display now (D10, as choose-cloud).
+    const captured = { cloudState: _conflictPending.cloudState, cloudRaw: _conflictPending.cloudRaw };
+    const expectedCid = globalThis.LithiumStore.snapshot().cid;
+    task = _enqueueSync({
+      kind: 'resolve-blank', auto: false, captured,
+      run: (ctx) => _resolveBlankTask(ctx, expectedCid).catch(_markSyncErrorAndThrow),
     });
   } else {
     // D10: the landing replaces the local state the user saw when choosing,
@@ -1421,6 +1452,10 @@ async function _resolveCloudTask(ctx, expectedLocal = null) {
   _lastSyncError = null;
   _updateSyncUI();
   const pull = await _pullCore(ctx, { mode: 'resolve-cloud', trigger: 'resolve-cloud', expectedLocal });
+  // Addendum B 0.9 (N2): on an account switch an empty cloud never imports the
+  // local data: a pristine record adopted it (resolved), anything else was
+  // recorded as the switch-empty conflict and is asked again (its dialog).
+  if (pull.outcome === 'switch-adopted-empty') return { resolved: true };
   if (pull.outcome === 'cloud-empty') return _resolveCloudImport(ctx, { switching });
   if (!pull.applied) return { resolved: false, reason: pull.outcome };
   return { resolved: true };
@@ -1458,6 +1493,59 @@ async function _resolveCloudImport(ctx, { switching = false } = {}) {
   const r = await _pushCore(ctx);
   if (!r.uploaded) return stop(r.reason);
   return { resolved: true, code: 'no-cloud-data' };
+}
+
+// "Start blank" task body (addendum B 0.9, R3-1 .. R3-5, R4-2, R4-5), after
+// the dequeue guards (the switch-empty mark captured at click time is still
+// the pending one). The cloud is judged again (mode 'blank'): data there now
+// re-asks as an ordinary switch conflict (a lossy cloud backed up first), the
+// same content lands as usual, still empty is blank-ready. Then
+// LithiumStore.resetToDefaults replaces the record the user saw (expectedCid)
+// under the sync view that pull read: the local record is backed up, a
+// pristine default record and the new account's empty baseline (no synced
+// cid) are written, and nothing is uploaded until the first edit (D7).
+// local-changed / view-changed (and write-unknown, after a refresh): while the
+// switch-empty conflict is still pending the cloud is judged once more and the
+// dialog re-rendered for another click (nothing written automatically);
+// otherwise another page resolved it and this ends silently.
+// Resolves { resolved: true } | { resolved: false, reason }; a failed GET rejects.
+async function _resolveBlankTask(ctx, expectedCid) {
+  const stop = (reason) => {
+    _syncState = 'idle';
+    _updateSyncUI();
+    return { resolved: false, reason };
+  };
+  const uid = _uid;
+  _syncState = 'downloading';
+  _lastSyncError = null;
+  _updateSyncUI();
+  const pull = await _pullCore(ctx, { mode: 'blank', trigger: 'resolve-blank' });
+  if (pull.applied) return { resolved: true };
+  if (pull.outcome !== 'blank-ready') return stop(pull.outcome);
+  const r = await LithiumStore.resetToDefaults({
+    expectedCid, expectedView: pull.view, sessionId: ctx.sessionId, uid, baseline: _baselineToView(pull.baseline),
+  });
+  if (!ctx.alive() || r.status === 'session-changed') return stop('session-changed');
+  if (r.status === 'ok') {
+    _adoptSyncView(r.view, ctx.epoch);
+    _clearConflictPending();
+    _inflightUpload = null;
+    _syncState = 'idle';
+    _updateSyncUI();
+    return { resolved: true };
+  }
+  if (r.status === 'write-unknown') await LithiumStore.refresh();
+  if (r.status === 'local-changed' || r.status === 'view-changed' || r.status === 'write-unknown') {
+    if (!ctx.alive()) return stop('session-changed');
+    if (!_isSwitchEmptyConflict(_conflictPending)) return stop('no-conflict');
+    const again = await _pullCore(ctx, { mode: 'blank', trigger: 'resolve-blank' });
+    if (again.applied) return { resolved: true };
+    return stop(again.outcome === 'blank-ready' ? 'local-changed' : again.outcome);
+  }
+  if (r.status === 'read-only') return stop('storage-read-only');
+  if (r.status === 'aborted') return stop('write-failed');
+  // lock-unavailable, lock-timeout, lock-lost, write-failed: the dialog stays.
+  return stop(r.status);
 }
 
 // Sets the sync error state for a failing task body before it settles, so the
@@ -1549,7 +1637,7 @@ async function _drainSyncQueue() {
 // `reason`).
 function _skipResult(kind, reason) {
   if (kind === 'pull') return { applied: false, outcome: reason };
-  if (kind === 'resolve-local' || kind === 'resolve-cloud') return { resolved: false, reason };
+  if (kind === 'resolve-local' || kind === 'resolve-cloud' || kind === 'resolve-blank') return { resolved: false, reason };
   return { uploaded: false, reason };
 }
 
@@ -1623,12 +1711,15 @@ async function _dequeueGuard(task, ctx) {
     }
     return skip('conflict-pending');
   }
-  // The conflict choices need the conflict still pending; choose-local also
-  // needs the cloud version it captured at enqueue (a pull queued ahead may
-  // have updated it — the dialog was refreshed by that pull).
-  if (task.kind === 'resolve-local' || task.kind === 'resolve-cloud') {
+  // The conflict choices need the conflict still pending; choose-local and
+  // start-blank also need the cloud version they captured at enqueue (a pull
+  // queued ahead may have updated it — the dialog was refreshed by that pull).
+  // Start-blank is no upload: a pending quarantine does not skip it (it
+  // clears the quarantine, R3-7); an account deletion drops it as
+  // session-changed, as choose-cloud.
+  if (task.kind === 'resolve-local' || task.kind === 'resolve-cloud' || task.kind === 'resolve-blank') {
     if (!_conflictPending) return skip('no-conflict');
-    if (task.kind === 'resolve-local'
+    if ((task.kind === 'resolve-local' || task.kind === 'resolve-blank')
         && (_conflictPending.cloudState !== task.captured.cloudState
           || _conflictPending.cloudRaw !== task.captured.cloudRaw)) {
       return skip('conflict');
@@ -1673,18 +1764,21 @@ function _resetSession() {
 // cid, in ONE store write (LithiumStore.updateSync, stage 2 ruling F8). Shared
 // by every adoption and upload success. syncedCid must have been captured by
 // the caller in the same synchronous block as the payload or adopt decision it
-// describes (spec §6.5, D16); omitted, the synced cid stays as it is.
+// describes (spec §6.5, D16); omitted, the synced cid stays as it is — unless
+// the view read in the lock names another account (or none, a first sign-in):
+// that synced cid describes no version of this account's cloud, so it is
+// cleared (D6; addendum B 0.9).
 // Returns false when the session changed (stop, no more writes); a write the
 // store did not make throws storage-unavailable.
 async function _adoptCloudVersion(ctx, baseline, { syncedCid } = {}) {
   const epoch = _authEpoch;
   const uid = _uid;
-  const r = await LithiumStore.updateSync((view) => ({
-    ...view,
-    baseline: _baselineToView(baseline),
-    baseUid: uid,
-    ...(syncedCid !== undefined ? { syncedCid } : {}),
-  }));
+  const r = await LithiumStore.updateSync((view) => {
+    let synced = {};
+    if (syncedCid !== undefined) synced = { syncedCid };
+    else if (view.baseUid !== uid) synced = { syncedCid: null };
+    return { ...view, baseline: _baselineToView(baseline), baseUid: uid, ...synced };
+  });
   if (!ctx.alive() || r.status === 'session-changed') return false;
   if (r.status !== 'ok') {
     throw new CloudSyncError('storage-unavailable', 0, new Error(`Sync view not written: ${r.status}`));
@@ -1824,11 +1918,16 @@ function _needsCompare(record, syncedCid) {
 // Returns a PushResult skip to stop with, or null to go on and PATCH.
 //   cloud-empty: the pull set the Absent / empty-document baseline; the PATCH
 //     that follows is the import, whether or not the local state is dirty
-//     (spec §5.3, §6.2).
+//     (spec §5.3, §6.2). Never on an account switch (addendum B 0.9): there
+//     the pull asks (a conflict) or, over a pristine record, adopts the empty
+//     cloud (switch-adopted-empty: up-to-date).
 //   conflict / any non-landing outcome: stop with that reason.
 //   landed or adopted: only edits the pull did not cover are left to upload.
 function _uploadStopAfterPull(pull) {
   if (pull.outcome === 'cloud-empty') return null;
+  // Addendum B 0.9 (R3-8): a pristine record adopted an account switch's empty
+  // cloud; there is nothing to upload until the first edit.
+  if (pull.outcome === 'switch-adopted-empty') return { uploaded: false, reason: 'up-to-date' };
   if (pull.outcome === 'conflict') return { uploaded: false, reason: 'conflict' };
   if (pull.outcome !== 'applied' && pull.outcome !== 'unchanged' && pull.outcome !== 'adopted') {
     return { uploaded: false, reason: pull.outcome };
@@ -1922,6 +2021,17 @@ function _storeStateRefusal(record) {
   return null;
 }
 
+// Addendum B 0.9 (R4-4): "bring the current shortcuts" from the switch-empty
+// dialog (ctx.keepLocalCid, set by that choice only) uploads the very record
+// the dialog showed: a record changed since (another page's edit, or its
+// "start blank" landing a pristine record) is refused as local-changed and
+// the dialog asks again. Not part of _storeStateRefusal: a first sign-in's
+// pristine empty-cloud import (§17 row 47) is not affected.
+function _keepLocalRefusal(ctx, record) {
+  if (!ctx.keepLocalCid) return null;
+  return record.cid !== ctx.keepLocalCid || record.pristine === true ? 'local-changed' : null;
+}
+
 // Ruling R-T13d / R-T13e: why an upload task's (requireDescent) payload snapshot
 // `record` must not be PATCHed (a skip reason), or null to send it: the record
 // itself, after _storeStateRefusal. An internal pull's empty-cloud import
@@ -1983,6 +2093,7 @@ async function _pushCore(ctx, { precondition, requireDescent = false, manual = f
   // reported as initializing, not read-only (its own toast).
   const refusal = _storeStateRefusal(record)
     ?? (record.fields === null ? 'storage-read-only' : null)
+    ?? _keepLocalRefusal(ctx, record)
     ?? (requireDescent ? _descentRefusal(ctx, record, manual) : null);
   if (refusal) {
     _syncState = 'idle';
@@ -2118,6 +2229,9 @@ async function _pullCore(ctx, {
     _updateSyncUI();
     return { applied: false, outcome: 'session-changed' };
   };
+  // Addendum B 0.9: a real account switch (a previous baseline account other
+  // than this one), taken before the GET; see switchEmpty below.
+  const switching = _needsSwitchPull();
 
   const doc = await _fsGet();
 
@@ -2135,6 +2249,15 @@ async function _pullCore(ctx, {
     _syncState = 'idle';
     _updateSyncUI();
     return { applied: false, outcome: cleared };
+  }
+
+  // Addendum B 0.9 (R4-5): "start blank" answers only its switch-empty
+  // conflict; resolved meanwhile (another page's choice, the resolved-switch
+  // rule), this pull ends without touching anything.
+  if (mode === 'blank' && !_isSwitchEmptyConflict(_conflictPending)) {
+    _syncState = 'idle';
+    _updateSyncUI();
+    return { applied: false, outcome: 'no-conflict' };
   }
 
   // While a conflict is pending, every pull but choose-cloud's follows the
@@ -2172,6 +2295,37 @@ async function _pullCore(ctx, {
     return { applied: false, outcome: 'cloud-empty', cloud };
   };
 
+  // Addendum B 0.9 (D18, review C1): on an account switch an empty cloud is
+  // never cloudEmpty's "adopt, upload, importable" in any mode: the local data
+  // may only go into the new account through the user's choice.
+  //  - "start blank" re-judging its own switch-empty conflict (mode 'blank',
+  //    R4-2): blank-ready with this baseline and the sync view this pull read
+  //    (the resetToDefaults CAS), whatever the local record;
+  //  - a pristine local record: nothing to bring along; the empty baseline is
+  //    adopted with no synced cid and nothing is uploaded until the first edit
+  //    (switch-adopted-empty, R3-8);
+  //  - otherwise the switch-empty conflict (markCloudAbsent's shape; the
+  //    baseline still names the previous account, so it is an account switch)
+  //    and its dialog.
+  // ctx.emptyCloudCid stays null: no internal pull makes an import candidate.
+  const switchEmpty = async (baseline, cloudState, cloudRaw, cloudUpdateTime) => {
+    if (mode === 'blank' && _isSwitchEmptyConflict(_conflictPending)) {
+      _syncState = 'idle';
+      _updateSyncUI();
+      return { applied: false, outcome: 'blank-ready', baseline, view: read.view };
+    }
+    const local = _storeSnapshot();
+    if (local && local.pristine === true && local.fields !== null && typeof local.cid === 'string') {
+      _syncState = 'idle';
+      _updateSyncUI();
+      if (!(await _adoptCloudVersion(ctx, baseline, { syncedCid: null }))) return sessionChanged();
+      _clearConflictPending();
+      _updateSyncUI();
+      return { applied: false, outcome: 'switch-adopted-empty', cloud: cloudState };
+    }
+    return markCloudAbsent(cloudState, cloudRaw, cloudUpdateTime);
+  };
+
   // An in-flight snapshot hit: adopt the GET's raw string as the baseline
   // without landing anything (the cloud content is our own payload). The
   // cloud holds the record cidAtStart, which becomes the synced cid (D16): the
@@ -2193,6 +2347,7 @@ async function _pullCore(ctx, {
   };
 
   if (!doc) {
+    if (switching) return switchEmpty({ kind: 'absent' }, 'not-found', null, 0);
     return pendingRules ? markCloudAbsent('not-found', null, 0) : cloudEmpty({ kind: 'absent' }, 'not-found');
   }
 
@@ -2207,6 +2362,7 @@ async function _pullCore(ctx, {
   const cloudTsMs = _updateTimeToMs(cloudUpdateTime);
 
   if (!doc.fields) {
+    if (switching) return switchEmpty(cloudBaseline, 'empty', cloudUpdateTime, cloudTsMs);
     return pendingRules
       ? markCloudAbsent('empty', cloudUpdateTime, cloudTsMs)
       : cloudEmpty(cloudBaseline, 'empty');
@@ -2602,7 +2758,8 @@ function _onStoreEvent(event) {
 }
 
 // A sync event (or, while a conflict is pending, a data event): re-read the
-// stored sync view. Only a read that nothing else's write of the in-memory
+// stored sync view. First, a pending account-switch conflict another page has
+// resolved is dropped (addendum B 0.9, see below). Only a read that nothing else's write of the in-memory
 // view overlapped (_syncViewSeq) is used: the synced cid follows it as
 // before. Then, when the stored view names this account's cloud version
 // (_viewDescribesCloud):
@@ -2641,6 +2798,18 @@ async function _afterSyncEvent() {
     untouched = seq === _syncViewSeq;
   }
   if (!untouched) return;
+  // Addendum B 0.9 (R3-2): another page resolved this page's account switch
+  // (its keep-local import, its "start blank", or a landing for this account):
+  // the stored view now names this account, which this page's memory does not
+  // yet. Adopt it and drop the switch conflict and its dialog. Before the
+  // _viewDescribesCloud return: "start blank" writes no synced cid.
+  if (_conflictPending && _conflictPending.isAccountSwitch && _uid
+      && view.baseUid === _uid && view.baseUid !== _baselineUid) {
+    _adoptSyncView(view, epoch);
+    _clearConflictPending();
+    _updateSyncUI();
+    return;
+  }
   _syncedCid = view.syncedCid || null;
   _syncViewSeq += 1;
   if (!_viewDescribesCloud(view)) return;
@@ -2842,7 +3011,9 @@ function _manualUploadToast(r) {
 function _manualPullToast(pull) {
   if (pull?.applied) return { key: 'toast.syncDownloaded', kind: 'default' };
   switch (pull?.outcome) {
-    case 'cloud-empty': return { key: 'toast.syncNoCloudData', kind: 'default' };
+    case 'cloud-empty':
+    case 'switch-adopted-empty':
+      return { key: 'toast.syncNoCloudData', kind: 'default' };
     case 'conflict':
     case 'session-changed':
     case 'not-signed-in':
@@ -2929,6 +3100,7 @@ function _getSyncDebugState() {
     accountDeleting: _accountDeleting,
     inflightUpload: _inflightUpload,
     uploadScheduled: _syncTimer !== null,
+    uploadDeferredForInit: _uploadDeferredForInit,
     syncBusy: _syncCurrent !== null || _syncQueue.length > 0,
   };
 }
@@ -3282,6 +3454,11 @@ function _showDeleteAccountConfirm() {
 // `_conflictLocalTooLarge` (the local data cannot be uploaded; recomputed by
 // every render, display only — choose-local still checks for itself).
 let _conflictInfo = null;
+// What the dialog's two choice buttons send, fixed when it renders (addendum B
+// 0.9, R3-5 / R4-3): the switch-empty variant sends "bring the current
+// shortcuts" with the local cid it showed and "start blank"; every other
+// conflict sends plain 'local' / 'cloud' and captures no cid.
+let _conflictChoices = { local: { choice: 'local', options: {} }, cloud: { choice: 'cloud', options: {} } };
 let _conflictResolving = false;
 let _conflictSigningOut = false;
 let _conflictLocalTooLarge = false;
@@ -3351,10 +3528,22 @@ function _localPayloadTooLarge() {
   }
 }
 
+// The dialog's choice button `id` reads `key` (its data-i18n too, so a page
+// re-translation keeps the variant's label).
+function _setConflictChoiceLabel(id, key) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.dataset.i18n = key;
+  el.textContent = t(key);
+}
+
 function _renderSyncConflictDialog(info) {
   if (!info) return;
   const isSwitch = !!info.isAccountSwitch;
   const cloudAbsent = _isConflictCloudAbsent(info);
+  // Addendum B 0.9: an account switch to an empty cloud is a new account with
+  // nothing in it yet, not a cloud "deleted or cleared".
+  const switchEmpty = _isSwitchEmptyConflict(info);
   _conflictLocalTooLarge = _localPayloadTooLarge();
   const textEl = document.getElementById('sync-conflict-text');
   if (textEl) {
@@ -3363,12 +3552,27 @@ function _renderSyncConflictDialog(info) {
     // With the local data too large as well, one text explains both (the
     // separate limit note stays hidden).
     let key = isSwitch ? 'dialog.syncConflict.textSwitch' : 'dialog.syncConflict.text';
-    if (cloudAbsent) {
+    if (switchEmpty) {
+      key = _conflictLocalTooLarge
+        ? 'dialog.syncConflict.switchEmpty.textTooLarge'
+        : 'dialog.syncConflict.switchEmpty.text';
+    } else if (cloudAbsent) {
       key = _conflictLocalTooLarge
         ? 'dialog.syncConflict.cloudAbsentTooLarge'
         : 'dialog.syncConflict.cloudAbsent';
     }
     textEl.textContent = t(key);
+  }
+  _setConflictChoiceLabel('sync-conflict-use-local',
+    switchEmpty ? 'dialog.syncConflict.switchEmpty.keepLocal' : 'dialog.syncConflict.useLocal');
+  _setConflictChoiceLabel('sync-conflict-use-cloud',
+    switchEmpty ? 'dialog.syncConflict.switchEmpty.startBlank' : 'dialog.syncConflict.useCloud');
+  if (switchEmpty) {
+    const snap = _storeSnapshot();
+    const localCid = snap && typeof snap.cid === 'string' ? snap.cid : null;
+    _conflictChoices = { local: { choice: 'local', options: { keepLocalCid: localCid } }, cloud: { choice: 'blank', options: {} } };
+  } else {
+    _conflictChoices = { local: { choice: 'local', options: {} }, cloud: { choice: 'cloud', options: {} } };
   }
 
   const warnEl = document.getElementById('sync-conflict-account-warn');
@@ -3420,6 +3624,8 @@ function _renderSyncConflictDialog(info) {
 function _applyConflictControls() {
   const busy = _conflictResolving || _conflictSigningOut;
   const cloudAbsent = _isConflictCloudAbsent(_conflictInfo);
+  // The switch-empty variant's "start blank" needs nothing from the cloud.
+  const switchEmpty = _isSwitchEmptyConflict(_conflictInfo);
   const tooLarge = !!_conflictInfo && _conflictLocalTooLarge;
   const set = (id, disabled) => {
     const el = document.getElementById(id);
@@ -3440,7 +3646,7 @@ function _applyConflictControls() {
   // With both states the limit note is hidden and the body text explains.
   setChoice('sync-conflict-use-local',
     tooLarge ? (cloudAbsent ? 'sync-conflict-text' : 'sync-conflict-limit') : null);
-  setChoice('sync-conflict-use-cloud', cloudAbsent ? 'sync-conflict-cloud-empty' : null);
+  setChoice('sync-conflict-use-cloud', cloudAbsent && !switchEmpty ? 'sync-conflict-cloud-empty' : null);
   set('sync-conflict-signout', busy);
   set('sync-conflict-defer', _conflictResolving);
 }
@@ -3520,6 +3726,14 @@ function _conflictErrorKey(code) {
   switch (code) {
     case 'cloud-changed': return 'dialog.syncConflict.cloudChanged';
     case 'payload-too-large': return 'dialog.syncConflict.payloadTooLarge';
+    // Addendum B 0.9: the switch-empty choices found the local record changed
+    // since the dialog showed it (re-rendered with the current one).
+    case 'local-changed': return 'dialog.syncConflict.switchEmpty.localChanged';
+    // "Start blank" could not take the data lock, or its write failed.
+    case 'lock-timeout':
+    case 'lock-lost':
+      return 'store.toast.busy';
+    case 'write-failed': return 'store.toast.writeFailed';
     default: return _syncErrorToastKey(code);
   }
 }
@@ -3540,7 +3754,12 @@ function _setConflictError(code) {
 // failed import after "cloud is empty" leaves that state) -> close + error
 // toast; otherwise keep the dialog open with an inline error — a failed
 // choose-local always lands here, since it keeps the conflict pending (§6.4).
-async function _handleConflictChoice(choice) {
+// The toast of a choice that resolved the conflict.
+const _CONFLICT_CHOICE_TOAST = Object.freeze({
+  local: 'toast.syncUploaded', cloud: 'toast.syncDownloaded', blank: 'toast.syncStartedBlank',
+});
+
+async function _handleConflictChoice(choice, options = {}) {
   if (_conflictResolving) return;
   // Second line of defence behind the disabled buttons: no choice while the
   // dialog's sign-out is running.
@@ -3550,18 +3769,21 @@ async function _handleConflictChoice(choice) {
     _applyConflictControls();
     let r;
     try {
-      r = await fbResolveSyncConflict(choice);
+      r = await fbResolveSyncConflict(choice, options);
     } catch (e) {
       console.error('[firebase] resolve conflict failed', e);
       r = { ok: false, code: 'firestore' };
     }
     if (r?.ok && !r.code) {
       _closeSyncConflictDialog();
-      showToast(t(choice === 'local' ? 'toast.syncUploaded' : 'toast.syncDownloaded'), 'default');
+      showToast(t(_CONFLICT_CHOICE_TOAST[choice] || 'toast.syncUploaded'), 'default');
     } else if (r?.ok && r.code === 'no-cloud-data') {
       _closeSyncConflictDialog();
       showToast(t('toast.syncConflictCloudGone'), 'default');
-    } else if (r?.code === 'no-conflict' || r?.code === 'session-changed' || !fbIsSignedIn()) {
+    } else if (r?.code === 'no-conflict' || r?.code === 'session-changed' || !fbIsSignedIn()
+      // Addendum B 0.9: a switch-empty choice whose local record changed because
+      // another page resolved the switch (its conflict is gone): nothing failed.
+      || (r?.code === 'local-changed' && !fbGetSyncConflict())) {
       _closeSyncConflictDialog();
     } else if (r?.code === 'quarantined' && _reaskQuarantine()) {
       // Addendum A row 14 (§17 row 22): a pending quarantine stops choose-local and
@@ -3571,6 +3793,12 @@ async function _handleConflictChoice(choice) {
     } else if (!fbGetSyncConflict()) {
       _closeSyncConflictDialog();
       showToast(t(_syncErrorToastKey(r?.code)), 'error');
+    } else if (r?.code === 'local-changed' && _conflictInfo) {
+      // Addendum B 0.9 (R4-3): re-render from the pending conflict and the
+      // current local record (its counts, and the cid the next click sends).
+      _conflictInfo = fbGetSyncConflict() || _conflictInfo;
+      _renderSyncConflictDialog(_conflictInfo);
+      _setConflictError(r.code);
     } else if (r?.code === 'payload-too-large' && _conflictInfo) {
       // The local data grew past the limit after the dialog opened (D6
       // fallback). Re-render so the size is rechecked: when it now reads too
@@ -3610,8 +3838,9 @@ function _bindSyncConflictButtons() {
     el.dataset.bound = 'true';
     el.addEventListener('click', handler);
   };
-  bind('sync-conflict-use-local', () => _handleConflictChoice('local'));
-  bind('sync-conflict-use-cloud', () => _handleConflictChoice('cloud'));
+  // What each button sends was fixed when the dialog rendered (_conflictChoices).
+  bind('sync-conflict-use-local', () => _handleConflictChoice(_conflictChoices.local.choice, _conflictChoices.local.options));
+  bind('sync-conflict-use-cloud', () => _handleConflictChoice(_conflictChoices.cloud.choice, _conflictChoices.cloud.options));
   bind('sync-conflict-signout', async () => {
     if (_conflictResolving || _conflictSigningOut) return;
     try {

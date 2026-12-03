@@ -262,3 +262,120 @@ describe('updateSync and readSyncView (spec §17 row 10; ruling F9)', () => {
     expect((await store.readSyncView()).view.baseline).toEqual(known(RAW)); // never from a cache
   });
 });
+
+// Addendum B 0.9 ("start blank" on a switch to an empty cloud; R3-1 .. R3-10, R4-5, R4-6): the
+// local record is backed up whole and replaced by a pristine default record that chains on it,
+// the sync view becomes the new account's empty-cloud baseline with no synced cid, and a pending
+// quarantine is cleared — all in ONE set, after the session, record, cid and view checks in the
+// lock. Until Task 2 the session is the legacy auth keys (_fb_uid / _fb_refresh).
+describe('resetToDefaults (addendum B 0.9)', () => {
+  const VIEW = { baseline: known(RAW), baseUid: 'old-uid', syncedCid: 'c2' };
+  const signedIn = (uid = 'new-uid') => ({ _fb_uid: uid, _fb_refresh: 'r' });
+  const viewKeys = { ...baselineKeys(), _fb_sync_baseline_uid: 'old-uid', lithium_sync_transit: { schema: 1, syncedCid: 'c2', baselineInvalid: false } };
+  const reset = (store, over = {}) => store.resetToDefaults({
+    expectedCid: 'c3', expectedView: VIEW, sessionId: null, uid: 'new-uid', baseline: { kind: 'absent' }, ...over,
+  });
+  const backupKeys = () => Object.keys(h.cs._data).filter((k) => k.startsWith('lithium_backup_'));
+
+  it('resetToDefaults writes backup, pristine record and sync view in one set', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(NOW);
+    const store = await loaded({ ...viewKeys, ...signedIn() });
+    const before = stored();
+
+    const result = await reset(store);
+
+    expect(result).toEqual({ status: 'ok', view: { baseline: { kind: 'absent' }, baseUid: 'new-uid', syncedCid: null } });
+    expect(h.setSpy).toHaveBeenCalledTimes(1);
+    const backupKey = `lithium_backup_${NOW}`;
+    expect(h.setKeys()).toEqual([
+      '_fb_cloud_sync_ts', '_fb_cloud_update_time', '_fb_sync_baseline_uid', backupKey, 'lithium_data',
+      'lithium_quarantine', 'lithium_sync_transit',
+    ]);
+    expect(h.cs._data[backupKey]).toEqual(before);
+    expect(stored()).toMatchObject({ inc: 'inc0', rev: 4, base: 'c3', pristine: true, editTs: NOW, fields: defaults() });
+    expect(stored().anc.slice(0, 3)).toEqual([stored().cid, 'c3', 'c2']);
+    expect(h.cs._data.lithium_quarantine).toBeNull();
+    expect((await store.readSyncView()).view).toEqual(result.view);
+    expect(store.snapshot()).toMatchObject({ cid: stored().cid, pristine: true, fields: defaults() });
+    expect(h.eventNames()).toEqual(['data:self']);
+    expect(h.events[0]).toMatchObject({ kind: 'reset' });
+  });
+
+  it.each([
+    ['signed out', {}],
+    ['switched to account C', signedIn('c-uid')],
+  ])('start blank whose session changed during the lock wait writes nothing (%s)', async (_, auth) => {
+    const store = await loaded({ ...viewKeys, ...auth });
+    expect(await reset(store)).toEqual({ status: 'session-changed' });
+    expect(h.writes()).toBe(0);
+  });
+
+  it('a moved cid is local-changed and a changed view is view-changed, both with zero writes', async () => {
+    const store = await loaded({ ...viewKeys, ...signedIn() });
+    expect(await reset(store, { expectedCid: 'c2' })).toEqual({ status: 'local-changed', cid: 'c3' });
+    expect(await reset(store, { expectedView: { ...VIEW, syncedCid: 'other' } })).toEqual({ status: 'view-changed' });
+    expect(h.writes()).toBe(0);
+    expect(backupKeys()).toEqual([]);
+  });
+
+  it('view-changed is not reported when the view is unchanged in a different raw form', async () => {
+    // An extra transit field and a reordered view: the same SyncView.
+    const store = await loaded({ ...viewKeys, lithium_sync_transit: { schema: 1, baselineInvalid: false, syncedCid: 'c2', extra: 1 }, ...signedIn() });
+    const reordered = { syncedCid: 'c2', baseUid: 'old-uid', baseline: { raw: RAW, kind: 'known' } };
+    expect(await reset(store, { expectedView: reordered })).toMatchObject({ status: 'ok' });
+  });
+
+  it('start blank over a pending quarantine clears it and backs up the lossy record', async () => {
+    const lossy = record({ fields: { ...defaults(), items: [link(), { id: 'x', type: 'mystery' }] } });
+    const pending = { origin: 'local', droppedCount: 1, backupKey: 'lithium_backup_1', consent: null, at: 1, cloudBackupKeys: [] };
+    const store = await loaded({ lithium_data: lossy, lithium_quarantine: pending, lithium_backup_1: { old: true }, ...viewKeys, ...signedIn() });
+    expect(store.status().quarantined).toBe(true);
+    const before = stored(); // what the load left (it may have rebuilt the lossy record)
+    const backupsBefore = backupKeys();
+
+    expect(await reset(store, { expectedCid: before.cid })).toMatchObject({ status: 'ok' });
+
+    const added = backupKeys().filter((k) => !backupsBefore.includes(k));
+    expect(added).toHaveLength(1);
+    expect(h.cs._data[added[0]]).toEqual(before);
+    expect(h.cs._data.lithium_backup_1).toEqual({ old: true }); // Q13: an earlier backup stays
+    expect(h.cs._data.lithium_quarantine).toBeNull();
+    expect(store.status().quarantined).toBe(false);
+    expect(h.eventNames()).toEqual(['data:self', 'quarantine']);
+  });
+
+  it('a read-only store, a lock timeout and an invalid record are refused with zero writes', async () => {
+    let store = await loaded({ lithium_data: record({ schema: 2 }), ...viewKeys, ...signedIn() });
+    expect(await reset(store)).toEqual({ status: 'read-only', readOnlyReason: 'unsupported-schema' });
+    unloadStoreModule();
+    loadStoreModule({ storage: createMockChromeStorage().storage });
+    store = await loaded({ ...viewKeys, ...signedIn() }, { waitTimeout: 20 });
+    const held = await h.client.acquire('data', { holderId: 'other' });
+    expect(await reset(store)).toEqual({ status: 'lock-timeout' });
+    held.release();
+    h.cs._data.lithium_data = { schema: 1, cid: 'c3' };
+    expect(await reset(store)).toEqual({ status: 'aborted', reason: 'record-invalid' });
+    expect(h.writes()).toBe(0);
+  });
+
+  it('a write whose grant was lost is ok when the re-read shows it, else write-unknown', async () => {
+    let overwrite = false;
+    const store = await loaded({ ...viewKeys, ...signedIn() }, {
+      failures: {
+        set: async (obj, real) => {
+          if (!('lithium_data' in obj)) return real(obj);
+          for (const g of h.client.grants()) h.client.forceInvalidate(g.grantId);
+          await real(obj);
+          if (overwrite) h.cs._data.lithium_data = record({ inc: 'other', rev: 9, cid: 'x9', base: 'zz', anc: ['x9'] });
+          return undefined;
+        },
+      },
+    });
+    expect(await reset(store)).toMatchObject({ status: 'ok', view: { baseUid: 'new-uid', syncedCid: null } });
+    overwrite = true;
+    h.cs._data.lithium_data = record();
+    await store.load();
+    const view = (await store.readSyncView()).view;
+    expect(await reset(store, { expectedView: view })).toMatchObject({ status: 'write-unknown' });
+  });
+});

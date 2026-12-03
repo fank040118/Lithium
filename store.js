@@ -573,6 +573,7 @@
     rebuild: storeWriters.rebuild,
     replace: storeWriters.replace,
     updateSync: storeWriters.updateSync,
+    resetToDefaults: storeWriters.resetToDefaults,
     readSyncView: storeWriters.readSyncView,
     isOwnCid,
     refresh: storeEvents.refresh,

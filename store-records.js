@@ -23,7 +23,9 @@
     migration: 'lithium_migration',
     backupPrefix: 'lithium_backup_',
   });
-  const KINDS = Object.freeze(['edit', 'rebuild', 'landing', 'migration', 'fresh']);
+  // 'reset' (addendum B 0.9, "start blank" on a switch to an empty cloud): default fields as a
+  // pristine record that chains on the one read under the lock (no fork for other pages).
+  const KINDS = Object.freeze(['edit', 'rebuild', 'landing', 'migration', 'fresh', 'reset']);
 
   function newId() {
     const c = root.crypto;
@@ -98,7 +100,7 @@
     if (rev !== undefined || editTs !== undefined) throw new TypeError(`rev / editTs overrides only apply to migration, not ${kind}`);
   }
 
-  const FIXED_PRISTINE = Object.freeze({ fresh: true, edit: false, landing: false, rebuild: false });
+  const FIXED_PRISTINE = Object.freeze({ fresh: true, reset: true, edit: false, landing: false, rebuild: false });
 
   // Derives the record to write from `prev`, the value read under the data lock (spec 4.3: base is
   // the cid read in the lock, rev is the read rev + 1). Returns the record and, when
@@ -127,7 +129,7 @@
     else anc = nextAnc(chained ? prev.anc : [], cid, syncedCid, { K: params && params.ANC_K, MAX: params && params.ANC_MAX });
 
     let editTs;
-    if (kind === 'edit') editTs = wallNow();
+    if (kind === 'edit' || kind === 'reset') editTs = wallNow();
     else if (editTsOverride !== undefined) editTs = editTsOverride;
     else editTs = prev && Number.isFinite(prev.editTs) ? prev.editTs : 0;
 
@@ -175,6 +177,7 @@
   root.LithiumRecords = Object.freeze({
     SCHEMA,
     KEYS,
+    KINDS,
     newId,
     isValidDataRecord,
     hasValidCid,

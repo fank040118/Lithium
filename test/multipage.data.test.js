@@ -409,3 +409,26 @@ describe('R-LOCK8: a set that never settles (spec §11)', () => {
     expect(stored(world).cid).toBe(ra.cid);
   });
 });
+
+// Addendum B 0.9 (R3-6): "start blank" writes a 'reset' record that chains on the cid it read (base,
+// anc, inc kept), so the other page adopts it as an ordinary successor: no fork on either page.
+describe('resetToDefaults across pages (addendum B 0.9)', () => {
+  it('the reset record chains on the previous cid and other pages see no fork', async () => {
+    const { world, pages: [a, b] } = await newtabPages();
+    world.storage.seed({ _fb_uid: 'new-uid', _fb_refresh: 'r' });
+    const prev = stored(world);
+    const [r] = await settle(world, [a.run(`LithiumStore.readSyncView().then(({ view }) => LithiumStore.resetToDefaults({
+      expectedCid: LithiumStore.snapshot().cid, expectedView: view, sessionId: null, uid: 'new-uid', baseline: { kind: 'absent' },
+    }))`)]);
+    await world.clock.advance(100);
+
+    expect(r).toMatchObject({ status: 'ok' });
+    const next = stored(world);
+    expect(next).toMatchObject({ inc: prev.inc, rev: prev.rev + 1, base: prev.cid, pristine: true });
+    expect(next.anc[1]).toBe(prev.cid);
+    for (const page of [a, b]) {
+      expect(json(page, '__forks')).toEqual([]);
+      expect(json(page, 'LithiumStore.snapshot()')).toMatchObject({ cid: next.cid, pristine: true });
+    }
+  });
+});

@@ -393,6 +393,71 @@
       return finishWrite(out);
     }
 
+    // Addendum B 0.9 ("start blank", R3-1 .. R3-10): checks in the lock, in this order, each
+    // with zero writes: the session (until Task 2 the legacy auth keys: signed in as `uid`), the
+    // record, the cid (local-changed), the sync view against `expectedView`, compared as SyncViews
+    // (view-changed: another page wrote it meanwhile, R4-5). Then ONE set: the read record whole
+    // as a backup (no quarantine reference; no upload reads it), a pristine default record that
+    // chains on it (kind 'reset'), the sync view { baseline, baseUid: uid, syncedCid: null } and
+    // lithium_quarantine null (what it asked about is discarded; earlier backups stay, Q13).
+    async function resetLocked(grant, area, { expectedCid, expectedView, uid, baseline, syncGrant }) {
+      const R = LithiumRecords;
+      const M = LithiumMigrate;
+      const N = LithiumNormalize;
+      const read = (await area.get([KEYS.data, ...M.SYNC_VIEW_KEYS, '_fb_uid', '_fb_refresh'])) || {};
+      if (read._fb_uid !== uid || typeof read._fb_refresh !== 'string' || read._fb_refresh === '') {
+        return { status: 'session-changed' };
+      }
+      const prev = read[KEYS.data];
+      const problem = recordProblem(prev);
+      if (problem) return abortForRecord(problem);
+      if (prev.cid !== expectedCid) return { status: 'local-changed', cid: prev.cid };
+      const prevView = M.syncViewFromRead(read);
+      if (N.canonicalJson(prevView) !== N.canonicalJson(expectedView)) return { status: 'view-changed' };
+      const { record } = R.nextDataRecord(prev, {
+        ...recordOptions(grant), kind: 'reset', fields: N.normalize({}, 'local').fields, syncedCid: prevView.syncedCid,
+      });
+      const set = M.syncViewWrites({ baseline, baseUid: uid, syncedCid: null }, read[KEYS.transit]);
+      const { key } = await allocBackupKeyLocked(area);
+      set[key] = prev;
+      set[KEYS.data] = record;
+      set[KEYS.quarantine] = null;
+      const view = M.syncViewFromRead({ ...read, ...set });
+      ctx.events.noteOwnSyncWrites(set);
+      const out = await writeRecordLocked(chainGrants(grant, syncGrant), area, set, record, 'reset',
+        () => adoptQuarantineRead(null));
+      return { ...out, view };
+    }
+
+    // { expectedCid, expectedView, sessionId, uid, baseline, syncGrant } -> { status: 'ok', view }
+    // | { status: 'local-changed', cid } | { status: 'view-changed' | 'session-changed' | 'aborted'
+    // | 'read-only' | 'lock-unavailable' | 'lock-timeout' | 'lock-lost' | 'write-failed'
+    // | 'write-unknown', reason?, readOnlyReason? }. `baseline`: the empty cloud's Absent or Known
+    // baseline. A grant lost after the issue is judged like a commit (verdictAfterLostGrant).
+    // `sessionId` is passed through and checked from Task 3 (addendum A3-1b).
+    async function resetToDefaults({ expectedCid, expectedView, sessionId, uid, baseline, syncGrant = null } = {}) {
+      void sessionId;
+      if (typeof expectedCid !== 'string' || expectedCid === '') throw new TypeError('LithiumStore.resetToDefaults: expectedCid must be a non-empty string');
+      if (!isPlainObject(expectedView)) throw new TypeError('LithiumStore.resetToDefaults: expectedView must be a sync view');
+      if (typeof uid !== 'string' || uid === '') throw new TypeError('LithiumStore.resetToDefaults: uid must be a non-empty string');
+      if (!isPlainObject(baseline) || (baseline.kind !== 'absent' && baseline.kind !== 'known')) {
+        throw new TypeError('LithiumStore.resetToDefaults: baseline must be Absent or Known');
+      }
+      if (!status().canWrite) return readOnlyResult();
+      let view = null;
+      const out = await withWriteLock({ syncGrant }, async (grant, area) => {
+        const r = await resetLocked(grant, area, { expectedCid, expectedView, uid, baseline, syncGrant });
+        if (r.view) view = r.view;
+        const { view: _ignored, ...rest } = r;
+        return rest;
+      });
+      const result = await finishWrite(out);
+      if (result.status === 'ok') return { status: 'ok', view };
+      delete result.rev;
+      if (result.status !== 'local-changed') delete result.cid;
+      return result;
+    }
+
     // The sync representation and whether auth is present (stage 2: `_fb_refresh`; 3a: a signed-in
     // lithium_auth, review I6), in ONE `get`, no lock, never from a cache. Rejects when the read does.
     async function readSyncView() {
@@ -401,7 +466,7 @@
     }
 
     return Object.freeze({
-      commit, rebuild, replace, updateSync, readSyncView,
+      commit, rebuild, replace, updateSync, resetToDefaults, readSyncView,
       withWriteLock, writeLocked, settleUncertain, allLanded, writeStatus, chainGrants,
     });
   }

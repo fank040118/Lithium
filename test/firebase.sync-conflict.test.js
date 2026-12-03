@@ -1404,7 +1404,10 @@ describe('account switch end-to-end', () => {
     }
   });
 
-  it('switch + cloud absent → silently imports the local state (no hook, one PATCH)', async () => {
+  // Addendum B 0.9 (D18, review C1; main-line defect fixed in stage 3a Task 0): a switch to an
+  // account whose cloud is empty no longer imports the previous account's data on its own. It asks
+  // with the switch-empty conflict; nothing is scheduled or PATCHed until the user chooses.
+  it('switch + cloud absent → the switch-empty conflict, nothing imported', async () => {
     vi.useFakeTimers();
     try {
       const fb = loadFirebaseModule();
@@ -1429,11 +1432,12 @@ describe('account switch end-to-end', () => {
 
       await fb._pullAfterSignIn({ trigger: 'sign-in' });
 
-      expect(conflictHook).not.toHaveBeenCalled();
-      expect(fb.fbGetSyncConflict()).toBeNull();
-      expect(vi.getTimerCount()).toBe(1);   // 导入上传排定
+      expect(conflictHook).toHaveBeenCalledTimes(1);
+      expect(fb.fbGetSyncConflict()).toMatchObject({ isAccountSwitch: true, cloudState: 'not-found' });
+      expect(vi.getTimerCount()).toBe(0);
       await vi.advanceTimersByTimeAsync(2000);
-      expect(patchCalls).toBe(1);
+      expect(patchCalls).toBe(0);
+      expect(storage._data._fb_sync_baseline_uid).toBe('account-a');
     } finally {
       delete globalThis.onSyncConflict;
       vi.useRealTimers();

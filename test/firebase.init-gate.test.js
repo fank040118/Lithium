@@ -296,6 +296,47 @@ describe('a conflict choice refused during initialization (0.5)', () => {
     expect(fb._isDirty()).toBe(false);
   });
 
+  // D18: on an account switch the user picks a side. Since 0.9 choose-cloud never imports into the
+  // switch's empty cloud (the switch-empty conflict is asked again); the flag's own fallback (the
+  // task began on a switch: no re-arm) is reached here through a pull stubbed to cloud-empty.
+  it('a switch import refused during initialization is not replayed automatically', async () => {
+    const { fb, net, store, storage } = await bootConflict();
+    storage._data._fb_sync_baseline_uid = 'account-a';
+    await fb._loadCloudBaseline();
+    await fb._runPullTask({ mode: 'forced' });
+    expect(fb.fbGetSyncConflict()).toMatchObject({ isAccountSwitch: true, cloudState: 'doc' });
+    net.log.length = 0;
+
+    // The real flow: the emptied cloud is asked about again, nothing is imported or re-armed.
+    net.doc = null;
+    initializeOnRead(store, 2);
+    await expect(fb.fbResolveSyncConflict('cloud')).resolves.toEqual({ ok: false, code: 'cloud-changed' });
+    expect(fb.fbGetSyncConflict()).toMatchObject({ isAccountSwitch: true, cloudState: 'not-found' });
+    await finishInit(store);
+    await vi.advanceTimersByTimeAsync(2100);
+    await settle();
+    expect(net.log).toEqual(['GET']);
+
+    // The fallback: an import refused while initializing in a task that began on a switch.
+    const realPull = globalThis._pullCore;
+    globalThis._pullCore = async () => {
+      store.setStatus(INITIALIZING);
+      return { applied: false, outcome: 'cloud-empty', cloud: 'not-found' };
+    };
+    try {
+      await expect(fb.fbResolveSyncConflict('cloud')).resolves.toEqual({ ok: false, code: 'store-initializing' });
+    } finally {
+      globalThis._pullCore = realPull;
+    }
+    // Not set at all (the re-arm's own switch and conflict checks would hide it otherwise).
+    expect(fb._getSyncDebugState().uploadDeferredForInit).toBe(false);
+    await finishInit(store);
+    expect(fb._getSyncDebugState().uploadScheduled).toBe(false);
+    await vi.advanceTimersByTimeAsync(2100);
+    await settle();
+    expect(net.log).toEqual(['GET']);
+  });
+
   it('a choose-local refused during initialization keeps the conflict for the user', async () => {
     const { fb, net, store } = await bootConflict();
     initializeOnRead(store, 2);

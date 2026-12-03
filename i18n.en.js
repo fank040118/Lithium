@@ -192,6 +192,13 @@
         cloudAbsent: 'The cloud data has been deleted or cleared. You can upload the local data again.',
         payloadTooLarge: 'Local data exceeds the 100 KB upload limit, so it can\'t be kept. Choose "Decide later", trim custom icons, then reopen this dialog and choose "Use local", or choose "Use cloud".',
         cloudAbsentTooLarge: 'The cloud data has been deleted or cleared, but the local data exceeds the upload limit. Choose "Decide later", trim custom icons, then reopen this dialog and choose "Use local".',
+        switchEmpty: {
+          text: 'This is a new account with no data in the cloud yet. Bring the shortcuts on this device into it, or start blank (the shortcuts currently on this device will be cleared). Nothing syncs until you choose.',
+          textTooLarge: 'This is a new account with no data in the cloud yet, but the local data exceeds the upload limit and can\'t be brought along for now. Choose "Decide later", trim custom icons, then reopen this dialog, or start blank (the shortcuts currently on this device will be cleared).',
+          keepLocal: 'Bring current shortcuts',
+          startBlank: 'Start blank',
+          localChanged: 'The local data has changed. The details above have been updated; please review and choose again.',
+        },
       },
       deleteAccount: {
         title: 'Permanently delete account',
@@ -294,6 +301,7 @@
       syncBaselineCleared: 'Sync state was changed in another tab. Please reopen the page.',
       syncRetryExhausted: 'Cloud data is changing frequently. Please try again later.',
       syncConflictCloudGone: 'The cloud has no data anymore, so local data was kept and is being uploaded.',
+      syncStartedBlank: 'Started blank for this account',
       iconCacheUnavailable: 'Icon cache unavailable',
       iconRefreshing: 'Refreshing…',
       iconRefreshedCount: 'Refreshed {count} icons',

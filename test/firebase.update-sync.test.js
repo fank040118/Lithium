@@ -64,6 +64,34 @@ describe('adoption through updateSync', () => {
     });
   });
 
+  // Addendum B 0.9 (D6): an adoption without a synced cid keeps the stored one only while the view
+  // already names this account; a view of another account (or none: a first sign-in) has a synced
+  // cid that describes no version of this account's cloud, so it is cleared.
+  it('adopting a cloud version for another account clears syncedCid', async () => {
+    const fb = loadFirebaseModule();
+    const { storage } = await setupSignedInFirebase(fb);
+    const ctx = { alive: () => true };
+    // _adoptCloudVersion is not in the loader's export list: called as the classic-script global.
+    const transit = () => storage._data.lithium_sync_transit;
+    expect(transit().syncedCid).toEqual(expect.any(String));
+    const synced = transit().syncedCid;
+
+    // Same account: kept.
+    expect(await globalThis._adoptCloudVersion(ctx, { kind: 'absent' })).toBe(true);
+    expect(transit().syncedCid).toBe(synced);
+
+    for (const before of ['other-uid', null]) {
+      await globalThis.LithiumStore.updateSync((view) => ({ ...view, baseUid: before, syncedCid: synced }));
+      expect(await globalThis._adoptCloudVersion(ctx, { kind: 'absent' })).toBe(true);
+      expect(transit().syncedCid).toBeNull();
+      expect(storage._data[UID_KEY]).toBe(TEST_UID);
+    }
+    // An explicit synced cid is written as given.
+    await globalThis.LithiumStore.updateSync((view) => ({ ...view, baseUid: 'other-uid' }));
+    expect(await globalThis._adoptCloudVersion(ctx, { kind: 'absent' }, { syncedCid: 'given' })).toBe(true);
+    expect(transit().syncedCid).toBe('given');
+  });
+
   it('updateSync failure ends the task as storage-unavailable without a PATCH', async () => {
     const fb = loadFirebaseModule();
     const { log, routes } = recording(); // cloud 404: the baseline pull adopts Absent, then PATCHes

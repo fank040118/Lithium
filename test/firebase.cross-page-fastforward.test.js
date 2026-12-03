@@ -356,7 +356,12 @@ describe('R-DC2: a stale pending conflict is dropped', () => {
     expect(conflictOf(a)).toMatchObject({ isAccountSwitch: true });
 
     // Strictly newer than the conflict's cloud version, the synced cid moved onto A's record: every
-    // other R-DC2 condition holds, so only the account-switch gate keeps the conflict.
+    // other R-DC2 condition holds, so only the account-switch gate keeps the conflict. A view that
+    // moves the baseline account to this one while A's memory still names the previous one is
+    // another page resolving the switch (addendum B 0.9 R3-2, which drops the conflict; see
+    // test/characterization/session.test.js): A's memory is put on this account first, as only a
+    // backstop path could leave it, so that rule does not apply and the gate is reached alone.
+    a.run(`_baselineUid = ${JSON.stringify(S.UID)}`);
     const newer = '2099-01-01T00:00:00.000001Z';
     await S.runSettled(world, b, `LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(newer)} }, baseUid: ${JSON.stringify(S.UID)}, syncedCid: LithiumStore.snapshot().cid }))`);
     await world.clock.advance(S.DEBOUNCE_MS);
