@@ -323,6 +323,26 @@ describe('quarantine.recordCloudLossy', () => {
     expect(store.status().quarantined).toBe(true);
   });
 
+  // Review I-1: the conflict path backs up a lossy cloud's raw without quarantining anything.
+  it('backupCloudRaw writes only a backup and returns its key', async () => {
+    boot({ startpage_items: [link()] });
+    await store.load();
+    calls.length = 0;
+    const raw = { items: [mystery()] };
+    expect(await store.quarantine.backupCloudRaw(raw)).toEqual({ status: 'ok', backupKey: BACKUP_KEY });
+    expect(calls).toEqual([['set', [BACKUP_KEY]]]);
+    expect(cs._data[BACKUP_KEY]).toEqual(raw);
+    expect(store.status().quarantined).toBe(false);
+    expect(cs._data).not.toHaveProperty('lithium_quarantine');
+  });
+
+  it('backupCloudRaw reports a failed write and a read-only store', async () => {
+    boot({ startpage_items: [link()] }, { failSet: () => true });
+    expect(await store.quarantine.backupCloudRaw({})).toEqual({ status: 'read-only' }); // not loaded yet
+    await store.load();
+    expect(await store.quarantine.backupCloudRaw({})).toEqual({ status: 'write-failed' });
+  });
+
   it('read-only store resolves read-only', async () => {
     boot();
     expect(await store.quarantine.recordCloudLossy({ droppedCount: 1, raw: {} })).toBe('read-only'); // not loaded yet

@@ -43,6 +43,7 @@ function stubStore({ readOnly = false, quarantined = false, record = null } = {}
     quarantine: {
       get: () => record,
       recordCloudLossy: vi.fn(async () => 'ok'),
+      backupCloudRaw: vi.fn(async () => ({ status: 'ok', backupKey: 'lithium_backup_stub' })),
       resolve: vi.fn(async () => 'ok'),
     },
   };
@@ -117,7 +118,8 @@ afterEach(() => {
   cleanupFbInitIntercepts();
   for (const name of ['fetch', 'items', 'customEngines', 'selectedEngineId', 'clocks', 'mainGridColumns',
     'applyWallpaper', 'applyMainGridColumns', 'render', 'getSelectedEngine', 'sanitizeItemsShape',
-    'onSyncConflict', 'showQuarantinePrompt', 't', 'showToast', '_updateSyncUI', '_pullAfterSignIn']) {
+    'onSyncConflict', 'showQuarantinePrompt', 't', 'showToast', '_updateSyncUI', '_pullAfterSignIn',
+    '_showDeleteAccountConfirm', 'LithiumStore']) {
     delete globalThis[name];
   }
   document.body.innerHTML = '';
@@ -170,6 +172,43 @@ describe('read-only page (D11, S-L6)', () => {
     await fb.fbInit();
 
     expect(globalThis._pullAfterSignIn).toHaveBeenCalledWith({ trigger: 'startup' });
+  });
+});
+
+// Review M-3: account deletion stays refused on a read-only page (D11), with its own message.
+describe('account deletion on a read-only page', () => {
+  it('says why instead of asking to confirm', async () => {
+    const { showToast } = installUiMocks();
+    await boot();
+    mountAuthDom();
+    globalThis._updateSyncUI = vi.fn();
+    globalThis._showDeleteAccountConfirm = vi.fn(async () => true);
+    stubStore({ readOnly: true });
+
+    await fb._handleDeleteAccount();
+
+    expect(globalThis._showDeleteAccountConfirm).not.toHaveBeenCalled();
+    expect(showToast).toHaveBeenCalledTimes(1);
+    expect(showToast).toHaveBeenCalledWith('store.toast.readOnlyAction', 'error');
+    expect(fb.fbIsSignedIn()).toBe(true);
+  });
+
+  it('a refusal from the queue shows the same message', async () => {
+    const { showToast } = installUiMocks();
+    await boot();
+    mountAuthDom();
+    globalThis._updateSyncUI = vi.fn();
+    const store = stubStore();
+    // Read-only only once confirmed: the dequeue guard refuses the deletion task.
+    globalThis._showDeleteAccountConfirm = vi.fn(async () => {
+      store.status = () => ({ load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false });
+      return true;
+    });
+
+    await fb._handleDeleteAccount();
+
+    expect(showToast).toHaveBeenCalledWith('store.toast.readOnlyAction', 'error');
+    expect(fb.fbIsSignedIn()).toBe(true);
   });
 });
 
@@ -328,12 +367,106 @@ describe('lossy cloud data (D12, §6.7)', () => {
     await boot({ localItems: [link('a')] });
     const store = stubStore();
     store.quarantine.recordCloudLossy = vi.fn(async () => 'write-failed');
-    cloudDoc = firestoreDoc(fb, { items: [link('a'), link('b'), mystery()] });
+    const localItems = globalThis.items;
+    cloudDoc = firestoreDoc(fb, { items: [link('a'), link('b'), mystery()], gridColumns: 10, selectedEngine: 'bing' });
     writes.length = 0;
 
     await expect(fb._runPullTask({ mode: 'forced' })).rejects.toMatchObject({ code: 'storage-unavailable' });
 
     expect(writes.some((keys) => keys.includes('startpage_items'))).toBe(false);
     expect(storage._data.startpage_items).toEqual([link('a')]);
+    // Memory is put back too, so a later edit cannot persist the unbacked landing (review M-1).
+    expect(globalThis.items).toBe(localItems);
+    expect(globalThis.mainGridColumns).toBe(8);
+    expect(globalThis.selectedEngineId).toBe('google');
+    expect(fb._isDirty()).toBe(false);
+  });
+
+  // Review I-1 (§6.7): a lossy cloud that meets a dirty local is backed up before the conflict is
+  // recorded, so choose-local can never overwrite the entries this version cannot read without a copy.
+  it('lossy cloud over dirty local is backed up before the conflict is recorded', async () => {
+    await boot({ localItems: [link('a')] });
+    const store = await realStore();
+    const cloudItems = [link('c'), mystery()];
+    cloudDoc = firestoreDoc(fb, { items: cloudItems });
+    await fb.markLocalCloudDataChanged();
+    writes.length = 0;
+    let backupAtHook = null;
+    globalThis.onSyncConflict = (info) => { backupAtHook = storage._data[info.cloudBackupKey]; };
+
+    expect(await fb._runPullTask({ mode: 'forced' })).toEqual({ applied: false, outcome: 'conflict' });
+
+    const pending = fb.fbGetSyncConflict();
+    expect(pending).toMatchObject({ cloudLossy: true });
+    expect(pending.cloudBackupKey).toMatch(/^lithium_backup_\d+$/);
+    expect(storage._data[pending.cloudBackupKey].items).toEqual(cloudItems);
+    expect(backupAtHook.items).toEqual(cloudItems);
+    // Only the backup among the data writes: no landing, no quarantine record.
+    const isBackup = (keys) => keys.some((k) => k.startsWith('lithium_backup_'));
+    expect(writes.filter(isBackup)).toEqual([[pending.cloudBackupKey]]);
+    expect(writes.some((keys) => keys.some((k) => k.startsWith('startpage_') || k === 'lithium_quarantine'))).toBe(false);
+    expect(store.status().quarantined).toBe(false);
+    expect(globalThis.items).toEqual([link('a')]);
+
+    // Another pull of the same cloud version keeps that backup instead of writing a new one.
+    await fb._runPullTask();
+    expect(fb.fbGetSyncConflict().cloudBackupKey).toBe(pending.cloudBackupKey);
+    expect(writes.filter(isBackup)).toEqual([[pending.cloudBackupKey]]);
+
+    // Choose-local may now upload over it: the raw is on disk.
+    expect(await fb.fbResolveSyncConflict('local')).toEqual({ ok: true });
+    expect(counts.patch).toBe(1);
+    expect(fb.fbGetSyncConflict()).toBeNull();
+  });
+
+  it('choose-local does not upload over a lossy cloud whose backup failed', async () => {
+    await boot({ localItems: [link('a')] });
+    const store = stubStore();
+    store.quarantine.backupCloudRaw = vi.fn(async () => ({ status: 'write-failed' }));
+    cloudDoc = firestoreDoc(fb, { items: [link('c'), mystery()] });
+    await fb.markLocalCloudDataChanged();
+
+    // The conflict is still recorded (nothing was written locally).
+    expect(await fb._runPullTask({ mode: 'forced' })).toEqual({ applied: false, outcome: 'conflict' });
+    expect(fb.fbGetSyncConflict()).toMatchObject({ cloudLossy: true, cloudBackupKey: null });
+
+    expect(await fb.fbResolveSyncConflict('local')).toEqual({ ok: false, code: 'cloud-backup-missing' });
+    expect(counts.patch).toBe(0);
+    expect(fb.fbGetSyncConflict()).not.toBeNull();
+    expect(fb._conflictErrorKey('cloud-backup-missing')).toBe('store.toast.cloudBackupFailed');
+
+    // A later pull that manages the backup unblocks it.
+    store.quarantine.backupCloudRaw = vi.fn(async () => ({ status: 'ok', backupKey: 'lithium_backup_9' }));
+    await fb._runPullTask();
+    expect(fb.fbGetSyncConflict()).toMatchObject({ cloudBackupKey: 'lithium_backup_9' });
+    expect(await fb.fbResolveSyncConflict('local')).toEqual({ ok: true });
+    expect(counts.patch).toBe(1);
+  });
+
+  // Review M-5: choose-cloud lands a lossy cloud like any landing: backup first, quarantine, no resync.
+  it('choose-cloud over a lossy cloud backs up, quarantines and does not resync', async () => {
+    await boot({ localItems: [link('a')] });
+    const store = await realStore();
+    const cloudItems = [link('c'), mystery()];
+    cloudDoc = firestoreDoc(fb, { items: cloudItems });
+    await fb.markLocalCloudDataChanged();
+    await fb._runPullTask({ mode: 'forced' });
+    expect(fb.fbGetSyncConflict()).toMatchObject({ cloudLossy: true });
+    writes.length = 0;
+
+    expect(await fb.fbResolveSyncConflict('cloud')).toEqual({ ok: true });
+
+    const q = store.quarantine.get();
+    expect(q).toMatchObject({ origin: 'cloud', droppedCount: 1, consent: null });
+    expect(storage._data[q.backupKey].items).toEqual(cloudItems);
+    const backupAt = writes.findIndex((keys) => keys.includes(q.backupKey));
+    const landingAt = writes.findIndex((keys) => keys.includes('startpage_items'));
+    expect(backupAt).toBeGreaterThanOrEqual(0);
+    expect(landingAt).toBeGreaterThan(backupAt);
+    expect(globalThis.items).toEqual(normItems([link('c')]));
+    expect(fb.fbGetSyncConflict()).toBeNull();
+    expect(fb._isDirty()).toBe(false);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(counts.patch).toBe(0);
   });
 });

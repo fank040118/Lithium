@@ -276,6 +276,14 @@
     return !state.readOnly && (state.load === 'ok' || state.load === 'fresh');
   }
 
+  // Writes `raw` under a fresh backup key; resolves the key, rejects on a
+  // storage failure.
+  async function writeBackup(raw) {
+    const backupKey = BACKUP_PREFIX + nextBackupStamp();
+    await getArea().set({ [backupKey]: raw === undefined ? null : raw });
+    return backupKey;
+  }
+
   function adoptQuarantine(record) {
     state.quarantineRecord = record;
     state.quarantined = record !== null && record.consent === null;
@@ -333,17 +341,17 @@
     // anything that is not on disk.
     async recordCloudLossy({ droppedCount, raw } = {}) {
       if (!isWritable()) return 'read-only';
-      const now = nextBackupStamp();
-      const backupKey = BACKUP_PREFIX + now;
       if (state.quarantined) {
         try {
-          await getArea().set({ [backupKey]: raw === undefined ? null : raw });
+          await writeBackup(raw);
         } catch (err) {
           console.warn('[Lithium] Failed to back up lossy cloud data:', err);
           return 'write-failed';
         }
         return 'ok';
       }
+      const now = nextBackupStamp();
+      const backupKey = BACKUP_PREFIX + now;
       const record = {
         origin: 'cloud',
         droppedCount: Number.isFinite(droppedCount) ? droppedCount : 0,
@@ -361,6 +369,19 @@
       adoptQuarantine(parseQuarantine(record));
       emit({ type: 'quarantine' });
       return 'ok';
+    },
+
+    // Conflict path (firebase.js): a lossy cloud that is not landed is still
+    // backed up (§6.7), with no quarantine record (the local data is intact).
+    // Resolves { status: 'ok', backupKey } | { status: 'read-only' | 'write-failed' }.
+    async backupCloudRaw(raw) {
+      if (!isWritable()) return { status: 'read-only' };
+      try {
+        return { status: 'ok', backupKey: await writeBackup(raw) };
+      } catch (err) {
+        console.warn('[Lithium] Failed to back up lossy cloud data:', err);
+        return { status: 'write-failed' };
+      }
     },
   });
 

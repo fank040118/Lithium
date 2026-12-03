@@ -77,6 +77,8 @@
       toast: {
         writeFailed: '保存失败，请重试。',
         quarantined: '有数据无法识别，云同步已暂停；请先选择是否继续同步。',
+        cloudBackupFailed: '云端有无法识别的数据且未能备份，已停止覆盖云端；请稍后重试。',
+        readOnlyAction: '本地数据读取失败，无法执行此操作；请刷新页面后重试。',
       },
 
       quarantine: {

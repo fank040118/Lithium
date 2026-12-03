@@ -77,6 +77,8 @@
       toast: {
         writeFailed: 'Could not save your changes. Please try again.',
         quarantined: 'Some data was not recognized, so cloud sync is paused. Choose whether to continue syncing first.',
+        cloudBackupFailed: 'The cloud has data that could not be recognized or backed up, so it was not overwritten. Please try again later.',
+        readOnlyAction: 'Local data could not be read, so this action is unavailable. Reload the page and try again.',
       },
 
       quarantine: {
