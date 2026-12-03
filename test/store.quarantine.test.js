@@ -267,35 +267,27 @@ describe('quarantine prompt (app.js, temporary UI)', () => {
     expect(cs._data.lithium_quarantine.consent).not.toBeNull();
   });
 
-  // Stage 1 Task 5 (§6.7): consent lifts the sync pause, so the page schedules an upload.
-  it('continue schedules an upload through markSyncedDataChanged', async () => {
-    const mark = vi.fn(async () => {});
-    globalThis.markLocalCloudDataChanged = mark;
-    try {
-      bootApp(lossyData());
-      app.setupQuarantineUi();
-      await store.load();
-      expect(mark).not.toHaveBeenCalled();
-      document.getElementById('store-quarantine-continue').click();
-      await vi.waitFor(() => expect(mark).toHaveBeenCalledTimes(1));
-      expect(cs._data.lithium_quarantine.consent).not.toBeNull();
-    } finally {
-      delete globalThis.markLocalCloudDataChanged;
-    }
+  // §6.7: consent lifts the sync pause. Stage 2 Task 13 (review I9): firebase.js schedules the upload
+  // it was holding back from the store's quarantine event (test/firebase.cid-dirty.test.js), so the
+  // page only has to see that event with the quarantine lifted.
+  it('continue lifts the quarantine with a quarantine event', async () => {
+    bootApp(lossyData());
+    app.setupQuarantineUi();
+    await store.load();
+    const events = [];
+    store.subscribe((e) => events.push(e.type));
+    document.getElementById('store-quarantine-continue').click();
+    await vi.waitFor(() => expect(store.status().quarantined).toBe(false));
+    expect(events).toContain('quarantine');
+    expect(cs._data.lithium_quarantine.consent).not.toBeNull();
   });
 
-  it('not now schedules no upload', async () => {
-    const mark = vi.fn(async () => {});
-    globalThis.markLocalCloudDataChanged = mark;
-    try {
-      bootApp(lossyData());
-      app.setupQuarantineUi();
-      await store.load();
-      await app.handleQuarantineChoice('not-now');
-      expect(mark).not.toHaveBeenCalled();
-    } finally {
-      delete globalThis.markLocalCloudDataChanged;
-    }
+  it('not now keeps the quarantine (and the sync pause)', async () => {
+    bootApp(lossyData());
+    app.setupQuarantineUi();
+    await store.load();
+    await app.handleQuarantineChoice('not-now');
+    expect(store.status().quarantined).toBe(true);
   });
 
   it('a failed continue keeps the prompt and shows an error toast', async () => {

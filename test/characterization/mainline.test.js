@@ -29,8 +29,8 @@ describe('sync main chain (current behavior)', () => {
     expect(preconditionOf(patches[0].url)).toEqual({ updateTime: doc.updateTime });
     expect(world.cloud.getDoc(S.UID).fields.grid_columns).toBe(10);
     const stored = world.storage.dump();
-    expect(stored._fb_edit_rev).toBe(1);
-    expect(stored._fb_synced_rev).toBe(stored._fb_edit_rev);
+    // Stage 2 Task 13: synced is the uploaded record's cid (rev keys are migration-only, D20).
+    expect(stored.lithium_sync_transit.syncedCid).toBe(stored.lithium_data.cid);
     expect(stored._fb_cloud_update_time).toBe(world.cloud.getDoc(S.UID).updateTime);
     expect(stored._fb_cloud_update_time).not.toBe(doc.updateTime);
     expect(page.errors).toEqual([]);
@@ -48,7 +48,7 @@ describe('sync main chain (current behavior)', () => {
     expect(S.storedFields(stored).items).toEqual(S.CLOUD_ITEMS);
     expect(S.gridNames(page)).toEqual(['CloudBeta', 'CloudGamma']);
     expect(stored._fb_cloud_update_time).toBe(doc.updateTime);
-    expect(stored._fb_synced_rev).toBe(stored._fb_edit_rev);
+    expect(stored.lithium_sync_transit.syncedCid).toBe(stored.lithium_data.cid);
     expect(S.requestOps(world.cloud).filter(Boolean)).toEqual(['token', 'GET']);
     expect(page.run('fbGetSyncConflict()')).toBeNull();
     expect(page.errors).toEqual([]);
@@ -82,8 +82,9 @@ describe('sync main chain (current behavior)', () => {
     expect(page.document.getElementById('sync-conflict-overlay').classList.contains('hidden')).toBe(false);
     const stored = world.storage.dump();
     expect(S.storedFields(stored).items).toEqual(S.LOCAL_ITEMS);
-    expect(stored._fb_edit_rev).toBe(2);
-    expect(stored._fb_synced_rev).toBe(1);
+    // Still dirty: the migrated record is a dirty descendant of a synthetic synced cid.
+    expect(stored.lithium_sync_transit.syncedCid).not.toBe(stored.lithium_data.cid);
+    expect(page.run('_isDirty()')).toBe(true);
     expect(S.gridNames(page)).toEqual(['LocalAlpha']);
     // Automatic uploads are paused while the conflict is pending.
     expect(S.requestsOf(world.cloud, 'PATCH')).toHaveLength(0);

@@ -9,6 +9,7 @@ import {
   preconditionOf,
   SEED_UPDATE_TIME,
   TEST_UID,
+  markSynced,
 } from './helpers/setupSignedInFirebase.js';
 
 // Spec §7.3 "pull-class tasks while a conflict is pending", §5.1 choose-local /
@@ -30,8 +31,7 @@ const LOCAL_ITEMS = [canonLink('local')];
 const CLOUD_ITEMS = [canonLink('cloud')];
 
 async function setupSignedInFirebase(fb, options) {
-  const result = await setupSignedInFirebaseBase(fb, options);
-  globalThis.mainGridColumns = 8;
+  const result = await setupSignedInFirebaseBase(fb, { gridColumns: 8, ...options });
   return result;
 }
 
@@ -73,16 +73,13 @@ async function flush() {
   for (let i = 0; i < 20; i += 1) await vi.advanceTimersByTimeAsync(0);
 }
 
+// (Stage 2 Task 13: different globals are a new cid against the synced one.)
 async function seedDirty(fb, storage, items = LOCAL_ITEMS) {
   globalThis.items = items;
-  storage._data._fb_edit_rev = 3;
-  storage._data._fb_synced_rev = 2;
-  await fb._loadRevState();
 }
 
-async function markClean(fb, storage) {
-  storage._data._fb_synced_rev = storage._data._fb_edit_rev;
-  await fb._loadRevState();
+async function markClean(fb) {
+  await markSynced(fb);
 }
 
 // Signed in, dirty local state, and a pending conflict against CLOUD_V1.
@@ -197,20 +194,17 @@ describe('pulls while a conflict is pending (§7.3)', () => {
     });
   });
 
-  it('an edit during the same-content landing stays dirty (revAtApply)', async () => {
+  it('an edit during the same-content landing stays dirty (a new cid)', async () => {
     const fb = loadFirebaseModule();
-    const { net, storage } = await setupConflict(fb);
+    const { net } = await setupConflict(fb);
     net.get = getDoc(cloudDoc(fb, LOCAL_ITEMS, CLOUD_V2));
-    const realSet = storage.storage.local.set;
     let edited = false;
-    storage.storage.local.set = async (obj) => {
-      // The landing's bookkeeping after its data write (an edit cannot interleave with the
-      // data write itself since stage 2 Task 11: both hold the data lock).
-      if (!edited && '_fb_cloud_update_time' in obj) {
-        edited = true;
-        await fb.markLocalCloudDataChanged();
-      }
-      return realSet(obj);
+    // Right after the landing's data write (the page re-renders from it): an edit cannot interleave
+    // with the write itself since stage 2 Task 11 (both hold the data lock).
+    globalThis.render = () => {
+      if (edited) return;
+      edited = true;
+      globalThis.items = [...globalThis.items, { id: 'during-landing' }];
     };
 
     await fb.syncFromCloud({ mode: 'forced' });
@@ -554,7 +548,8 @@ describe('no self-wait: resolutions never call the public entry points', () => {
       await expect(fb.fbResolveSyncConflict('cloud')).resolves.toEqual({ ok: true, code: 'no-cloud-data' });
 
       // A fresh conflict for choose-local.
-      await fb.markLocalCloudDataChanged();
+      globalThis.items = [...globalThis.items, { id: 'edit' }];
+      fb.scheduleSyncToCloud();
       vi.clearAllTimers();
       net.get = getDoc(cloudDoc(fb, CLOUD_ITEMS, CLOUD_V2));
       await fb._runPullTask({ mode: 'forced' });

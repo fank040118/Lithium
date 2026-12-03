@@ -1,9 +1,11 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
+import { installGlobalsStore } from './helpers/globalsStore.js';
 
 afterEach(() => {
   delete globalThis.chrome;
+  delete globalThis.LithiumStore;
 });
 
 // Signs `fb` in via _loadAuth() against a fresh mock chrome.storage.local,
@@ -103,49 +105,64 @@ describe('scheduleSyncToCloud', () => {
   });
 });
 
-describe('markLocalCloudDataChanged', () => {
-  it('increments the edit rev and schedules a sync by default', async () => {
+// Stage 2 Task 13 (review I9): uploads are scheduled from the store's own data event, not by a call
+// from app.js. The real-store cases are in test/firebase.cid-dirty.test.js.
+describe('store events schedule uploads', () => {
+  async function signedInWithStore(fb) {
+    const storage = await signIn(fb, { verified: true });
+    globalThis.items = [];
+    globalThis.customEngines = [];
+    globalThis.selectedEngineId = 'google';
+    globalThis.clocks = [];
+    globalThis.mainGridColumns = 4;
+    const store = installGlobalsStore();
+    await store.markSynced();
+    await fb._loadCloudBaseline();
+    return storage;
+  }
+
+  it('this page\'s edit that makes the state dirty schedules one upload', async () => {
     vi.useFakeTimers();
     try {
       const fb = loadFirebaseModule();
-      await signIn(fb, { verified: true });
+      await signedInWithStore(fb);
+      globalThis.items = [{ id: 'e' }];
 
-      await fb.markLocalCloudDataChanged();
+      fb._onStoreEvent({ type: 'data', source: 'self', kind: 'edit', cid: 'x' });
 
-      expect(await fb._loadRevState()).toEqual({ editRev: 1, syncedRev: 0 });
       expect(vi.getTimerCount()).toBe(1);
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it('does not bump the edit rev when userEdit is false, but still schedules a sync', async () => {
+  it('a clean state, another page\'s edit and a landing schedule nothing', async () => {
     vi.useFakeTimers();
     try {
       const fb = loadFirebaseModule();
-      await signIn(fb, { verified: true });
+      await signedInWithStore(fb);
 
-      await fb.markLocalCloudDataChanged({ userEdit: false });
+      fb._onStoreEvent({ type: 'data', source: 'self', kind: 'edit', cid: 'x' });
+      globalThis.items = [{ id: 'e' }];
+      fb._onStoreEvent({ type: 'data', source: 'other-page', cid: 'x' });
+      fb._onStoreEvent({ type: 'data', source: 'self', kind: 'landing', cid: 'x' });
 
-      expect(await fb._loadRevState()).toEqual({ editRev: 0, syncedRev: 0 });
-      expect(vi.getTimerCount()).toBe(1);
+      expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it('still bumps the edit rev when not signed in, but does not schedule a sync', async () => {
+  it('does not schedule when not signed in', async () => {
     vi.useFakeTimers();
     try {
-      vi.setSystemTime(new Date('2024-01-01T00:00:00.000Z'));
       const fb = loadFirebaseModule();
-      // Storage must exist for _saveRevState/_loadRevState to persist,
-      // but auth is intentionally never loaded so fbIsSignedIn() stays false.
       globalThis.chrome = createMockChromeStorage({});
+      globalThis.items = [{ id: 'e' }];
+      installGlobalsStore();
 
-      await fb.markLocalCloudDataChanged();
+      fb._onStoreEvent({ type: 'data', source: 'self', kind: 'edit', cid: 'x' });
 
-      expect(await fb._loadRevState()).toEqual({ editRev: 1, syncedRev: 0 });
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();

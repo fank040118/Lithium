@@ -3,7 +3,7 @@ import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
 import { canonLink } from './helpers/canonicalItems.js';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { createRoutedFetch, jsonResponse } from './helpers/mockFetch.js';
-import { TEST_UID, setupSignedInFirebase, firestoreGetRoute } from './helpers/setupSignedInFirebase.js';
+import { TEST_UID, setupSignedInFirebase, firestoreGetRoute, markSynced } from './helpers/setupSignedInFirebase.js';
 
 // Re-derived locally: setupSignedInFirebase.js keeps this as a private const,
 // not exported. Same shape as the Firestore doc URL fragment _docUrl() builds
@@ -263,6 +263,7 @@ describe('fbSignOut', () => {
     storage._data._fb_email_verified = true;
     storage._data._fb_email = 'user@example.com';
     globalThis.items = [{ id: 'leftover-from-account-a' }];
+    await markSynced(fb); // clean leftovers: the landing replaces them silently
     await fb._loadAuth();
 
     const pulled = await fb.syncFromCloud();
@@ -295,7 +296,7 @@ describe('fbSignOut', () => {
       }))],
     });
     globalThis.items = [{ id: 'local-only' }];
-    await fb.markLocalCloudDataChanged();
+    fb.scheduleSyncToCloud();
 
     await fb.syncFromCloud();
     expect(fb.fbGetSyncConflict()).not.toBeNull();

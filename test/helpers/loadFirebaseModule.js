@@ -7,22 +7,24 @@ const FIREBASE_SRC = readFileSync(path.join(__dirname, '../../firebase.js'), 'ut
 // Loaded first, as on the page (newtab.html); firebase.js delegates to it from
 // stage 1 Task 5.
 const NORMALIZE_SRC = readFileSync(path.join(__dirname, '../../store-normalize.js'), 'utf8');
+// Also loaded before firebase.js on the page: the record helpers (descends, stage 2 Task 13) and the
+// sync view mapping the globals store double reads and writes through (globalsStore.js).
+const RECORDS_SRC = readFileSync(path.join(__dirname, '../../store-records.js'), 'utf8');
+const MIGRATE_SRC = readFileSync(path.join(__dirname, '../../store-migrate.js'), 'utf8');
 
 const EXPORTED_NAMES = [
   '_normalizeTs',
   '_countSyncItems',
   '_rfc3339ToMs',
-  '_loadRevState',
-  '_saveRevState',
   '_isDirty',
+  '_isDirtyAgainst',
+  '_onStoreEvent',
   '_parseUpdateTimeNs',
   '_updateTimeToMs',
   '_sameUpdateTime',
   '_baselineFromStorage',
   '_knownBaseline',
-  '_isMigrationState',
   '_loadCloudBaseline',
-  '_setCloudBaseline',
   '_getCloudBaseline',
   '_getSyncDebugState',
   '_loadAuth',
@@ -70,7 +72,6 @@ const EXPORTED_NAMES = [
   'fbRefreshEmailVerifiedStatus',
   'fbSignOut',
   'fbDeleteAccount',
-  'markLocalCloudDataChanged',
   '_showLoginOverlay',
   '_hideLoginOverlay',
   '_hasLoginConsent',
@@ -117,6 +118,8 @@ const EXPORTED_NAMES = [
 // test full isolation without touching the production file.
 export function loadFirebaseModule() {
   (0, eval)(NORMALIZE_SRC);
+  (0, eval)(RECORDS_SRC);
+  (0, eval)(MIGRATE_SRC);
   (0, eval)(FIREBASE_SRC);
   const mod = {};
   for (const name of EXPORTED_NAMES) {

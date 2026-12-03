@@ -30,4 +30,19 @@ describe('seedStoreRecords', () => {
     expect(a.lithium_data.cid).not.toBe(b.lithium_data.cid);
     expect(b.lithium_sync_transit).toEqual({ schema: 1, syncedCid: b.lithium_data.cid, baselineInvalid: false });
   });
+
+  it('dirty: a valid dirty descendant of a synced parent; pristine and baseline options', () => {
+    const R = records();
+    const seed = seedStoreRecords({}, { dirty: true, pristine: true, baseline: '2024-01-01T00:00:00.123456Z', baseUid: 'u' });
+    expect(R.isValidDataRecord(seed.lithium_data)).toBe(true);
+    const parent = seed.lithium_sync_transit.syncedCid;
+    expect(parent).not.toBe(seed.lithium_data.cid);
+    expect(R.descends(seed.lithium_data.anc, parent)).toBe(true);
+    expect(seed.lithium_data.pristine).toBe(true);
+    expect(seed).toMatchObject({
+      _fb_cloud_update_time: '2024-01-01T00:00:00.123456Z',
+      _fb_cloud_sync_ts: Date.parse('2024-01-01T00:00:00.123Z'),
+      _fb_sync_baseline_uid: 'u',
+    });
+  });
 });

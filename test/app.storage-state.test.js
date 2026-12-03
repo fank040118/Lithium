@@ -5,7 +5,8 @@ import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { seedStoreRecords } from './helpers/seedStoreRecords.js';
 import { installAppDomFixture } from './helpers/appDomFixture.js';
 
-// Batch 2, Task 1: storage/state — markSyncedDataChanged, loadAll, save*.
+// Batch 2, Task 1: storage/state — loadAll, save*. (Stage 2 Task 13: markSyncedDataChanged is gone;
+// firebase.js schedules uploads from the store's own data event, test/firebase.cid-dirty.test.js.)
 //
 // Closure-private `let` state (items/customEngines/...) cannot be set
 // externally, so loadAll() is the state-populator: we mock
@@ -34,51 +35,11 @@ describe('app.js storage/state (batch 2, task 1)', () => {
 
   afterEach(() => {
     delete globalThis.chrome;
-    delete globalThis.markLocalCloudDataChanged;
     delete globalThis.LithiumWeather;
     delete globalThis.t;
     localStorage.clear();
     document.body.innerHTML = '';
     vi.restoreAllMocks();
-  });
-
-  describe('markSyncedDataChanged', () => {
-    it('no-op when globalThis.markLocalCloudDataChanged is not a function', async () => {
-      // No mock installed; should resolve without throwing or calling anything.
-      await expect(app.markSyncedDataChanged()).resolves.toBeUndefined();
-      expect(globalThis.markLocalCloudDataChanged).toBeUndefined();
-    });
-
-    it('delegates to globalThis.markLocalCloudDataChanged with options', async () => {
-      const mock = vi.fn().mockResolvedValue();
-      globalThis.markLocalCloudDataChanged = mock;
-
-      await app.markSyncedDataChanged({ reason: 'edit' });
-
-      expect(mock).toHaveBeenCalledTimes(1);
-      expect(mock).toHaveBeenCalledWith({ reason: 'edit' });
-    });
-
-    // §9 stage 1 / D11: the check is the store's read-only status now, not the old storageLoadFailed flag.
-    it('returns early without marking when the store is read-only (failed read)', async () => {
-      vi.spyOn(cs.storage.local, 'get').mockRejectedValue(new Error('read failed'));
-      vi.spyOn(console, 'warn').mockImplementation(() => {});
-      const mock = vi.fn().mockResolvedValue();
-      globalThis.markLocalCloudDataChanged = mock;
-      await app.loadAll();
-
-      await app.markSyncedDataChanged({ reason: 'edit' });
-
-      expect(mock).not.toHaveBeenCalled();
-    });
-
-    it('propagates rejection from markLocalCloudDataChanged', async () => {
-      const mock = vi.fn().mockRejectedValue(new Error('sync failed'));
-      globalThis.markLocalCloudDataChanged = mock;
-
-      await expect(app.markSyncedDataChanged()).rejects.toThrow('sync failed');
-      expect(mock).toHaveBeenCalledTimes(1);
-    });
   });
 
   // migrateLegacyLocalStorage moved into LithiumStore.load() (stage 1 Task 4, spec §8.1); its cases (migrate
@@ -207,42 +168,33 @@ describe('app.js storage/state (batch 2, task 1)', () => {
   });
 
   // ---- save* persistence (stage 2 Task 11: commits through runCommit) ----
-  // Closure state is populated via loadAll() (see file header note). saveWallpaper and
-  // saveWallpaperEffect deliberately do NOT call markSyncedDataChanged.
+  // Closure state is populated via loadAll() (see file header note).
 
   describe('item commits', () => {
-    it('an item edit that changes nothing commits nothing and marks nothing (D3)', async () => {
+    it('an item edit that changes nothing commits nothing (D3)', async () => {
       seed({ items: [{ id: '1', type: 'link', name: '', size: '1x1' }] });
-      const markMock = vi.fn().mockResolvedValue();
-      globalThis.markLocalCloudDataChanged = markMock;
       await app.loadAll();
       const setSpy = vi.spyOn(cs.storage.local, 'set');
 
       expect((await app.runCommit(globalThis.LithiumMutations.setItemFields('1', { name: '' }))).status).toBe('unchanged');
 
       expect(setSpy).not.toHaveBeenCalled();
-      expect(markMock).not.toHaveBeenCalled();
     });
   });
 
   describe('runCommit', () => {
-    it('commits a mutator and marks the sync change once on ok (ruling F10)', async () => {
+    it('commits a mutator (ok)', async () => {
       seed({ engines: [{ id: 'x', name: 'X', url: 'u' }] });
-      const markMock = vi.fn().mockResolvedValue();
-      globalThis.markLocalCloudDataChanged = markMock;
       await app.loadAll();
 
       expect((await app.runCommit(globalThis.LithiumMutations.selectEngine('x'))).status).toBe('ok');
 
       expect(stored().selected_engine).toBe('x');
       expect(stored().engines).toEqual([{ id: 'x', name: 'X', url: 'u' }]);
-      expect(markMock).toHaveBeenCalledTimes(1);
     });
 
-    it('a mutator aborted with target-missing toasts store.toast.targetMissing and marks nothing', async () => {
+    it('a mutator aborted with target-missing toasts store.toast.targetMissing', async () => {
       seed({});
-      const markMock = vi.fn().mockResolvedValue();
-      globalThis.markLocalCloudDataChanged = markMock;
       const toastSpy = vi.spyOn(globalThis, 'showToast').mockImplementation(() => {});
       await app.loadAll();
 
@@ -250,7 +202,6 @@ describe('app.js storage/state (batch 2, task 1)', () => {
 
       expect(result).toMatchObject({ status: 'aborted', reason: 'target-missing' });
       expect(toastSpy).toHaveBeenCalledWith('store.toast.targetMissing', 'error');
-      expect(markMock).not.toHaveBeenCalled();
     });
   });
 
@@ -295,47 +246,38 @@ describe('app.js storage/state (batch 2, task 1)', () => {
   });
 
   describe('saveWallpaper', () => {
-    it('when wallpaper is truthy, persists it and does NOT call markSyncedDataChanged', async () => {
+    it('when wallpaper is truthy, persists it', async () => {
       cs._data.startpage_wallpaper = 'data:image/png;base64,abc';
-      const markMock = vi.fn().mockResolvedValue();
-      globalThis.markLocalCloudDataChanged = markMock;
 
       await app.loadAll();
       await app.loadPrefs();
       await app.saveWallpaper();
 
       expect(cs._data.startpage_wallpaper).toBe('data:image/png;base64,abc');
-      expect(markMock).not.toHaveBeenCalled();
     });
 
     it('when wallpaper is null, removes the startpage_wallpaper key', async () => {
       // Empty storage -> loadAll leaves wallpaper null.
       const removeSpy = vi.spyOn(cs.storage.local, 'remove');
-      const markMock = vi.fn().mockResolvedValue();
-      globalThis.markLocalCloudDataChanged = markMock;
 
       await app.loadAll();
       await app.saveWallpaper();
 
       expect(removeSpy).toHaveBeenCalledWith('startpage_wallpaper');
       expect(cs._data.startpage_wallpaper).toBeUndefined();
-      expect(markMock).not.toHaveBeenCalled();
     });
   });
 
   describe('saveWallpaperEffect', () => {
     // Known limitation: wallpaperBlur/wallpaperDim are closure-private with no
     // public setter, so only the default {0, 0} state is testable here.
-    it('persists only the given key (blur=0), does NOT call markSyncedDataChanged', async () => {
-      const markMock = vi.fn().mockResolvedValue();
-      globalThis.markLocalCloudDataChanged = markMock;
+    it('persists only the given key (blur=0)', async () => {
 
       await app.loadAll();
       await app.saveWallpaperEffect('blur');
 
       expect(cs._data.startpage_wallpaper_blur).toBe(0);
       expect(cs._data).not.toHaveProperty('startpage_wallpaper_dim');
-      expect(markMock).not.toHaveBeenCalled();
     });
   });
 
@@ -556,14 +498,11 @@ describe('app.js storage/state (batch 2, task 1)', () => {
       expect(applyMainGridColumns).toHaveBeenCalledWith(12);
     });
 
-    it('value=10, persist=true: commits grid_columns 10 and marks the sync change', async () => {
-      const markMock = vi.fn().mockResolvedValue();
-      globalThis.markLocalCloudDataChanged = markMock;
+    it('value=10, persist=true: commits grid_columns 10', async () => {
 
       expect((await app.setMainGridColumns(10, true)).status).toBe('ok');
 
       expect(stored().grid_columns).toBe(10);
-      expect(markMock).toHaveBeenCalledTimes(1);
     });
 
     it("value='abc', persist=true: clamped to the default 8, an unchanged commit writes nothing", async () => {
@@ -594,11 +533,9 @@ describe('app.js storage/state (batch 2, task 1)', () => {
       expect(app.getDisplayClocks()).toHaveLength(1); // Q14: display-time default only; the page tests cover items
     });
 
-    it('blocks storage writes and sync marking after a failed loadAll()', async () => {
+    it('blocks storage writes after a failed loadAll()', async () => {
       vi.spyOn(cs.storage.local, 'get').mockRejectedValue(new Error('read failed'));
       const setSpy = vi.spyOn(cs.storage.local, 'set');
-      const markMock = vi.fn().mockResolvedValue();
-      globalThis.markLocalCloudDataChanged = markMock;
       vi.spyOn(console, 'warn').mockImplementation(() => {});
       vi.spyOn(globalThis, 'showToast').mockImplementation(() => {});
 
@@ -606,18 +543,14 @@ describe('app.js storage/state (batch 2, task 1)', () => {
 
       await app.runCommit(globalThis.LithiumMutations.setItemFields('1', { name: 'x' }));
       await app.setMainGridColumns(10, true);
-      await app.markSyncedDataChanged({ reason: 'edit' });
 
       expect(setSpy).not.toHaveBeenCalled();
-      expect(markMock).not.toHaveBeenCalled();
     });
 
     it('a later loadAll() whose read succeeds makes the store writable again', async () => {
       seed({ grid_columns: 8 });
       vi.spyOn(cs.storage.local, 'get').mockRejectedValueOnce(new Error('read failed'));
       const setSpy = vi.spyOn(cs.storage.local, 'set');
-      const markMock = vi.fn().mockResolvedValue();
-      globalThis.markLocalCloudDataChanged = markMock;
       vi.spyOn(console, 'warn').mockImplementation(() => {});
       vi.spyOn(globalThis, 'showToast').mockImplementation(() => {});
 
@@ -626,14 +559,12 @@ describe('app.js storage/state (batch 2, task 1)', () => {
       // Still blocked right after the failed load.
       await app.setMainGridColumns(10, true);
       expect(setSpy).not.toHaveBeenCalled();
-      expect(markMock).not.toHaveBeenCalled();
 
       // The once-mock is consumed; this load falls through to the real mock implementation.
       await expect(app.loadAll()).resolves.toBeUndefined();
       await app.setMainGridColumns(10, true);
 
       expect(setSpy).toHaveBeenCalledTimes(1);
-      expect(markMock).toHaveBeenCalledTimes(1);
       expect(stored().grid_columns).toBe(10);
     });
 
@@ -679,10 +610,8 @@ describe('app.js storage/state (batch 2, task 1)', () => {
       expect(setSpy).not.toHaveBeenCalled();
     });
 
-    it('a rejected write toasts store.toast.writeFailed and does not mark a sync change', async () => {
+    it('a rejected write toasts store.toast.writeFailed', async () => {
       seed({ grid_columns: 8 });
-      const markMock = vi.fn().mockResolvedValue();
-      globalThis.markLocalCloudDataChanged = markMock;
       vi.spyOn(console, 'warn').mockImplementation(() => {});
       vi.spyOn(console, 'error').mockImplementation(() => {});
       const toastSpy = vi.spyOn(globalThis, 'showToast').mockImplementation(() => {});
@@ -692,7 +621,6 @@ describe('app.js storage/state (batch 2, task 1)', () => {
       await app.setMainGridColumns(10, true);
 
       expect(toastSpy).toHaveBeenCalledWith('store.toast.writeFailed', 'error');
-      expect(markMock).not.toHaveBeenCalled();
     });
 
     describe('localStorage branch (no chrome.storage)', () => {
@@ -729,8 +657,6 @@ describe('app.js storage/state (batch 2, task 1)', () => {
         loadStoreModule({ storage: undefined, lockClient: null });
         delete globalThis.chrome;
         appNoChrome = loadAppModule({ keepStore: true });
-        const markMock = vi.fn().mockResolvedValue();
-        globalThis.markLocalCloudDataChanged = markMock;
         vi.spyOn(console, 'warn').mockImplementation(() => {});
         vi.spyOn(console, 'debug').mockImplementation(() => {});
         const toastSpy = vi.spyOn(globalThis, 'showToast').mockImplementation(() => {});
@@ -745,7 +671,6 @@ describe('app.js storage/state (batch 2, task 1)', () => {
         expect(setItemSpy).not.toHaveBeenCalled();
         // The read-only reason table (Task 11b): lock-unavailable has its own copy.
         expect(toastSpy).toHaveBeenCalledWith(globalThis.t('store.toast.lockUnavailable'), 'error');
-        expect(markMock).not.toHaveBeenCalled();
       });
     });
   });

@@ -16,7 +16,6 @@ const keysWritten = (world) => localWrites(world).flatMap((w) => w.keys)
   .filter((k) => k.startsWith('startpage_') || k.startsWith('lithium_'));
 // Writes that touch data keys (firebase.js's own `_fb_*` writes are not the subject here).
 const dataWrites = (world) => localWrites(world).filter((w) => w.keys.some((k) => k.startsWith('startpage_') || k.startsWith('lithium_')));
-const editRev = (world) => world.storage.dump()._fb_edit_rev;
 const toastOf = (page) => page.document.getElementById('app-toast');
 const clockNames = (page) => [...page.document.querySelectorAll('#clocks-wrap .tz-label')].map((el) => el.textContent);
 
@@ -86,7 +85,6 @@ describe('app.js on LithiumStore', () => {
     const page = await world.openPage();
     const message = page.run("t('toast.syncStorageReadOnly')");
     expect(message).toBeTruthy();
-    const revBefore = editRev(world);
 
     page.run('setMainGridColumns(10, true)');
     await world.clock.advance(100);
@@ -97,8 +95,7 @@ describe('app.js on LithiumStore', () => {
 
     expect(keysWritten(world)).toEqual([]);
     expect(stored(world).grid_columns).toBe(8);
-    // Nothing marked as a local change, so nothing to sync.
-    expect(editRev(world)).toBe(revBefore);
+    // No new record, so nothing to sync.
     expect(S.requestsOf(world.cloud, 'PATCH')).toHaveLength(0);
 
     // Faded; the toast is shown once per page, a second blocked edit stays silent.
@@ -110,17 +107,17 @@ describe('app.js on LithiumStore', () => {
     expect(keysWritten(world)).toEqual([]);
   });
 
-  it('a failed write shows the write-failed toast and does not mark a sync change', async () => {
+  it('a failed write shows the write-failed toast and leaves the record as it was', async () => {
     const world = seededWorld();
     const page = await world.openPage();
-    const revBefore = editRev(world);
+    const cidBefore = world.storage.dump().lithium_data.cid;
     world.storage.failNext('set', new Error('quota'), { keys: ['lithium_data'] });
     await S.runSettled(world, page, 'runCommit(LithiumMutations.addItem({ id: "n1", type: "link", name: "New", url: "https://n.example/", size: "1x1" }))');
     await world.clock.advance(100);
 
     expect(toastOf(page).textContent).toBe(page.run("t('store.toast.writeFailed')"));
     expect(toastOf(page).textContent).not.toBe('');
-    expect(editRev(world)).toBe(revBefore);
+    expect(world.storage.dump().lithium_data.cid).toBe(cidBefore);
     // The page went back to what the store holds (D9): the unsaved item is gone.
     expect(page.run('items.some((i) => i.id === "n1")')).toBe(false);
     expect(S.gridNames(page)).not.toContain('New');
@@ -219,14 +216,18 @@ describe('app.js on LithiumStore', () => {
     expect(page.document.getElementById('engine-name').textContent).toBe('E1');
   });
 
-  it('grid columns are saved through the store and mark a sync change', async () => {
-    const world = seededWorld();
+  // Stage 2 Task 13: the commit is a new record cid, which is what makes the state dirty.
+  it('grid columns are saved through the store as a new, unsynced record', async () => {
+    const world = S.newWorld();
+    world.storage.seed(seedStoreRecords(fieldsOf([...S.LOCAL_ITEMS, FOLDER]), { syncedCid: true }));
     const page = await world.openPage();
-    const revBefore = editRev(world);
+    expect(page.run('_isDirty()')).toBe(false);
+    const cidBefore = world.storage.dump().lithium_data.cid;
     await S.runSettled(world, page, 'setMainGridColumns(10, true)');
     expect(stored(world).grid_columns).toBe(10);
     expect(page.run('mainGridColumns')).toBe(10);
-    expect(editRev(world)).toBe(revBefore + 1);
+    expect(world.storage.dump().lithium_data.cid).not.toBe(cidBefore);
+    expect(page.run('_isDirty()')).toBe(true);
     expect(dataWrites(world).every((w) => w.file === 'store.js')).toBe(true);
   });
 

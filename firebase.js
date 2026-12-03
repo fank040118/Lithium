@@ -12,14 +12,11 @@
 
 const FB_API_KEY = 'AIzaSyBtwj6EF347eJQS6W1WBdnXOB3LellcT1A';
 const FB_PROJECT_ID = 'mainpage-ext';
-const FB_EDIT_REV_KEY = '_fb_edit_rev';
-const FB_SYNCED_REV_KEY = '_fb_synced_rev';
-const FB_LOCAL_EDIT_TS_KEY = '_fb_local_edit_ts';
-const FB_LEGACY_LOCAL_TS_KEY = '_fb_local_sync_ts';
 const FB_CLOUD_SYNC_TS_KEY = '_fb_cloud_sync_ts';
 // Raw Firestore updateTime string of the cloud version the local state is
 // based on (spec §3.1). Always written and cleared together with
-// FB_CLOUD_SYNC_TS_KEY in one storage operation, via _setCloudBaseline only.
+// FB_CLOUD_SYNC_TS_KEY in one storage operation, through the store's sync
+// view (LithiumStore.updateSync / replace, stage 2 ruling F8).
 const FB_CLOUD_UPDATE_TIME_KEY = '_fb_cloud_update_time';
 // Persisted value of FB_CLOUD_UPDATE_TIME_KEY meaning "the cloud document does
 // not exist"; only written after a GET returned 404.
@@ -147,7 +144,8 @@ async function _clearAuth() {
   // The sync baseline is intentionally kept across sign-out: it belongs to the
   // account that just signed out, and keeping it is what tells the next
   // sign-in that the local state still contains that account's data (see
-  // _needsSwitchPull). The rev keys are machine-local counters and also stay.
+  // _needsSwitchPull). So does the synced cid (lithium_sync_transit): it names
+  // the local record, not the session.
   // The in-memory cloud baseline was reset to Unknown by _resetSession; the
   // persisted baseline keys go in the same remove (I1).
   _lastSyncDisplayTs = 0;
@@ -362,7 +360,7 @@ async function fbDeleteAccount() {
   if (!fbIsSignedIn()) throw new Error('NOT_SIGNED_IN');
   // Addendum A delete-account row (review I7, ruling F12): a read-only page (any stage-2 reason:
   // read-failed, page-failed, lock-unavailable, unsupported-schema) is refused before the queue is
-  // touched or the flag is set. Task 13 adds the store-initializing check in front of this one.
+  // touched or the flag is set. Task 13b adds the store-initializing check in front of this one.
   if (_storeReadOnly()) throw new Error('storage-read-only');
   _accountDeleting = true;
   _dropQueuedSyncTasks('session-changed');
@@ -440,42 +438,6 @@ function _rfc3339ToMs(value) {
   return Number.isFinite(d.getTime()) ? d.getTime() : 0;
 }
 
-// Local edit counter vs. the edit rev last known to be on the server.
-// `dirty` is derived state: _editRev !== _syncedRev. Both values persist so
-// pending edits survive page reloads and stay isolated from server clocks.
-//
-// One-time migration from the legacy local sync timestamp: a local ts newer
-// than the last known cloud ts means there were unsynced local edits.
-// Callers must run _loadCloudBaseline() first so _lastCloudTs is populated.
-async function _loadRevState() {
-  const s = _fbStore();
-  if (!s) return { editRev: _editRev, syncedRev: _syncedRev };
-  const d = await s.get([FB_EDIT_REV_KEY, FB_SYNCED_REV_KEY, FB_LEGACY_LOCAL_TS_KEY, FB_LOCAL_EDIT_TS_KEY]);
-  if (d[FB_EDIT_REV_KEY] === undefined) {
-    const dirty = _normalizeTs(d[FB_LEGACY_LOCAL_TS_KEY]) > _lastCloudTs;
-    _editRev = dirty ? 1 : 0;
-    _syncedRev = 0;
-    _localEditTs = 0;
-    await s.remove([FB_LEGACY_LOCAL_TS_KEY]);
-    await _saveRevState();
-  } else {
-    _editRev = _normalizeTs(d[FB_EDIT_REV_KEY]);
-    _syncedRev = _normalizeTs(d[FB_SYNCED_REV_KEY]);
-    _localEditTs = _normalizeTs(d[FB_LOCAL_EDIT_TS_KEY]);
-  }
-  return { editRev: _editRev, syncedRev: _syncedRev };
-}
-
-async function _saveRevState() {
-  const s = _fbStore();
-  if (!s) return;
-  await s.set({
-    [FB_EDIT_REV_KEY]: _editRev,
-    [FB_SYNCED_REV_KEY]: _syncedRev,
-    [FB_LOCAL_EDIT_TS_KEY]: _localEditTs,
-  });
-}
-
 // ── Cloud baseline (spec §3.1) ──────────────────────────────
 //
 // Baseline = { kind: 'unknown' } | { kind: 'absent' }
@@ -533,41 +495,59 @@ function _baselineFromStorage(rawVal, msVal) {
   return { baseline: known, lastCloudTs: ms };
 }
 
-// Pre-1.0.5 installs: no raw string yet, only the old ms value (spec §9).
-function _isMigrationState() {
-  return _cloudBaseline.kind === 'unknown' && _lastCloudTs > 0;
+// The in-memory baseline for a store sync view's baseline (ruling F9: the
+// store already reads a flagged or ms-only baseline as Unknown; this side only
+// looks at the kind). A Known raw string that does not parse is Unknown too.
+function _baselineFromView(viewBaseline) {
+  if (viewBaseline && viewBaseline.kind === 'absent') return { kind: 'absent' };
+  if (viewBaseline && viewBaseline.kind === 'known') return _knownBaseline(viewBaseline.raw) || { kind: 'unknown' };
+  return { kind: 'unknown' };
 }
 
+// The store's sync view in the shape a store write expects.
+function _baselineToView(baseline) {
+  return baseline.kind === 'known' ? { kind: 'known', raw: baseline.raw } : { kind: baseline.kind };
+}
+
+// Mirrors a sync view read from (or written through) the store into memory:
+// the baseline, its ms, the baseline account and the synced cid. A session
+// reset since `epoch` keeps the new session's Unknown baseline in memory
+// instead of the previous account's (the store write itself went through).
+function _adoptSyncView(view, epoch = _authEpoch) {
+  if (epoch !== _authEpoch) return;
+  _cloudBaseline = _baselineFromView(view.baseline);
+  _lastCloudTs = _cloudBaseline.kind === 'known' ? _updateTimeToMs(_cloudBaseline.raw) : 0;
+  _baselineUid = view.baseUid || null;
+  _syncedCid = view.syncedCid || null;
+}
+
+// The store's sync view (stage 2 ruling F8): the baseline, the baseline
+// account and the synced cid, read fresh. Resolves the view, or null when
+// there is no store or the read failed.
+async function _readSyncView() {
+  const store = globalThis.LithiumStore;
+  if (!store || typeof store.readSyncView !== 'function') return null;
+  try {
+    return (await store.readSyncView()).view;
+  } catch {
+    return null;
+  }
+}
+
+// fbInit's baseline load, through the store's sync view (ruling F8).
 async function _loadCloudBaseline() {
-  const s = _fbStore();
-  if (!s) return _cloudBaseline;
-  const d = await s.get([FB_CLOUD_UPDATE_TIME_KEY, FB_CLOUD_SYNC_TS_KEY]);
-  const loaded = _baselineFromStorage(d[FB_CLOUD_UPDATE_TIME_KEY], d[FB_CLOUD_SYNC_TS_KEY]);
-  _cloudBaseline = loaded.baseline;
-  _lastCloudTs = loaded.lastCloudTs;
+  const view = await _readSyncView();
+  if (view) _adoptSyncView(view);
   return _cloudBaseline;
 }
 
-// The only writer of the two baseline keys: both go in one storage operation
-// (I1). Storage first, memory after: a failed write leaves the old baseline in
-// memory too and rethrows. A session reset during the write keeps the new
-// session's Unknown baseline in memory instead of the previous account's.
-async function _setCloudBaseline(baseline) {
+// Re-reads the synced cid into memory (after a store write that set it, or a
+// sync event). Resolves the fresh syncedCid; null when unreadable (judged dirty).
+async function _refreshSyncedCid() {
   const epoch = _authEpoch;
-  const ms = baseline.kind === 'known' ? _updateTimeToMs(baseline.raw) : 0;
-  const s = _fbStore();
-  if (s) {
-    if (baseline.kind === 'known') {
-      await s.set({ [FB_CLOUD_UPDATE_TIME_KEY]: baseline.raw, [FB_CLOUD_SYNC_TS_KEY]: ms });
-    } else if (baseline.kind === 'absent') {
-      await s.set({ [FB_CLOUD_UPDATE_TIME_KEY]: FB_CLOUD_ABSENT, [FB_CLOUD_SYNC_TS_KEY]: 0 });
-    } else {
-      await s.remove([FB_CLOUD_UPDATE_TIME_KEY, FB_CLOUD_SYNC_TS_KEY]);
-    }
-  }
-  if (epoch !== _authEpoch) return;
-  _cloudBaseline = baseline;
-  _lastCloudTs = ms;
+  const view = await _readSyncView();
+  if (epoch === _authEpoch) _syncedCid = view ? view.syncedCid || null : null;
+  return view ? view.syncedCid || null : null;
 }
 
 // Read-only view of the in-memory baseline (tests and diagnostics).
@@ -589,7 +569,7 @@ async function _readSyncStorage() {
   if (!s) return { ok: false };
   let d;
   try {
-    d = (await s.get(['_fb_refresh', FB_CLOUD_UPDATE_TIME_KEY, FB_CLOUD_SYNC_TS_KEY, FB_EDIT_REV_KEY, FB_SYNCED_REV_KEY])) || {};
+    d = (await s.get(['_fb_refresh', FB_CLOUD_UPDATE_TIME_KEY, FB_CLOUD_SYNC_TS_KEY])) || {};
   } catch {
     return { ok: false };
   }
@@ -600,17 +580,7 @@ async function _readSyncStorage() {
     baselinePresent: FB_CLOUD_UPDATE_TIME_KEY in d || FB_CLOUD_SYNC_TS_KEY in d,
     stored,
     storedValid: stored.kind !== 'unknown',
-    // Ruling R-T11f: the rev pair as last persisted by ANY page. Another tab's committed edit
-    // bumps it (app.js runCommit -> markLocalCloudDataChanged -> _saveRevState), which this
-    // page's in-memory counters cannot see. Task 13 replaces this with cid vs syncedCid.
-    persistedDirty: _normalizeTs(d[FB_EDIT_REV_KEY]) !== _normalizeTs(d[FB_SYNCED_REV_KEY]),
   };
-}
-
-// Dirty for a landing decision (ruling R-T11f): this page's edits, or another tab's edit not
-// yet uploaded (the persisted rev pair from a storage read). Errs toward a compare.
-function _dirtyForLanding(read) {
-  return _isDirty() || !!(read && read.persistedDirty);
 }
 
 // Absent and Absent, or Known and Known at the same nanosecond.
@@ -650,10 +620,10 @@ function _decideUploadStorage(read, mem, { exemptValueDiff = false } = {}) {
 }
 
 // §4: the cloud is unchanged only when the GET time equals the Known baseline
-// in nanoseconds, or, in the migration state, equals the old ms value.
+// in nanoseconds. (The pre-1.0.5 ms-only state is Unknown since stage 2: the
+// store's sync view reads it so, ruling F9.)
 function _isCloudUnchanged(raw) {
-  if (_cloudBaseline.kind === 'known') return _sameUpdateTime(_cloudBaseline.raw, raw);
-  return _isMigrationState() && _rfc3339ToMs(raw) === _lastCloudTs;
+  return _cloudBaseline.kind === 'known' && _sameUpdateTime(_cloudBaseline.raw, raw);
 }
 
 // ── Firestore helpers ────────────────────────────────────────
@@ -848,13 +818,17 @@ async function _parseFirestoreError(res, body, { op } = {}) {
 let _syncTimer = null;
 let _syncQueue = [];      // not-started sync tasks, in run order
 let _syncCurrent = null;  // the running sync task, or null
-let _cloudBaseline = { kind: 'unknown' }; // see _setCloudBaseline
-// Ms of the Known baseline; 0 for Absent/Unknown, except the migration state
-// (Unknown with the pre-1.0.5 ms value, used only by _isCloudUnchanged).
+let _cloudBaseline = { kind: 'unknown' }; // see _adoptSyncView
+// Ms of the Known baseline; 0 for Absent/Unknown.
 let _lastCloudTs = 0;
-let _editRev = 0;         // local edit counter, persisted as _fb_edit_rev
-let _syncedRev = 0;       // edit rev last uploaded to the cloud, persisted as _fb_synced_rev
-let _localEditTs = 0;     // wall-clock of last user edit on this machine (display only), persisted as _fb_local_edit_ts
+// The sync view's syncedCid as last read or written by this page (spec §4.6):
+// the cid of the record the cloud is known to hold. Dirtiness is the current
+// record's cid against it (_isDirty). Decisions that land over the local state
+// re-read it fresh (_refreshSyncedCid); this copy serves the synchronous
+// scheduling checks and follows the store's sync events.
+let _syncedCid = null;
+// Set by the store's fork event (D29): the next upload compares first.
+let _forkComparePending = false;
 // _syncState and _lastSyncError are consumed by _updateSyncUI in Task 3.
 let _syncState = 'idle';  // 'idle' | 'uploading' | 'downloading' | 'error'
 let _lastSyncError = null;
@@ -871,9 +845,10 @@ let _conflictPending = null;
 // (_dequeueGuard, spec §7.3 step 2) and again in _pushCore's I4 block, since
 // a deletion can start while an upload task is already running.
 let _accountDeleting = false;
-// In-flight snapshot (spec §3.2, §6.3): the payload of the latest PATCH whose
-// outcome is unknown (network failure, timeout, malformed response), with the
-// edit rev it started from: { snap, revAtStart } | null. A later pull that
+// In-flight snapshot (spec §3.2, §6.3, D16): the payload of the latest PATCH
+// whose outcome is unknown (network failure, timeout, malformed response), with
+// the record cid it was taken from: { snap, cidAtStart } | null (in memory
+// only until 3b). A later pull that
 // finds exactly this content in the cloud adopts it as our own write instead
 // of treating it as a conflict. Only the latest one is kept: if two uploads
 // fail in a row and the earlier one is what actually landed, that pull falls
@@ -882,7 +857,30 @@ let _accountDeleting = false;
 // Cleared by a successful PATCH, any landing and _resetSession.
 let _inflightUpload = null;
 
-function _isDirty() { return _editRev !== _syncedRev; }
+// Dirty (spec §4.6, D7): the record `snap` is not the one the cloud holds.
+// A pristine record (defaults never edited) is never dirty: it is not uploaded
+// automatically and a cloud landing replaces it silently. No record yet (the
+// load's initialization is pending) reads clean (D12 is enforced in 13b).
+function _isDirtyAgainst(snap, syncedCid) {
+  if (!snap || snap.fields === null || typeof snap.cid !== 'string') return false;
+  if (snap.pristine === true) return false;
+  return snap.cid !== syncedCid;
+}
+
+// The store's current snapshot (null without a store).
+function _storeSnapshot() {
+  const store = globalThis.LithiumStore;
+  return store && typeof store.snapshot === 'function' ? store.snapshot() : null;
+}
+
+// Dirty against this page's copy of the synced cid (scheduling checks).
+function _isDirty() { return _isDirtyAgainst(_storeSnapshot(), _syncedCid); }
+
+// Dirty against a fresh read of the synced cid (decisions before an upload).
+async function _isDirtyFresh() {
+  const syncedCid = await _refreshSyncedCid();
+  return _isDirtyAgainst(_storeSnapshot(), syncedCid);
+}
 
 // ── Store gate (stage 1; spec §9 stage 1, §4.6, §6.7, D11, D12) ──
 // newtab.html loads store.js before firebase.js, so LithiumStore is always
@@ -965,16 +963,16 @@ async function _saveBaselineUid(uid) {
   await s.set({ [FB_BASELINE_UID_KEY]: _baselineUid });
 }
 
-// Build a plain snapshot of the current in-memory sync state. Tasks 3–5 use
-// this together with _compareSnapshots for conflict detection and resolution.
+// The synced fields of the store's current record (D16): what an upload sends.
+// Deep-frozen by the store, so later edits never change a payload in flight.
 function _buildSyncSnapshot() {
-  return {
-    items,
-    engines: customEngines,
-    selected_engine: selectedEngineId,
-    clocks,
-    grid_columns: mainGridColumns,
-  };
+  return LithiumStore.snapshot().fields;
+}
+
+// Wall-clock of the record's last edit (display only; 0 = unknown).
+function _localEditTime() {
+  const snap = _storeSnapshot();
+  return snap && Number.isFinite(snap.editTs) ? snap.editTs : 0;
 }
 
 // True when the cloud snapshot is exactly the in-flight upload's payload: every
@@ -1129,7 +1127,7 @@ function _recordConflict(ctx, {
     localFolderCount: localCounts.folders,
     cloudShortcutCount: cloudCounts.shortcuts,
     cloudFolderCount: cloudCounts.folders,
-    localEditTime: _localEditTs,
+    localEditTime: _localEditTime(),
     cloudUpdateTime,
     cloudRaw,
     cloudState,
@@ -1491,24 +1489,29 @@ function _resetSession() {
   _lastCloudTs = 0;
 }
 
-// Records that the local state is now based on the cloud version `baseline`:
-// the cloud baseline first, then (when given) the synced rev, then the
-// baseline account. Shared by every landing, adoption and upload success so
-// the write order stays identical (spec §7.4: baseline and _syncedRev last).
-// syncedRev must have been captured by the caller in the same synchronous
-// block as its in-memory apply / adopt decision (spec §6.5).
-// Returns false when the session changed during any write (stop, no more
-// writes); storage errors propagate.
-async function _adoptCloudVersion(ctx, baseline, { syncedRev = null } = {}) {
-  await _setCloudBaseline(baseline);
-  if (!ctx.alive()) return false;
-  if (syncedRev !== null) {
-    _syncedRev = syncedRev;
-    await _saveRevState();
-    if (!ctx.alive()) return false;
+// Records that the local state is now based on the cloud version `baseline`
+// (spec §7.4): the baseline, the baseline account and, when given, the synced
+// cid, in ONE store write (LithiumStore.updateSync, stage 2 ruling F8). Shared
+// by every adoption and upload success. syncedCid must have been captured by
+// the caller in the same synchronous block as the payload or adopt decision it
+// describes (spec §6.5, D16); omitted, the synced cid stays as it is.
+// Returns false when the session changed (stop, no more writes); a write the
+// store did not make throws storage-unavailable.
+async function _adoptCloudVersion(ctx, baseline, { syncedCid } = {}) {
+  const epoch = _authEpoch;
+  const uid = _uid;
+  const r = await LithiumStore.updateSync((view) => ({
+    ...view,
+    baseline: _baselineToView(baseline),
+    baseUid: uid,
+    ...(syncedCid !== undefined ? { syncedCid } : {}),
+  }));
+  if (!ctx.alive() || r.status === 'session-changed') return false;
+  if (r.status !== 'ok') {
+    throw new CloudSyncError('storage-unavailable', 0, new Error(`Sync view not written: ${r.status}`));
   }
-  await _saveBaselineUid(_uid);
-  return ctx.alive();
+  _adoptSyncView(r.view, epoch);
+  return true;
 }
 
 // Upload task body, after the dequeue guards (_dequeueGuard, spec §7.3 steps
@@ -1526,7 +1529,20 @@ async function _uploadTask(ctx, { manual }) {
   // PATCHed into the signed-in account's document.
   if (!manual && _needsSwitchPull()) return { uploaded: false, reason: 'switch-pending' };
 
-  if (!manual && !_isDirty()) return { uploaded: false, reason: 'clean' };
+  // One read for the clean skip and the descent check (review B2): the synced
+  // cid fresh, the record taken in the same synchronous block after it.
+  const syncedCid = await _refreshSyncedCid();
+  if (!ctx.alive()) return { uploaded: false, reason: 'session-changed' };
+  const record = _storeSnapshot();
+  const dirty = _isDirtyAgainst(record, syncedCid);
+  if (!manual && !dirty) return { uploaded: false, reason: 'clean' };
+  // D7 / review B2: a dirty record that does not descend from the synced one
+  // (shell rebuild with continue-sync, untrusted migration, partial write) is
+  // never PATCHed directly: a forced pull compares it with the cloud first
+  // (same content: adopted and clean; different: a conflict). So is the first
+  // upload after a fork event (D29). Choose-local and choose-cloud's import
+  // are exempt: they are the user's decision after a comparison.
+  const compareFirst = (dirty && !LithiumRecords.descends(record.anc, syncedCid)) || _forkComparePending;
 
   // A read-only page (failed storage read) holds no real data; uploading it
   // would overwrite the real cloud document — an unrecoverable direction.
@@ -1548,8 +1564,9 @@ async function _uploadTask(ctx, { manual }) {
     // This also covers a failed startup pull: the next upload pulls first.
     ctx.budget.baselineGet -= 1;
     const pull = await _pullCore(ctx, {
-      mode: 'forced', trigger: 'baseline', compareWhenClean: manual, reuseStorageRead: true,
+      mode: 'forced', trigger: 'baseline', compareWhenClean: manual || compareFirst, reuseStorageRead: true,
     });
+    if (compareFirst) _forkComparePending = false;
     const stop = _uploadStopAfterPull(pull);
     if (stop) return stop;
   } else if (decision === 'recovery-pull') {
@@ -1557,12 +1574,21 @@ async function _uploadTask(ctx, { manual }) {
     // value): adopt neither, re-pull with the recovery budget (§8, §7.5).
     ctx.budget.recoveryGet -= 1;
     const pull = await _pullCore(ctx, {
-      mode: 'forced', trigger: 'upload-precondition', compareWhenClean: manual, reuseStorageRead: true,
+      mode: 'forced', trigger: 'upload-precondition', compareWhenClean: manual || compareFirst, reuseStorageRead: true,
     });
+    if (compareFirst) _forkComparePending = false;
     const stop = _uploadStopAfterPull(pull);
     if (stop) return stop;
   } else if (decision !== 'proceed') {
     return { uploaded: false, reason: decision };
+  } else if (compareFirst) {
+    ctx.budget.baselineGet -= 1;
+    const pull = await _pullCore(ctx, {
+      mode: 'forced', trigger: 'upload-compare', compareWhenClean: true, reuseStorageRead: true,
+    });
+    _forkComparePending = false;
+    const stop = _uploadStopAfterPull(pull);
+    if (stop) return stop;
   }
 
   return _pushWithRecovery(ctx, { compareWhenClean: manual });
@@ -1657,7 +1683,7 @@ async function _pushCore(ctx, { precondition } = {}) {
   const token = await _getToken();
 
   // I4 (spec §3.1): from here to the request is one synchronous block — no
-  // await. The epoch, precondition, uid, token, revAtStart and the payload
+  // await. The epoch, precondition, uid, token, cidAtStart and the payload
   // snapshot all describe the same instant, so a sign-out/sign-in or an edit
   // during the token await cannot slip between them.
   if (!ctx.alive()) {
@@ -1673,11 +1699,17 @@ async function _pushCore(ctx, { precondition } = {}) {
   if (!token) throw new CloudSyncError('not-signed-in', 0);
   const pre = precondition ?? _preconditionFromBaseline(_cloudBaseline);
   const uid = _uid;
-  // Edits made after this point (while the request is in flight) stay dirty
-  // and get picked up by a follow-up upload. The body (from snap) and revAtStart
-  // are also the in-flight snapshot of spec §6.3.
-  const revAtStart = _editRev;
-  const snap = _buildSyncSnapshot();
+  // Edits made after this point (while the request is in flight) get a new
+  // cid, stay dirty and are picked up by a follow-up upload. The body (from
+  // snap) and cidAtStart are also the in-flight snapshot of spec §6.3 (D16).
+  const record = LithiumStore.snapshot();
+  if (record.fields === null) {
+    _syncState = 'idle';
+    _updateSyncUI();
+    return { uploaded: false, reason: 'storage-read-only' };
+  }
+  const cidAtStart = record.cid;
+  const snap = record.fields;
   const body = _buildUploadBody(snap, Date.now());
   // Oversized uploads are rejected before any network request so the user
   // gets the actionable toast instead of the server's generic rule 403.
@@ -1689,11 +1721,11 @@ async function _pushCore(ctx, { precondition } = {}) {
   // hold `snap` now. Remember it so a later pull can recognise our own write.
   // The baseline is left as it was and the local state stays dirty. Not for a
   // previous session's request (_resetSession has cleared the record).
-  // The snapshot is decoded from the body actually sent, not kept as `snap`:
-  // `snap` references the live arrays, which later edits mutate in place.
+  // The snapshot is decoded from the body actually sent: what a later pull
+  // compares against is the cloud's form of it.
   const recordUnknownOutcome = () => {
     if (ctx.alive()) {
-      _inflightUpload = { snap: _cloudSnapshotFromFields(JSON.parse(body).fields), revAtStart };
+      _inflightUpload = { snap: _cloudSnapshotFromFields(JSON.parse(body).fields), cidAtStart };
     }
   };
   let cloudUpdateTime;
@@ -1727,10 +1759,11 @@ async function _pushCore(ctx, { precondition } = {}) {
   // the cloud holds now.
   _inflightUpload = null;
   const serverMs = _updateTimeToMs(cloudUpdateTime);
-  // The cloud now holds this local state, so it becomes the sync baseline. A
-  // session change during the bookkeeping stops it with the local state still
-  // dirty — the safe direction (spec §7.4).
-  if (!(await _adoptCloudVersion(ctx, cloudBaseline, { syncedRev: revAtStart }))) {
+  // The cloud now holds the record cidAtStart, so it becomes the sync baseline
+  // and the synced cid (an edit made meanwhile has another cid: still dirty).
+  // A session change during the bookkeeping stops it with the local state
+  // still dirty — the safe direction (spec §7.4).
+  if (!(await _adoptCloudVersion(ctx, cloudBaseline, { syncedCid: cidAtStart }))) {
     return { uploaded: false, reason: 'session-changed' };
   }
   // A successful upload resolves any prior conflict: the cloud now mirrors
@@ -1843,18 +1876,16 @@ async function _pullCore(ctx, {
   };
 
   // An in-flight snapshot hit: adopt the GET's raw string as the baseline
-  // without landing anything (the cloud content is our own payload). Clean
-  // when no edit was made since that upload started, otherwise dirty with a
-  // follow-up upload. A pending conflict is resolved silently (§7.3).
+  // without landing anything (the cloud content is our own payload). The
+  // cloud holds the record cidAtStart, which becomes the synced cid (D16): the
+  // state is clean when no edit was made since that upload started, otherwise
+  // dirty with a follow-up upload. A pending conflict is resolved silently (§7.3).
   const adoptInflight = async (baseline) => {
-    // Decided in one synchronous block with the adoption's syncedRev capture
-    // (spec §6.5): an edit during the awaits below stays dirty.
-    const { revAtStart } = _inflightUpload;
-    const clean = _editRev === revAtStart;
+    const { cidAtStart } = _inflightUpload;
     _inflightUpload = null;
     _syncState = 'idle';
     _updateSyncUI();
-    if (!(await _adoptCloudVersion(ctx, baseline, { syncedRev: clean ? revAtStart : null }))) {
+    if (!(await _adoptCloudVersion(ctx, baseline, { syncedCid: cidAtStart }))) {
       return sessionChanged();
     }
     _clearConflictPending();
@@ -1892,11 +1923,31 @@ async function _pullCore(ctx, {
     return adoptInflight(cloudBaseline);
   }
 
+  // The local state this pull judges and lands over (review I2, D10): its cid
+  // is the landing's expectedCid, and the fields the cloud has no opinion on
+  // keep its values. Choose-cloud passes the snapshot captured when the user
+  // clicked (expectedLocal). Ruling R-T11g: dirty is that record against the
+  // synced cid, both read fresh now (the store re-reads lithium_data first, so
+  // a write this page has not heard of yet is judged too) and taken in one
+  // synchronous block after the reads; another page's commit is a record with
+  // a new cid, dirty the moment it lands (no separate marker to wait for), and
+  // one landing after this snapshot makes the replace below local-changed (D10).
+  const store = globalThis.LithiumStore;
+  if (!expectedLocal) await store.refresh();
+  if (!ctx.alive()) return sessionChanged();
+  const syncedCidNow = expectedLocal ? null : await _refreshSyncedCid();
+  if (!ctx.alive()) return sessionChanged();
+  const local = expectedLocal || store.snapshot();
+  const dirty = !expectedLocal && _isDirtyAgainst(local, syncedCidNow);
+  // D7 / review B2: a dirty record that does not descend from the synced one
+  // (shell rebuild, untrusted migration, partial write) is compared first.
+  const nonDescendant = dirty && !LithiumRecords.descends(local.anc, syncedCidNow);
+
   // Cloud unchanged since the baseline (spec §4): skip, adopting the GET's raw
-  // string as the baseline (this completes the §9 migration). The local state
-  // is not marked clean: dirty edits are re-queued for upload. Not taken while
-  // a conflict is pending; the content comparison below decides instead.
-  if (mode === 'auto' && !pendingRules && _isCloudUnchanged(cloudUpdateTime)) {
+  // string as the baseline. The local state is not marked clean: dirty edits
+  // are re-queued for upload. Not taken while a conflict is pending, nor for a
+  // dirty non-descendant (review B2); the content comparison below decides.
+  if (mode === 'auto' && !pendingRules && !nonDescendant && _isCloudUnchanged(cloudUpdateTime)) {
     _syncState = 'idle';
     _updateSyncUI();
     if (!(await _adoptCloudVersion(ctx, cloudBaseline))) return sessionChanged();
@@ -1937,14 +1988,15 @@ async function _pullCore(ctx, {
     return { applied: false, outcome: 'conflict' };
   };
 
-  // The local state this pull judges and lands over (review I2, D10): its cid
-  // is the landing's expectedCid, and the fields the cloud has no opinion on
-  // keep its values. Taken in the same synchronous block as the dirty /
-  // compare decision below and the landing's rev capture. Choose-cloud passes
-  // the snapshot captured when the user clicked (expectedLocal).
-  const store = globalThis.LithiumStore;
-  const local = expectedLocal || store.snapshot();
   if (local.fields === null) return _landingNotWritten('read-only', sessionChanged);
+
+  // Memory follows a store write of this cloud version (replace / updateSync
+  // wrote the baseline, the account and the synced cid with it).
+  const adoptWritten = async () => {
+    _adoptSyncView(syncedView({ syncedCid: _syncedCid }));
+    await _refreshSyncedCid();
+    return ctx.alive();
+  };
 
   // Conflict detection: when the local state is dirty (or compareWhenClean is
   // set, or a conflict is pending) and differs from the cloud snapshot, do not
@@ -1952,11 +2004,11 @@ async function _pullCore(ctx, {
   // local state: only choose-cloud may land a different cloud. resolve-cloud
   // skips detection entirely (it applies the cloud side by explicit user choice).
   let skippedFields = [];
-  if (mode !== 'resolve-cloud' && (pendingRules || _dirtyForLanding(read) || compareWhenClean)) {
+  if (mode !== 'resolve-cloud' && (pendingRules || dirty || compareWhenClean)) {
     const { equal, skippedFields: skipped } = _compareSnapshots(local.fields, cloudSnap);
     if (!equal) return recordDifferent();
     // Same content: land it as usual, which clears the pending conflict and
-    // closes the dialog with the revAtApply rule below (spec §6.5).
+    // closes the dialog; the landed record is the synced one (spec §6.5).
     skippedFields = skipped;
   }
 
@@ -1979,9 +2031,6 @@ async function _pullCore(ctx, {
   // before the user consents (D12, §6.7). The landed record is then a dirty
   // descendant of the cloud version (syntheticCloud, D5a).
   const shouldResyncCloud = (cloudNorm.changed && !cloudNorm.lossy) || skippedFields.length > 0;
-  // Captured in the same synchronous block as `local`: an edit made during the
-  // awaits below is newer than the landed snapshot and must stay dirty (§6.5).
-  const revAtApply = _editRev;
 
   // The landing (D10, spec §17 row 23): lithium_data, the sync view and, for a
   // lossy cloud, its backup and quarantine record in ONE set, only while the
@@ -1996,20 +2045,14 @@ async function _pullCore(ctx, {
   if (!ctx.alive()) return sessionChanged();
   if (result.status === 'local-changed') {
     return _afterLocalChanged(ctx, {
-      store, cloudSnap, cloudChanged: cloudNorm.changed, cloudBaseline, cloudTsMs, syncedView, recordDifferent, sessionChanged,
+      store, cloudSnap, cloudChanged: cloudNorm.changed, cloudTsMs, syncedView, adoptWritten, recordDifferent, sessionChanged,
       repull: () => (relanded
         ? null
         : _pullCore(ctx, { mode, trigger, compareWhenClean, relanded: true })),
     });
   }
   if (result.status !== 'ok') return _landingNotWritten(result.status, sessionChanged);
-
-  // Transitional (stage 2 Task 11; Tasks 13/14 remove it): the legacy rev
-  // bookkeeping. The baseline keys it writes are the ones replace() just wrote
-  // through the sync view; _syncedRev covers only edits up to revAtApply.
-  if (!(await _adoptCloudVersion(ctx, cloudBaseline, { syncedRev: revAtApply }))) {
-    return sessionChanged();
-  }
+  if (!(await adoptWritten())) return sessionChanged();
   _clearConflictPending();
   // The local state is now the landed cloud content: an earlier upload of
   // unknown outcome no longer describes anything to recognise.
@@ -2017,19 +2060,11 @@ async function _pullCore(ctx, {
 
   _syncState = 'idle';
   _updateSyncUI(cloudTsMs);
-  if (shouldResyncCloud) {
-    // Bump the edit rev (from revAtApply) so the canonical form is re-uploaded
-    // for other devices. An edit made during landing already makes the state
-    // dirty, so no extra bump.
-    if (_editRev === revAtApply) _editRev = revAtApply + 1;
-    await _saveRevState();
-    if (!ctx.alive()) return sessionChanged();
-    scheduleSyncToCloud();
-  } else if (_editRev !== revAtApply) {
-    // An edit landed during the awaits above. Its own schedule may have been
-    // suppressed (e.g. a conflict was still pending), so re-queue the upload.
-    scheduleSyncToCloud();
-  }
+  // A resynced landing is a dirty descendant of this cloud version (its synced
+  // cid is the synthetic one), so the canonical form is re-uploaded for other
+  // devices. An edit landed after it is dirty too; its own schedule may have
+  // been suppressed (e.g. a conflict was still pending), so re-queue here.
+  if (_isDirty()) scheduleSyncToCloud();
   _afterCloudDataChanged();
   return { applied: true, outcome: 'applied' };
 }
@@ -2065,46 +2100,41 @@ function _landingNotWritten(status, sessionChanged) {
 // Another page changed lithium_data between this pull's snapshot and its
 // landing (replace -> local-changed, D10). Re-judged on the snapshot now on
 // display (review #2 m8, #3 m6):
-//  - the same content as the cloud: only the baseline is adopted (two pages
-//    landing the same cloud content raise no conflict);
+//  - the same content as the cloud: adopt this cloud version without landing
+//    (two pages landing the same cloud content raise no conflict);
 //  - a clean local state: pull again in this task, at most once (`repull`
 //    returns null the second time, and the task then skips as local-changed);
 //  - dirty and different: a conflict (the other page's edit survives).
-// Clean (ruling R-T11f, until Task 13's cid rule): not dirty for a landing
-// (this page's revs nor the persisted pair, re-read now), and the record on
-// display is the one the sync view marks as synced (syncedCid): another
-// page's commit may land before its rev pair is persisted.
+// Clean (ruling R-T11g): the record on display is the synced one, against a
+// fresh read of the synced cid after the store refresh.
 async function _afterLocalChanged(ctx, {
-  store, cloudSnap, cloudChanged, cloudBaseline, cloudTsMs, syncedView, recordDifferent, sessionChanged, repull,
+  store, cloudSnap, cloudChanged, cloudTsMs, syncedView, adoptWritten, recordDifferent, sessionChanged, repull,
 }) {
   // The page may not have heard of the other page's write yet: re-read it first.
   await store.refresh();
-  let syncedCid = null;
-  try {
-    syncedCid = (await store.readSyncView()).view.syncedCid;
-  } catch { /* unknown: judged dirty */ }
-  const read = await _readSyncStorage();
+  const syncedCid = await _refreshSyncedCid();
   if (!ctx.alive()) return sessionChanged();
   const now = store.snapshot();
-  const revNow = _editRev;
   if (now.fields === null) return _landingNotWritten('read-only', sessionChanged);
   const { equal, skippedFields } = _compareSnapshots(now.fields, cloudSnap);
   if (equal) {
-    // Exact: every field compared and the cloud already in canonical form. Otherwise the local
-    // form is re-uploaded (a skipped field's local value, I8; a lossless reshape's canonical form,
-    // as after a landing), so the record is not marked synced.
+    // Exact: every field compared and the cloud already in canonical form: the record on display
+    // is marked synced with this cloud version. Otherwise the local form must be re-uploaded (a
+    // skipped field's local value, I8; a lossless reshape's canonical form): the record is landed
+    // again as a dirty descendant of this cloud version (syntheticCloud, D5a), as after a landing.
     const exact = skippedFields.length === 0 && !cloudChanged;
-    const u = await store.updateSync((view) => ({ ...syncedView(view), ...(exact ? { syncedCid: now.cid } : {}) }));
+    const r = exact
+      ? await store.updateSync((view) => ({ ...syncedView(view), syncedCid: now.cid }))
+      : await store.replace(now.fields, { expectedCid: now.cid, sync: syncedView, syntheticCloud: true });
     if (!ctx.alive()) return sessionChanged();
-    if (u.status !== 'ok') return _landingNotWritten(u.status, sessionChanged);
-    // Transitional legacy bookkeeping, as for a landing (Tasks 13/14 remove it).
-    if (!(await _adoptCloudVersion(ctx, cloudBaseline, { syncedRev: revNow }))) return sessionChanged();
-    if (!exact) {
-      // Re-upload the local form, as after a landing (see `exact`).
-      if (_editRev === revNow) _editRev = revNow + 1;
-      await _saveRevState();
-      if (!ctx.alive()) return sessionChanged();
+    if (r.status === 'local-changed') {
+      // Yet another write: nothing adopted, the next pull re-judges it.
+      _syncState = 'idle';
+      _updateSyncUI();
+      return { applied: false, outcome: 'local-changed' };
     }
+    if (r.status !== 'ok') return _landingNotWritten(r.status, sessionChanged);
+    if (!(await adoptWritten())) return sessionChanged();
     _clearConflictPending();
     _inflightUpload = null;
     _syncState = 'idle';
@@ -2112,8 +2142,7 @@ async function _afterLocalChanged(ctx, {
     if (_isDirty()) scheduleSyncToCloud();
     return { applied: true, outcome: 'adopted' };
   }
-  const clean = read.ok && !_dirtyForLanding(read) && syncedCid !== null && syncedCid === now.cid;
-  if (!clean) return recordDifferent();
+  if (_isDirtyAgainst(now, syncedCid)) return recordDifferent();
   const again = repull();
   if (again) return again;
   _syncState = 'idle';
@@ -2188,14 +2217,42 @@ function scheduleSyncToCloud() {
   }, 2000);
 }
 
-async function markLocalCloudDataChanged(options = {}) {
-  const { userEdit = true } = options;
-  if (userEdit) {
-    _editRev += 1;
-    _localEditTs = Date.now();
-    await _saveRevState();
+// The store events this layer follows (stage 2 Task 13; spec §9 stage 2,
+// review I9):
+//  - data from this page's own edit or rebuild: an upload when dirty. A
+//    landing schedules its own re-upload (_pullCore); another page's edit is
+//    that page's to upload, so it schedules nothing here in stage 2;
+//  - sync: another page uploaded or landed: re-read the synced cid;
+//  - quarantine: consent lifted the pause: the upload it was holding back;
+//  - fork: the next upload compares first (D29).
+function _onStoreEvent(event) {
+  switch (event && event.type) {
+    case 'data':
+      if (event.source === 'self' && (event.kind === 'edit' || event.kind === 'rebuild') && _isDirty()) {
+        scheduleSyncToCloud();
+      }
+      break;
+    case 'sync':
+      _refreshSyncedCid();
+      break;
+    case 'quarantine':
+      if (!_storeQuarantined() && _isDirty()) scheduleSyncToCloud();
+      break;
+    case 'fork':
+      _forkComparePending = true;
+      break;
+    default:
+      break;
   }
-  scheduleSyncToCloud();
+}
+
+let _storeSubscribed = false;
+
+function _subscribeStore() {
+  const store = globalThis.LithiumStore;
+  if (_storeSubscribed || !store || typeof store.subscribe !== 'function') return;
+  _storeSubscribed = true;
+  store.subscribe(_onStoreEvent);
 }
 
 // Shared "pull after sign-in" entry point for interactive login, email
@@ -2756,7 +2813,7 @@ function _currentLocalConflictSide(info) {
   try {
     if (typeof items === 'undefined') return recorded;
     const counts = _countSyncItems(items);
-    return { shortcuts: counts.shortcuts, folders: counts.folders, editTime: _localEditTs };
+    return { shortcuts: counts.shortcuts, folders: counts.folders, editTime: _localEditTime() };
   } catch {
     return recorded;
   }
@@ -3131,7 +3188,7 @@ async function fbInit() {
   if (typeof globalThis.onSyncConflict !== 'function') globalThis.onSyncConflict = _openSyncConflictDialog;
   await _loadAuth();
   await _loadCloudBaseline();
-  await _loadRevState();
+  _subscribeStore();
   // Seed the displayed sync time from the persisted cloud timestamp so a
   // fresh page load shows "synced at HH:MM" immediately instead of falling
   // through to the "syncing..." placeholder while nothing has actually

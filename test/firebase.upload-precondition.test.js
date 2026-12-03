@@ -8,6 +8,7 @@ import {
   preconditionOf,
   SEED_UPDATE_TIME,
   TEST_UID,
+  markSynced,
 } from './helpers/setupSignedInFirebase.js';
 import { canonLink } from './helpers/canonicalItems.js';
 
@@ -15,8 +16,7 @@ import { canonLink } from './helpers/canonicalItems.js';
 // compares and lands through LithiumNormalize (spec §4.6) instead of an identity fallback when
 // app.js is not loaded, so a reshaped value would be re-uploaded.
 async function setupSignedInFirebase(fb, options) {
-  const result = await setupSignedInFirebaseBase(fb, options);
-  globalThis.mainGridColumns = 8;
+  const result = await setupSignedInFirebaseBase(fb, { gridColumns: 8, ...options });
   return result;
 }
 
@@ -67,16 +67,14 @@ async function flush() {
 }
 
 // Local state with one unsynced edit, without arming the debounce timer.
+// (Stage 2 Task 13: different globals are a new cid against the synced one.)
 async function seedDirty(fb, storage, items = [canonLink('local')]) {
   globalThis.items = items;
-  storage._data._fb_edit_rev = 3;
-  storage._data._fb_synced_rev = 2;
-  await fb._loadRevState();
 }
 
 async function editLocally(fb, id) {
   globalThis.items = [...(globalThis.items || []), { id }];
-  await fb.markLocalCloudDataChanged();
+  fb.scheduleSyncToCloud();
 }
 
 // A token route whose refresh response the test releases.
@@ -297,6 +295,7 @@ describe('§5.3 baseline pull for an Unknown baseline', () => {
     });
     await setupSignedInFirebase(fb, { extraRoutes: routes, baseline: null });
     globalThis.items = [canonLink('local')];
+    await markSynced(fb);
     expect(fb._isDirty()).toBe(false);
 
     await expect(fb.syncToCloud({ force: true }))
@@ -463,7 +462,8 @@ describe('Review Focus 4: an unpersisted baseline is never used as a preconditio
       return realSet(values);
     };
 
-    await expect(fb.syncToCloud()).rejects.toThrow('quota');
+    // The store's sync view write failed (stage 2 ruling F8: written through updateSync).
+    await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'storage-unavailable' });
     expect(fb._getCloudBaseline().baseline).toMatchObject({ raw: SEED_UPDATE_TIME });
 
     await fb.syncToCloud();
@@ -604,6 +604,7 @@ describe('§6.2 recovery pull after a failed precondition', () => {
     });
     await setupSignedInFirebase(fb, { extraRoutes: routes });
     globalThis.items = [canonLink('local')];
+    await markSynced(fb);
     expect(fb._isDirty()).toBe(false);
 
     await expect(fb.syncToCloud({ force: true }))
@@ -622,6 +623,7 @@ describe('§6.2 recovery pull after a failed precondition', () => {
     });
     await setupSignedInFirebase(fb, { extraRoutes: routes });
     globalThis.items = [canonLink('local')];
+    await markSynced(fb);
 
     await expect(fb.syncToCloud({ force: true }))
       .resolves.toEqual({ ok: true, skipped: true, reason: 'up-to-date' });
@@ -639,6 +641,7 @@ describe('§6.2 recovery pull after a failed precondition', () => {
     });
     await setupSignedInFirebase(fb, { extraRoutes: routes });
     globalThis.items = [canonLink('local')];
+    await markSynced(fb);
     expect(fb._isDirty()).toBe(false);
 
     await expect(fb.syncToCloud({ force: true })).resolves.toMatchObject({ ok: true, skipped: false });

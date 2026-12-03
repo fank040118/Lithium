@@ -60,7 +60,8 @@ let counts;
 let writes; // keys of every storage.local.set, in order
 
 // Signed in, clean local state holding `localItems` (globals and the seeded lithium_data agree).
-async function boot({ localItems = [link('a')], gridColumns = 8, patch } = {}) {
+// dirty: the seeded record is an unsynced edit instead (a dirty descendant, stage 2 Task 13).
+async function boot({ localItems = [link('a')], gridColumns = 8, patch, dirty = false } = {}) {
   fb = loadFirebaseModule();
   counts = { get: 0, patch: 0 };
   cloudDoc = null;
@@ -77,9 +78,10 @@ async function boot({ localItems = [link('a')], gridColumns = 8, patch } = {}) {
       }),
     ],
   }));
+  // A clean record: its syncedCid is its own cid (stage 2 Task 13).
   Object.assign(storage._data, seedStoreRecords({
     items: localItems, engines: [], selected_engine: 'google', clocks: [], grid_columns: gridColumns,
-  }));
+  }, dirty ? { dirty: true } : { syncedCid: true }));
   globalThis.items = localItems;
   globalThis.mainGridColumns = gridColumns;
   writes = [];
@@ -216,7 +218,7 @@ describe('account deletion on a read-only page', () => {
       globalThis._updateSyncUI = vi.fn();
       globalThis._showDeleteAccountConfirm = vi.fn(async () => true);
       const store = stubStore();
-      await fb.markLocalCloudDataChanged(); // a debounced upload is pending
+      fb.scheduleSyncToCloud(); // a debounced upload is pending
       // A queued task behind a running one (both queued while writable): _dropQueuedSyncTasks
       // would settle the queued one as session-changed.
       let release;
@@ -266,7 +268,7 @@ describe('quarantined page (§6.7)', () => {
     await boot();
     stubStore({ quarantined: true, record: { origin: 'local', droppedCount: 1, consent: null } });
     cloudDoc = firestoreDoc(fb, { items: [link('a')] });
-    await fb.markLocalCloudDataChanged();
+    fb.scheduleSyncToCloud();
 
     expect(await fb.syncToCloud()).toEqual({ ok: true, skipped: true, reason: 'quarantined' });
     expect(await fb._runPullTask()).toEqual({ applied: false, outcome: 'quarantined' });
@@ -304,7 +306,7 @@ describe('quarantined page (§6.7)', () => {
     const store = stubStore();
     // A dirty local state against a different cloud: a conflict.
     cloudDoc = firestoreDoc(fb, { items: [link('c')] });
-    await fb.markLocalCloudDataChanged();
+    fb.scheduleSyncToCloud();
     expect(await fb._runPullTask({ mode: 'forced' })).toMatchObject({ outcome: 'conflict' });
     store.status = () => ({ load: 'ok', readOnly: false, readOnlyReason: null, quarantined: true });
 
@@ -368,7 +370,7 @@ describe('lossy cloud data (D12, §6.7)', () => {
     expect(fb._compareSnapshots(local, { ...local, items: [link('a'), mystery()] }).equal).toBe(false);
 
     // An upload of unknown outcome leaves [A] as the in-flight snapshot.
-    await fb.markLocalCloudDataChanged();
+    fb.scheduleSyncToCloud();
     await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'network' });
     expect(counts.patch).toBe(1);
 
@@ -386,7 +388,7 @@ describe('lossy cloud data (D12, §6.7)', () => {
     const store = stubStore();
     const hook = vi.fn();
     globalThis.onSyncConflict = hook;
-    await fb.markLocalCloudDataChanged();
+    fb.scheduleSyncToCloud();
     cloudDoc = firestoreDoc(fb, { items: [link('a'), mystery()] });
     writes.length = 0;
 
@@ -403,7 +405,7 @@ describe('lossy cloud data (D12, §6.7)', () => {
   it('an ordinary conflict is not flagged cloudLossy', async () => {
     await boot({ localItems: [link('a')] });
     stubStore();
-    await fb.markLocalCloudDataChanged();
+    fb.scheduleSyncToCloud();
     cloudDoc = firestoreDoc(fb, { items: [link('c')] });
 
     await fb._runPullTask({ mode: 'forced' });
@@ -443,11 +445,11 @@ describe('lossy cloud data (D12, §6.7)', () => {
   // Review I-1 (§6.7): a lossy cloud that meets a dirty local is backed up before the conflict is
   // recorded, so choose-local can never overwrite the entries this version cannot read without a copy.
   it('lossy cloud over dirty local is backed up before the conflict is recorded', async () => {
-    await boot({ localItems: [link('a')] });
+    await boot({ localItems: [link('a')], dirty: true });
     const store = await realStore();
     const cloudItems = [link('c'), mystery()];
     cloudDoc = firestoreDoc(fb, { items: cloudItems });
-    await fb.markLocalCloudDataChanged();
+    fb.scheduleSyncToCloud();
     writes.length = 0;
     let backupAtHook = null;
     globalThis.onSyncConflict = (info) => { backupAtHook = storage._data[info.cloudBackupKey]; };
@@ -482,7 +484,7 @@ describe('lossy cloud data (D12, §6.7)', () => {
     const store = stubStore();
     store.quarantine.backupCloudRaw = vi.fn(async () => ({ status: 'write-failed' }));
     cloudDoc = firestoreDoc(fb, { items: [link('c'), mystery()] });
-    await fb.markLocalCloudDataChanged();
+    fb.scheduleSyncToCloud();
 
     // The conflict is still recorded (nothing was written locally).
     expect(await fb._runPullTask({ mode: 'forced' })).toEqual({ applied: false, outcome: 'conflict' });
@@ -503,11 +505,11 @@ describe('lossy cloud data (D12, §6.7)', () => {
 
   // Review M-5: choose-cloud lands a lossy cloud like any landing: backup first, quarantine, no resync.
   it('choose-cloud over a lossy cloud backs up, quarantines and does not resync', async () => {
-    await boot({ localItems: [link('a')] });
+    await boot({ localItems: [link('a')], dirty: true });
     const store = await realStore();
     const cloudItems = [link('c'), mystery()];
     cloudDoc = firestoreDoc(fb, { items: cloudItems });
-    await fb.markLocalCloudDataChanged();
+    fb.scheduleSyncToCloud();
     await settled(fb._runPullTask({ mode: 'forced' }));
     expect(fb.fbGetSyncConflict()).toMatchObject({ cloudLossy: true });
     writes.length = 0;
@@ -549,9 +551,8 @@ describe('cloud grid_columns as a numeric string (review m1)', () => {
   });
 
   it('a dirty local grid change over a differing cloud string is a conflict, not overwritten', async () => {
-    await boot({ localItems: [link('a')], gridColumns: 10 });
+    await boot({ localItems: [link('a')], gridColumns: 10, dirty: true });
     await realStore();
-    await fb.markLocalCloudDataChanged();
     cloudDoc = gridDoc('9');
 
     const pull = await settled(fb._runPullTask({ mode: 'forced' }));

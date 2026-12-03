@@ -13,8 +13,7 @@ import { canonLink } from './helpers/canonicalItems.js';
 // compares and lands through LithiumNormalize (spec §4.6) instead of an identity fallback when
 // app.js is not loaded, so a reshaped value would be re-uploaded.
 async function setupSignedInFirebase(fb, options) {
-  const result = await setupSignedInFirebaseBase(fb, options);
-  globalThis.mainGridColumns = 8;
+  const result = await setupSignedInFirebaseBase(fb, { gridColumns: 8, ...options });
   return result;
 }
 
@@ -59,7 +58,7 @@ async function flush() {
 
 async function editLocally(fb, id = 'local-edit') {
   globalThis.items = [...(globalThis.items || []), { id }];
-  await fb.markLocalCloudDataChanged();
+  fb.scheduleSyncToCloud();
 }
 
 function fakeIdToken(claims = { email_verified: true }) {
@@ -449,21 +448,30 @@ describe('serial sync queue', () => {
     });
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes });
 
-    // Park the landing in its first bookkeeping write after the data write (an
-    // upload cannot interleave with the data write itself: both hold the data
-    // lock), and log when its last bookkeeping write (the baseline uid) completes.
-    const realSet = storage.storage.local.set;
+    // Park the landing in its bookkeeping read after the data write (an upload
+    // cannot interleave with the data write itself: both hold the data lock),
+    // and log when the landing's write (data and sync view in one set) completes.
+    const local = storage.storage.local;
+    const realSet = local.set;
+    const realGet = local.get;
     const reached = deferred();
     const gate = deferred();
+    let landed = false;
     let held = false;
-    storage.storage.local.set = async (values) => {
-      if (!held && '_fb_cloud_update_time' in values) {
+    local.set = async (values) => {
+      await realSet(values);
+      if ('lithium_data' in values) {
+        landed = true;
+        log.push('baseline-written');
+      }
+    };
+    local.get = async (keys) => {
+      if (landed && !held) {
         held = true;
         reached.resolve();
         await gate.promise;
       }
-      await realSet(values);
-      if ('_fb_sync_baseline_uid' in values) log.push('baseline-written');
+      return realGet(keys);
     };
 
     const pull = fb.syncFromCloud({ mode: 'forced' });

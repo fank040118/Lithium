@@ -488,12 +488,12 @@ describe('automatic upload feedback', () => {
       globalThis._updateSyncUI = vi.fn();
       globalThis.items = [{ id: 'huge', type: 'link', name: 'x'.repeat(100000), url: 'https://example.com', size: '1x1' }];
 
-      await fb.markLocalCloudDataChanged();          // edit 1 → automatic upload 1
+      fb.scheduleSyncToCloud();          // edit 1 → automatic upload 1
       await vi.advanceTimersByTimeAsync(2000);
       expect(showToast).toHaveBeenCalledWith('toast.syncPayloadTooLarge', 'error');
       expect(showToast).toHaveBeenCalledTimes(1);
 
-      await fb.markLocalCloudDataChanged();          // edit 2 → automatic upload 2, same code
+      fb.scheduleSyncToCloud();          // edit 2 → automatic upload 2, same code
       await vi.advanceTimersByTimeAsync(2000);
       expect(showToast).toHaveBeenCalledTimes(1);    // the repeated code must not toast again
     } finally {
@@ -1215,8 +1215,6 @@ describe('账号切换验证邮箱路径（C1 回归）', () => {
         _fb_uid: 'account-a',
         _fb_email_verified: true,
         _fb_email: 'a@example.com',
-        _fb_edit_rev: 2,
-        _fb_synced_rev: 1,
         _fb_cloud_sync_ts: new Date('2024-06-01T00:00:00.000Z').getTime(),
         _fb_sync_baseline_uid: 'account-a',
       });
@@ -1233,7 +1231,6 @@ describe('账号切换验证邮箱路径（C1 回归）', () => {
 
       await fb._loadAuth();
       await fb._loadCloudBaseline();   // ms key only: pre-1.0.5 migration state
-      await fb._loadRevState();
 
       // 切出 A、登录未验证的 B，再从验证面板完成验证
       await fb.fbSignOut();
@@ -1522,7 +1519,6 @@ describe('fbInit', () => {
     installFbInitEventTracking();
 
     const _loadAuth = vi.fn(async () => {});
-    const _loadRevState = vi.fn(async () => {});
     const _loadCloudBaseline = vi.fn(async () => {});
     const _updateSyncUI = vi.fn();
     const _bindSyncActionButtons = vi.fn();
@@ -1544,7 +1540,6 @@ describe('fbInit', () => {
     const showSigninNotice = vi.fn();
 
     globalThis._loadAuth = _loadAuth;
-    globalThis._loadRevState = _loadRevState;
     globalThis._loadCloudBaseline = _loadCloudBaseline;
     globalThis._updateSyncUI = _updateSyncUI;
     globalThis._bindSyncActionButtons = _bindSyncActionButtons;
@@ -1565,7 +1560,7 @@ describe('fbInit', () => {
     globalThis.fbIsEmailVerified = fbIsEmailVerified;
     window.showSigninNotice = showSigninNotice;
 
-    return { fb, _loadAuth, _loadRevState, _loadCloudBaseline, _updateSyncUI, _bindSyncActionButtons, _showAuthMode, _showLoginOverlay, _updateVerifyEmailDisplay, _handleLogin, _handleSyncLoginClick, _closeDeleteAccountModal, fbGetEmail, fbRefreshEmailVerifiedStatus, syncFromCloud, _runPullTask, _pullAfterSignIn, scheduleSyncToCloud, fbSignOut, fbIsSignedIn, fbIsEmailVerified, showSigninNotice };
+    return { fb, _loadAuth, _loadCloudBaseline, _updateSyncUI, _bindSyncActionButtons, _showAuthMode, _showLoginOverlay, _updateVerifyEmailDisplay, _handleLogin, _handleSyncLoginClick, _closeDeleteAccountModal, fbGetEmail, fbRefreshEmailVerifiedStatus, syncFromCloud, _runPullTask, _pullAfterSignIn, scheduleSyncToCloud, fbSignOut, fbIsSignedIn, fbIsEmailVerified, showSigninNotice };
   }
 
   it('shows signin notice and binds sync action buttons when not signed in', async () => {
@@ -1662,7 +1657,6 @@ describe('fbInit', () => {
     const _updateSyncUI = vi.fn();
     globalThis._updateSyncUI = _updateSyncUI;
     globalThis._loadAuth = vi.fn(async () => {});
-    globalThis._loadRevState = vi.fn(async () => {});
     globalThis._loadCloudBaseline = vi.fn(async () => {});
     globalThis._bindSyncActionButtons = vi.fn();
     globalThis._showAuthMode = vi.fn();

@@ -2,7 +2,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { createRoutedFetch, jsonResponse } from './helpers/mockFetch.js';
-import { TEST_UID, setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute } from './helpers/setupSignedInFirebase.js';
+import { TEST_UID, setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute, setBaseline, markSynced, isSyncedNow, storedSyncedCid } from './helpers/setupSignedInFirebase.js';
 import { canonLink } from './helpers/canonicalItems.js';
 import { bootRealStore } from './helpers/firebaseRealStore.js';
 import { installGlobalsStore } from './helpers/globalsStore.js';
@@ -53,6 +53,14 @@ function firestoreDoc(fb, { items, engines, selectedEngine, clocks, gridColumns,
   };
 }
 
+// The real store over a clean record (its syncedCid is its own cid, stage 2 Task 13), with the
+// sync view loaded into fb (setupSignedInFirebase ran without a store, so nothing was read then).
+async function bootClean(fb, storage, fields = {}) {
+  const store = await bootRealStore(storage, fields, { syncedCid: true });
+  await fb._loadCloudBaseline();
+  return store;
+}
+
 describe('syncFromCloud', () => {
   it('returns false without a network call when not signed in', async () => {
     const fb = loadFirebaseModule();
@@ -90,7 +98,7 @@ describe('syncFromCloud', () => {
     });
     globalThis.items = sentinelItems;
     // Same instant as the GET (6 vs 9 fractional digits): the cloud is unchanged.
-    await fb._setCloudBaseline(fb._knownBaseline('2024-01-01T00:00:00.000000Z'));
+    await setBaseline(fb, '2024-01-01T00:00:00.000000Z');
 
     const result = await fb.syncFromCloud();
 
@@ -115,8 +123,9 @@ describe('syncFromCloud', () => {
           }),
         ],
       });
-      await fb._setCloudBaseline(fb._knownBaseline('2024-06-01T00:00:00.000000Z'));
-      await fb.markLocalCloudDataChanged();   // 上次上传失败的遗留脏数据
+      await setBaseline(fb, '2024-06-01T00:00:00.000000Z');
+      globalThis.items = [{ id: 'unsynced' }];
+      fb.scheduleSyncToCloud();   // 上次上传失败的遗留脏数据
       vi.clearAllTimers();                    // 清掉 mark 排的定时器，只验证 syncFromCloud 自己补排
 
       const result = await fb.syncFromCloud();
@@ -152,8 +161,8 @@ describe('syncFromCloud', () => {
       });
       globalThis.items = sentinelItems;
       // 旧基线，云端已变
-      await fb._setCloudBaseline(fb._knownBaseline('2024-06-01T00:00:00.000000Z'));
-      await fb.markLocalCloudDataChanged();
+      await setBaseline(fb, '2024-06-01T00:00:00.000000Z');
+      fb.scheduleSyncToCloud();
       vi.clearAllTimers();   // 只观察 syncFromCloud 自己是否排上传
 
       const result = await fb.syncFromCloud();
@@ -196,7 +205,8 @@ describe('syncFromCloud', () => {
         ],
       });
 
-      await fb.markLocalCloudDataChanged();
+      globalThis.items = [{ id: 'edit' }];
+      fb.scheduleSyncToCloud();
       await vi.advanceTimersByTimeAsync(2000);   // 上传开始并阻塞在网关上
       expect(events).toEqual(['patch:start']);
 
@@ -233,7 +243,8 @@ describe('syncFromCloud', () => {
         expect(result).toBe(true);
         expect(await fb._loadCloudBaseline()).toMatchObject({ kind: 'known', raw: cloudUpdateTime });
         expect(fb._getCloudBaseline().lastCloudTs).toBe(expectedTs);
-        expect(await fb._loadRevState()).toEqual({ editRev: 1, syncedRev: 0 });
+        // The reshaped landing is a dirty descendant (a synthetic synced cid): re-uploaded.
+        expect(fb._isDirty()).toBe(true);
         expect(vi.getTimerCount()).toBe(1);
       } finally {
         delete globalThis.normalizeFolderChildItemSizes;
@@ -260,7 +271,7 @@ describe('syncFromCloud', () => {
           updateTime: '2024-06-02T00:00:00.000000000Z',
         })))],
       });
-      await bootRealStore(storage, { grid_columns: 8 });
+      await bootClean(fb, storage, { grid_columns: 8 });
       const timersBefore = vi.getTimerCount();
 
       await fb.syncFromCloud({ mode: 'forced' });
@@ -292,7 +303,7 @@ describe('syncFromCloud', () => {
         updateTime: '2024-06-02T00:00:00.000000000Z',
       })))],
     });
-    await bootRealStore(storage);
+    await bootClean(fb, storage);
 
     await fb.syncFromCloud({ mode: 'forced' });
 
@@ -318,7 +329,7 @@ describe('syncFromCloud', () => {
           updateTime: '2024-06-02T00:00:00.000000000Z',
         })))],
       });
-      await bootRealStore(storage);
+      await bootClean(fb, storage);
 
       const result = await fb.syncFromCloud({ mode: 'forced' });
 
@@ -340,7 +351,7 @@ describe('syncFromCloud', () => {
     });
     // Another device deleted every clock: that empty list is a real cloud
     // state, not "no opinion", so it must replace the stale local clocks.
-    await bootRealStore(storage, { clocks: [CLOCK('stale-clock-a'), CLOCK('stale-clock-b')] });
+    await bootClean(fb, storage, { clocks: [CLOCK('stale-clock-a'), CLOCK('stale-clock-b')] });
 
     const result = await fb.syncFromCloud({ mode: 'forced' });
 
@@ -364,7 +375,7 @@ describe('syncFromCloud', () => {
         },
       }))],
     });
-    await bootRealStore(storage, { clocks: localClocks });
+    await bootClean(fb, storage, { clocks: localClocks });
 
     const result = await fb.syncFromCloud({ mode: 'forced' });
 
@@ -390,7 +401,7 @@ describe('syncFromCloud', () => {
         },
       }))],
     });
-    await bootRealStore(storage, { clocks: localClocks });
+    await bootClean(fb, storage, { clocks: localClocks });
 
     const result = await fb.syncFromCloud({ mode: 'forced' });
 
@@ -424,8 +435,9 @@ describe('_pullAfterSignIn', () => {
     storage._data._fb_sync_baseline_uid = 'account-a';
     await fb._loadAuth();
     // 场景：残留的云端基线恰与新账号云文档同一版本（若走快路径会被跳过），但本地干净
-    await fb._setCloudBaseline(fb._knownBaseline('2024-06-02T00:00:00.000000Z'));
+    await setBaseline(fb, '2024-06-02T00:00:00.000000Z');
     globalThis.items = [{ id: 'leftover-from-account-a' }];
+    await markSynced(fb);
 
     await fb._pullAfterSignIn();
 
@@ -442,14 +454,13 @@ describe('_pullAfterSignIn', () => {
     try {
       const fb = loadFirebaseModule();
       const patches = [];
-      // 1.0.2 upgrade: signed in as A with dirty leftovers and no baseline key yet.
+      // 1.0.2 upgrade: signed in as A with dirty leftovers (no synced cid: the globals store double
+      // below has none) and no baseline key yet.
       const storage = createMockChromeStorage({
         _fb_refresh: 'a-refresh',
         _fb_uid: 'account-a',
         _fb_email_verified: true,
         _fb_email: 'a@example.com',
-        _fb_edit_rev: 2,
-        _fb_synced_rev: 1,
         _fb_cloud_sync_ts: new Date('2024-06-01T00:00:00.000Z').getTime(),
       });
       globalThis.chrome = storage;
@@ -493,7 +504,6 @@ describe('_pullAfterSignIn', () => {
 
       await fb._loadAuth();
       await fb._loadCloudBaseline();   // ms key only: pre-1.0.5 migration state
-      await fb._loadRevState();
       // The upgrade seeds A as the baseline; that is what makes the switch below detectable.
       expect(storage._data._fb_sync_baseline_uid).toBe('account-a');
       expect(fb._isDirty()).toBe(true);
@@ -535,8 +545,9 @@ describe('_pullAfterSignIn', () => {
       // 加载后基线已播种为当前 uid（并非“无基线”）：拉取保持非强制语义；
       // 云端基线与云端文档同一版本使 syncFromCloud 跳过，items 保持 leftover 且不排上传
       const leftoverItems = [{ id: 'leftover-from-account-a' }];
-      await fb._setCloudBaseline(fb._knownBaseline('2024-06-02T00:00:00.000000Z'));
+      await setBaseline(fb, '2024-06-02T00:00:00.000000Z');
       globalThis.items = leftoverItems;
+      await markSynced(fb);
 
       await fb._pullAfterSignIn();
 
@@ -580,7 +591,7 @@ describe('_pullAfterSignIn', () => {
         ],
       });
       globalThis.items = [{ id: 'leftover-from-account-a' }];
-      await fb.markLocalCloudDataChanged();   // 本地脏数据（上一账号残留）
+      fb.scheduleSyncToCloud();   // 本地脏数据（上一账号残留）
       vi.clearAllTimers();                    // 只观察 _pullAfterSignIn 是否自己排上传
 
       await fb._pullAfterSignIn({ force: true });        // 切换后的强制拉取，GET 抛网络错误
@@ -622,7 +633,7 @@ describe('_pullAfterSignIn', () => {
       await fb._loadAuth();
 
       globalThis.items = [{ id: 'leftover-from-account-a' }];
-      await fb.markLocalCloudDataChanged();   // 本地脏数据（上一账号残留）
+      fb.scheduleSyncToCloud();   // 本地脏数据（上一账号残留）
       vi.clearAllTimers();                    // 只观察拉取/自动上传行为
 
       await fb._pullAfterSignIn();            // 基线≠uid → 内部强制拉取，GET 抛错
@@ -631,7 +642,7 @@ describe('_pullAfterSignIn', () => {
       expect(vi.getTimerCount()).toBe(0);
 
       // 拉取失败后的本地编辑：自动上传必须因切号未解决而跳过
-      await fb.markLocalCloudDataChanged();
+      fb.scheduleSyncToCloud();
       await vi.advanceTimersByTimeAsync(2000);
       expect(patchCalls).toBe(0);
       expect(vi.getTimerCount()).toBe(0);
@@ -676,7 +687,7 @@ describe('cloud lossy landing through replace', () => {
         updateTime: '2024-06-02T00:00:00.000000000Z',
       })))],
     });
-    const store = await bootRealStore(storage, { items: [canonLink('local')] });
+    const store = await bootClean(fb, storage, { items: [canonLink('local')] });
     const before = JSON.parse(JSON.stringify(storage._data));
     const realSet = storage.storage.local.set;
     storage.storage.local.set = async (values) => {
@@ -705,7 +716,7 @@ describe('cloud lossy landing through replace', () => {
         updateTime: '2024-06-02T00:00:00.000000000Z',
       })))],
     });
-    const store = await bootRealStore(storage);
+    const store = await bootClean(fb, storage);
     const sets = [];
     const realSet = storage.storage.local.set;
     storage.storage.local.set = async (values) => { sets.push(Object.keys(values)); return realSet(values); };

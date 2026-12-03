@@ -49,10 +49,11 @@ describe('world', () => {
     // Init's own writes must be attributed to the repo script that made them (vm filename).
     const writes = world.storage.writes.filter((w) => w.area === 'local' && w.op === 'set');
     expect(writes.length).toBeGreaterThan(0);
-    const editRev = writes.find((w) => w.keys.includes('_fb_edit_rev'));
-    expect(editRev).toBeDefined();
-    expect(editRev.file).toBe('firebase.js');
-    expect(editRev.ctxId).toBe(page.id);
+    // The store's first-load write (stage 2: lithium_data; firebase.js no longer writes rev keys).
+    const first = writes.find((w) => w.keys.includes('lithium_data'));
+    expect(first).toBeDefined();
+    expect(first.file).toMatch(/^store(-[\w]+)?\.js$/);
+    expect(first.ctxId).toBe(page.id);
     expect(world.storage.writes.every((w) => /^[\w.-]+\.js$/.test(w.file))).toBe(true);
   });
 

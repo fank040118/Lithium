@@ -207,9 +207,9 @@ describe('cloud landing through replace (D10, review I2)', () => {
     expect(page.run('items.map((i) => i.id)')).toEqual(['c1', 'c2']);
   });
 
-  // Review I2 / Task 11a review I-1, ruling R-T11f: page A's own rev counters cannot see page B's
-  // edit, but B's commit persists the rev pair (runCommit -> markSyncedDataChanged), which A re-reads
-  // before judging the pull. B's edit is never landed over: the pull ends in a conflict.
+  // Review I2 / ruling R-T11g (stage 2 Task 13): B's commit is a record with a new cid, dirty against
+  // the synced cid the moment it lands; A judges its pull on the record and the synced cid read fresh.
+  // B's edit is never landed over: the pull ends in a conflict.
   it('another page committing during the GET: its edit survives as a conflict, never landed over', async () => {
     const { world, pages: [a, b] } = await syncedWorld({ pages: 2 });
     world.cloud.setDoc(S.UID, S.docFields(S.CLOUD_ITEMS));
@@ -238,7 +238,7 @@ describe('cloud landing through replace (D10, review I2)', () => {
     await S.runSettled(world, b, "runCommit(LithiumMutations.setItemFields('l1', { name: 'EditedOnB' }))");
     await world.clock.advance(50);
     expect(a.run("findItem(items, 'l1').name")).toBe('EditedOnB');
-    expect(a.run('_isDirty()')).toBe(false); // A's own counters never saw the edit
+    expect(a.run('_isDirty()')).toBe(true); // B's record is not the synced one (cid vs syncedCid)
     world.cloud.setDoc(S.UID, S.docFields(S.CLOUD_ITEMS));
 
     const landed = await S.runSettled(world, a, "syncFromCloud({ mode: 'forced' })");
@@ -248,9 +248,61 @@ describe('cloud landing through replace (D10, review I2)', () => {
     expect(a.run('fbGetSyncConflict()')).not.toBeNull();
   });
 
-  // Remaining Task 13 window (R-T11f): B's commit has landed and A has heard of it, but B's rev pair
-  // is not persisted yet when A reads storage; only the cid vs syncedCid rule closes it.
-  it.todo('Task 13: an edit committed but not yet marked by its page is not landed over (cid vs syncedCid)');
+  // Ruling R-T11g window (2): B's commit has landed, and nothing else of B's has run after it (no
+  // marker of any kind was written: the store's commit alone, not runCommit). A pulls right away,
+  // whether or not it has heard of the write: the record's cid alone makes it dirty.
+  it('an edit committed but not yet marked by its page is not landed over (cid vs syncedCid)', async () => {
+    const { world, pages: [a, b] } = await syncedWorld({ pages: 2 });
+    world.cloud.setDoc(S.UID, S.docFields(S.CLOUD_ITEMS));
+    const before = world.storage.dump();
+
+    await S.runSettled(world, b, "LithiumStore.commit((d) => { d.items[0].name = 'EditedOnB'; })");
+    const afterCommit = world.storage.dump();
+    expect(afterCommit.lithium_data.cid).not.toBe(before.lithium_data.cid);
+    expect(afterCommit.lithium_sync_transit).toEqual(before.lithium_sync_transit); // no marker written
+    const landed = await S.runSettled(world, a, "syncFromCloud({ mode: 'forced' })");
+
+    expect(landed).toBe(false);
+    expect(stored(world).items.find((i) => i.id === 'l1').name).toBe('EditedOnB');
+    expect(a.run('fbGetSyncConflict()')).not.toBeNull();
+  });
+
+  // Ruling R-T11g window (1): the old persisted rev pair was last-writer-wins across pages, so page C's
+  // successful upload of an older snapshot wrote "clean" over page B's newer unsynced edit, and page
+  // A then landed a cloud version over it. The synced cid names the uploaded record: B's record stays
+  // dirty after C's upload, and A's pull compares it into a conflict.
+  it('another page\'s upload of an older snapshot does not mark a newer edit synced', async () => {
+    const { world, pages: [a, b, c] } = await syncedWorld({ pages: 3 });
+    // C edits; while C's PATCH (built from that record) is in flight, B commits on top of it.
+    await S.runSettled(world, c, "runCommit(LithiumMutations.setItemFields('l1', { name: 'EditedOnC' }))");
+    const cidOfC = world.storage.dump().lithium_data.cid;
+    const realFetch = c.window.fetch;
+    let armed = true;
+    c.window.fetch = (url, options) => {
+      if (armed && options && options.method === 'PATCH') {
+        armed = false;
+        const edit = b.run('setMainGridColumns(10, true)');
+        return Promise.resolve(edit).then(() => realFetch(url, options));
+      }
+      return realFetch(url, options);
+    };
+    await S.runSettled(world, c, 'syncToCloud()');
+
+    const afterUpload = world.storage.dump();
+    expect(world.cloud.getDoc(S.UID).fields.items.find((i) => i.id === 'l1').name).toBe('EditedOnC');
+    expect(world.cloud.getDoc(S.UID).fields.grid_columns).toBe(8);
+    expect(afterUpload.lithium_sync_transit.syncedCid).toBe(cidOfC);
+    expect(afterUpload.lithium_data.cid).not.toBe(cidOfC); // B's edit: still dirty
+    expect(afterUpload.lithium_data.fields.grid_columns).toBe(10);
+
+    // Another device writes the cloud before any follow-up upload; A pulls.
+    world.cloud.setDoc(S.UID, S.docFields(S.CLOUD_ITEMS));
+    const landed = await S.runSettled(world, a, "syncFromCloud({ mode: 'forced' })");
+
+    expect(landed).toBe(false);
+    expect(stored(world).grid_columns).toBe(10);
+    expect(a.run('fbGetSyncConflict()')).not.toBeNull();
+  });
 
   it('two pages landing the same cloud content at once raise no conflict', async () => {
     const { world, pages: [a, b] } = await syncedWorld({ pages: 2 });

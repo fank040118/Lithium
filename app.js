@@ -72,25 +72,14 @@ let toastTimer = null;
 // blocked edits must not spam the user.
 const _readOnlyNoticesShown = new Set();
 
-async function markSyncedDataChanged(options = {}) {
-  // A read-only page (failed read) holds an empty view; marking it as a local
-  // change would upload that and overwrite the real cloud data.
-  if (LithiumStore.status().readOnly) return;
-  if (typeof globalThis.markLocalCloudDataChanged !== 'function') return;
-  await globalThis.markLocalCloudDataChanged(options);
-}
-
-// Commits `mutator` (LithiumMutations) through the store. On 'ok' the sync
-// layer is told about the local change (ruling F10; stage 2 Task 13 moves dirty
-// tracking to cids and removes this call); every other result is reported.
+// Commits `mutator` (LithiumMutations) through the store; every result but
+// 'ok' is reported. The sync layer follows the store's own data event (the new
+// record's cid is what makes the state dirty, stage 2 Task 13).
 // `hooks.onPreconditionFailed(result)`: the entry's own answer to an
 // aborted('precondition-failed') (the clock panel's overwrite / discard
 // question). Resolves the CommitResult.
 async function runCommit(mutator, opts, hooks = {}) {
   const result = await LithiumStore.commit(mutator, opts);
-  // write-unknown may have landed: mark it too, so it is compared before any landing over it
-  // (a spurious compare is the safe direction).
-  if (result.status === 'ok' || result.status === 'write-unknown') await markSyncedDataChanged();
   if (result.status !== 'ok') {
     reportCommitResult(result, {
       // "Save again" re-runs the same mutator (a fresh commit at the queue tail), only for a mutator
@@ -1801,9 +1790,6 @@ async function handleQuarantineChoice(choice) {
     return;
   }
   syncQuarantineUi();
-  // §6.7: consent lifts the sync pause; schedule the upload it was holding back
-  // (stage 2 Task 13 moves this into firebase.js, review I9).
-  if (choice === 'continue') await markSyncedDataChanged();
 }
 
 // Safe to call before the store has loaded (nothing is shown until a

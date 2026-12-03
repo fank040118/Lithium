@@ -57,10 +57,8 @@ async function flush() {
 
 // Local state with one unsynced edit, without arming the debounce timer.
 async function seedDirty(fb, storage, items = [{ id: 'local' }]) {
+  // Stage 2 Task 13: different globals are a new cid against the synced one.
   globalThis.items = items;
-  storage._data._fb_edit_rev = 3;
-  storage._data._fb_synced_rev = 2;
-  await fb._loadRevState();
 }
 
 // Another tab signed out: _clearAuth removed the auth and baseline keys.

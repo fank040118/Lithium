@@ -62,12 +62,19 @@ async function flush() {
   for (let i = 0; i < 20; i += 1) await vi.advanceTimersByTimeAsync(0);
 }
 
+// (Stage 2 Task 13: different globals are a new cid against the synced one.)
 async function seedDirty(fb, storage, items = LOCAL_ITEMS) {
   globalThis.items = items;
-  storage._data._fb_edit_rev = 3;
-  storage._data._fb_synced_rev = 2;
-  await fb._loadRevState();
 }
+
+// The cid the store snapshot had for `items` (the globals store double's cid of the globals).
+const cidOf = (items) => {
+  const saved = globalThis.items;
+  globalThis.items = items;
+  const { cid } = globalThis.LithiumStore.snapshot();
+  globalThis.items = saved;
+  return cid;
+};
 
 // Records every storage write so "no landing" (no lithium_data write) is observable.
 function trackStorageWrites(storage) {
@@ -134,7 +141,7 @@ describe('recording the in-flight snapshot (§6.3)', () => {
     const { fb, net, storage } = await setup();
     net.patch = networkFail;
     await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'network' });
-    expect(inflight(fb)).toMatchObject({ revAtStart: 3 });
+    expect(inflight(fb)).toMatchObject({ cidAtStart: cidOf(LOCAL_ITEMS) });
     expect(fb._isDirty()).toBe(true);
     expect(storage._data[RAW_KEY]).toBe(SEED_UPDATE_TIME);
 
@@ -158,7 +165,7 @@ describe('recording the in-flight snapshot (§6.3)', () => {
     const sent = net.patches[0];
 
     globalThis.items = [{ id: 'local' }, { id: 'later' }];
-    await fb.markLocalCloudDataChanged();
+    fb.scheduleSyncToCloud();
     net.patch = okPatch;
     net.get = getDoc(landedDoc(sent));
     const landingKeys = trackStorageWrites(storage);
@@ -183,7 +190,7 @@ describe('recording the in-flight snapshot (§6.3)', () => {
     net.patch = networkFail;
     await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'network' });
     globalThis.items.push({ id: 'pushed-later' });
-    await fb.markLocalCloudDataChanged();
+    fb.scheduleSyncToCloud();
 
     net.get = getDoc(landedDoc(net.patches[0]));
     await expect(fb._runPullTask()).resolves.toMatchObject({ outcome: 'adopted' });
@@ -201,7 +208,7 @@ describe('recording the in-flight snapshot (§6.3)', () => {
     await vi.advanceTimersByTimeAsync(TIMEOUT_MS);
     await flush();
     expect(err).toMatchObject({ code: 'network' });
-    expect(inflight(fb)).toMatchObject({ revAtStart: 3 });
+    expect(inflight(fb)).toMatchObject({ cidAtStart: cidOf(LOCAL_ITEMS) });
 
     net.get = getDoc(landedDoc(net.patches[0]));
     await expect(fb._runPullTask()).resolves.toMatchObject({ outcome: 'adopted' });
@@ -212,7 +219,7 @@ describe('recording the in-flight snapshot (§6.3)', () => {
     const { fb, net } = await setup();
     net.patch = async () => jsonResponse(200, {});
     await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'firestore' });
-    expect(inflight(fb)).toMatchObject({ revAtStart: 3 });
+    expect(inflight(fb)).toMatchObject({ cidAtStart: cidOf(LOCAL_ITEMS) });
     expect(inflight(fb).snap.items).toEqual(LOCAL_ITEMS);
   });
 
@@ -236,10 +243,10 @@ describe('recording the in-flight snapshot (§6.3)', () => {
     net.patch = networkFail;
     await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'network' });
     globalThis.items = [{ id: 'second' }];
-    await fb.markLocalCloudDataChanged();
+    fb.scheduleSyncToCloud();
     await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'network' });
     expect(net.patches).toHaveLength(2);
-    expect(inflight(fb)).toMatchObject({ revAtStart: 4 });
+    expect(inflight(fb)).toMatchObject({ cidAtStart: cidOf([{ id: 'second' }]) });
 
     net.get = getDoc(landedDoc(net.patches[0]));
     const r = await fb._runPullTask();
@@ -304,7 +311,7 @@ describe('in-flight snapshot while a conflict is pending (§7.3)', () => {
     await expect(fb.fbResolveSyncConflict('local')).resolves.toEqual({ ok: false, code: 'network' });
     const sent = net.patches[0];
     globalThis.items = [{ id: 'local' }, { id: 'after-timeout' }];
-    await fb.markLocalCloudDataChanged();
+    fb.scheduleSyncToCloud();
     const hook = vi.fn();
     globalThis.onSyncConflict = hook;
 
@@ -359,7 +366,7 @@ describe('in-flight snapshot while a conflict is pending (§7.3)', () => {
     await expect(fb.fbResolveSyncConflict('local')).resolves.toEqual({ ok: false, code: 'network' });
     const sent = net.patches[0];
     globalThis.items = [{ id: 'local' }, { id: 'after-timeout' }];
-    await fb.markLocalCloudDataChanged();
+    fb.scheduleSyncToCloud();
     const hook = vi.fn();
     globalThis.onSyncConflict = hook;
 

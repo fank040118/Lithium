@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import * as S from './support.js';
+import { seedStoreRecords } from '../helpers/seedStoreRecords.js';
 
 // Characterization of the session chain as of stage 0 (spec §10.2): sign-out, account switch and the
 // cross-tab sign-out gap (K4).
@@ -26,8 +27,9 @@ describe('session chain (current behavior)', () => {
     const after = world.storage.dump();
     for (const key of AUTH_AND_BASELINE_KEYS) expect(after).not.toHaveProperty(key);
     expect(after._fb_sync_baseline_uid).toBe(S.UID);
-    expect(after._fb_edit_rev).toBe(3);
-    expect(after._fb_synced_rev).toBe(3);
+    // Stage 2 Task 13: the synced cid survives sign-out with the record (the rev keys are migration-only).
+    expect(after.lithium_sync_transit).toEqual(before.lithium_sync_transit);
+    expect(after.lithium_sync_transit.syncedCid).toBe(after.lithium_data.cid);
     // The data itself is untouched by signing out.
     expect(S.storedFields(after).items).toEqual(S.LOCAL_ITEMS);
     expect(page.run('fbIsSignedIn()')).toBe(false);
@@ -38,7 +40,11 @@ describe('session chain (current behavior)', () => {
   describe('switching account', () => {
     const accounts = { 'b@example.com': { password: 'pw', uid: 'uid-b' } };
     // Signed out, but the local data was last synced with uid-a (the baseline uid survives sign-out).
-    const signedOutOnUidA = { ...S.localKeys(S.LOCAL_ITEMS), _fb_edit_rev: 1, _fb_synced_rev: 1, _fb_sync_baseline_uid: 'uid-a' };
+    // 阶段 2 起按规格 §4.6 / D7 改变：干净与否由记录 cid 对 syncedCid 判定，故以阶段 2 形态预置（已同步的
+    // lithium_data）。旧键形态在登出状态下迁移为「不受信任」（无 uid，syncedCid 为 null），其数据按 B2 先比对，
+    // 与云端不同即为冲突，不再静默落地（见 test/firebase.cid-dirty.test.js）。
+    const signedOutOnUidA = { ...seedStoreRecords(S.docFields(S.LOCAL_ITEMS), { syncedCid: true, baseUid: 'uid-a' }) };
+    const dirtyOnUidA = { ...seedStoreRecords(S.docFields(S.LOCAL_ITEMS), { dirty: true, baseUid: 'uid-a' }) };
 
     // 阶段 3a 起按规格 §9：uid 变化时在同一次 set 中使旧基线失效（§17 #10）；阶段 3b 起按规格 §4.6：换号检测由 _fb_sync_baseline_uid 改为同步记录的 baseUid
     it('switching account forces pull and lands the new account\'s cloud', async () => {
@@ -84,7 +90,7 @@ describe('session chain (current behavior)', () => {
     it('a dirty local state of the previous account raises a conflict instead of uploading', async () => {
       const world = S.newWorld({ accounts });
       world.cloud.setDoc('uid-b', S.docFields(S.CLOUD_ITEMS));
-      world.storage.seed({ ...signedOutOnUidA, _fb_edit_rev: 2, _fb_synced_rev: 1 });
+      world.storage.seed(dirtyOnUidA);
       const page = await world.openPage();
 
       await S.signInThroughForm(world, page, 'b@example.com');

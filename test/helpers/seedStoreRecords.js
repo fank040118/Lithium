@@ -6,10 +6,16 @@ import vm from 'node:vm';
 // Ruling F11: storage seeds in the stage-2 shape. Returns the keys to spread into a storage seed so
 // the store loads them on its 'ok' row (spec §4.3): a valid lithium_data record over `fields` and a
 // lithium_migration marker. `fields` are merged over the defaults as given, NOT normalized, so a
-// test can seed lossy content on purpose. Task 13 extends this (sync view / syncedCid options).
+// test can seed lossy content on purpose.
 //
 // Options: `record` overrides record fields (cid, rev, anc, ...); `syncedCid` adds a
-// lithium_sync_transit with that syncedCid (null: none).
+// lithium_sync_transit with that syncedCid (true: the record's own cid, i.e. clean; null: none, a
+// record with no synced ancestor). Task 13 (ruling F11):
+//  - `dirty: true`: a dirty descendant of a synced parent (anc [cid, parent], syncedCid = parent),
+//    i.e. an edit made on top of the synced record not uploaded yet;
+//  - `pristine`: the record's pristine flag (D7: defaults never edited);
+//  - `baseline`: the persisted cloud baseline keys (raw updateTime, 'absent'; ms key derived), plus
+//    `baseUid` for the baseline account.
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 let defaultsCache = null;
@@ -41,7 +47,7 @@ export function defaultFields() {
 
 let seq = 0;
 
-export function seedStoreRecords(fields = {}, { record = {}, syncedCid = null } = {}) {
+export function seedStoreRecords(fields = {}, { record = {}, syncedCid = null, dirty = false, pristine, baseline, baseUid } = {}) {
   seq += 1;
   const cid = `seed-cid-${seq}`;
   const seed = {
@@ -57,11 +63,20 @@ export function seedStoreRecords(fields = {}, { record = {}, syncedCid = null } 
       writer: 'seed',
       grant: { instanceId: 'seed', grantId: 'seed:1' },
       fields: { ...defaultFields(), ...JSON.parse(JSON.stringify(fields)) },
+      ...(dirty ? { base: `${cid}-parent`, anc: [cid, `${cid}-parent`] } : {}),
+      ...(pristine !== undefined ? { pristine } : {}),
       ...record,
     },
     lithium_migration: { from: 'seed', to: 1, at: 0 },
   };
+  if (dirty) syncedCid = `${cid}-parent`;
   if (syncedCid !== null) seed.lithium_sync_transit = { schema: 1, syncedCid: syncedCid === true ? seed.lithium_data.cid : syncedCid, baselineInvalid: false };
+  if (baseline === 'absent') Object.assign(seed, { _fb_cloud_update_time: 'absent', _fb_cloud_sync_ts: 0 });
+  else if (typeof baseline === 'string') {
+    const ms = Date.parse(baseline.replace(/\.(\d{1,3})\d*Z$/, (_, d) => `.${d.padEnd(3, '0')}Z`));
+    Object.assign(seed, { _fb_cloud_update_time: baseline, _fb_cloud_sync_ts: ms });
+  }
+  if (baseUid !== undefined) seed._fb_sync_baseline_uid = baseUid;
   return seed;
 }
 

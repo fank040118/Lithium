@@ -37,14 +37,18 @@ function otherPageWrites(storage, f, { synced = false } = {}) {
 }
 
 // Signed in, clean, the real store loaded over LOCAL_ITEMS (synced: syncedCid is its cid). `onGet(n)`
-// runs before the n-th GET answers.
-async function boot(fb, { docFields = fields(CLOUD_ITEMS), onGet = () => {}, patch, lockClient } = {}) {
+// runs before the n-th GET answers. `onDecide(n)` runs right after the n-th pull's fresh read of the
+// sync view, i.e. after its store refresh and before its snapshot (stage 2 Task 13): a write made
+// there is one this page has not seen when it judges, so its replace() is local-changed.
+async function boot(fb, { docFields = fields(CLOUD_ITEMS), onGet = () => {}, onDecide = null, patch, lockClient } = {}) {
   const net = { gets: 0, patches: [] };
+  let decideArmed = false;
   const { storage } = await setupSignedInFirebase(fb, {
     store: false,
     extraRoutes: [
       firestoreGetRoute(async () => {
         net.gets += 1;
+        decideArmed = true;
         await onGet(net.gets);
         return jsonResponse(200, firestoreDoc(fb, docFields));
       }),
@@ -54,14 +58,27 @@ async function boot(fb, { docFields = fields(CLOUD_ITEMS), onGet = () => {}, pat
       }),
     ],
   });
-  storage._data._fb_edit_rev = 0;
-  storage._data._fb_synced_rev = 0;
-  await fb._loadRevState();
   const store = await bootRealStore(storage, fields(LOCAL_ITEMS), { syncedCid: true }, { lockClient });
+  await fb._loadCloudBaseline();
+  if (onDecide) {
+    const local = storage.storage.local;
+    const realGet = local.get;
+    local.get = async (keys) => {
+      const read = await realGet(keys);
+      const syncViewRead = Array.isArray(keys) && keys.includes('lithium_sync_transit') && !keys.includes('lithium_data');
+      if (decideArmed && syncViewRead) {
+        decideArmed = false;
+        await onDecide(net.gets);
+      }
+      return read;
+    };
+  }
   return { storage, store, net };
 }
 
 afterEach(() => {
+  // Drops a debounced upload a test left armed (it would fire after the store is unloaded).
+  if (typeof globalThis._resetSession === 'function') globalThis._resetSession();
   vi.useRealTimers();
   vi.restoreAllMocks();
   unloadStoreModule();
@@ -76,7 +93,7 @@ describe('local-changed re-judge (_afterLocalChanged; review #2 m8, #3 m6)', () 
   it('another page landed the same cloud content: adopted, no second landing, no conflict', async () => {
     const fb = loadFirebaseModule();
     let otherCid;
-    const { storage, net } = await boot(fb, { onGet: () => { otherCid = otherPageWrites(storage, fields(CLOUD_ITEMS), { synced: true }); } });
+    const { storage, net } = await boot(fb, { onDecide: () => { otherCid = otherPageWrites(storage, fields(CLOUD_ITEMS), { synced: true }); } });
 
     expect(await fb._runPullTask({ mode: 'forced' })).toEqual({ applied: true, outcome: 'adopted' });
 
@@ -103,7 +120,7 @@ describe('local-changed re-judge (_afterLocalChanged; review #2 m8, #3 m6)', () 
   it('a clean local state pulls again once, and that pull lands', async () => {
     const fb = loadFirebaseModule();
     const older = [canonLink('older-cloud')];
-    const { storage, net } = await boot(fb, { onGet: (n) => { if (n === 1) otherPageWrites(storage, fields(older), { synced: true }); } });
+    const { storage, net } = await boot(fb, { onDecide: (n) => { if (n === 1) otherPageWrites(storage, fields(older), { synced: true }); } });
 
     expect(await fb._runPullTask({ mode: 'forced' })).toEqual({ applied: true, outcome: 'applied' });
 
@@ -116,7 +133,7 @@ describe('local-changed re-judge (_afterLocalChanged; review #2 m8, #3 m6)', () 
     const fb = loadFirebaseModule();
     let lastCid;
     const { storage, net } = await boot(fb, {
-      onGet: (n) => { lastCid = otherPageWrites(storage, fields([canonLink(`other-${n}`)]), { synced: true }); },
+      onDecide: (n) => { lastCid = otherPageWrites(storage, fields([canonLink(`other-${n}`)]), { synced: true }); },
     });
 
     expect(await fb._runPullTask({ mode: 'forced' })).toEqual({ applied: false, outcome: 'local-changed' });
@@ -128,6 +145,8 @@ describe('local-changed re-judge (_afterLocalChanged; review #2 m8, #3 m6)', () 
     expect(fb._syncErrorToastKey('local-changed')).toBe('store.toast.busy');
   });
 
+  // Stage 2 Task 13: the record on display is landed again as a dirty descendant of this cloud
+  // version (syntheticCloud), so the local value is re-uploaded without a compare.
   it('equal but a field skipped by the cloud: adopted, the local value re-uploaded, not marked synced (I8)', async () => {
     const fb = loadFirebaseModule();
     const docFields = fields(CLOUD_ITEMS);
@@ -136,14 +155,18 @@ describe('local-changed re-judge (_afterLocalChanged; review #2 m8, #3 m6)', () 
     let otherCid;
     const { storage } = await boot(fb, {
       docFields,
-      onGet: () => { otherCid = otherPageWrites(storage, fields(CLOUD_ITEMS, { clocks: localClocks })); },
+      onDecide: () => { otherCid = otherPageWrites(storage, fields(CLOUD_ITEMS, { clocks: localClocks })); },
     });
 
     expect(await fb._runPullTask({ mode: 'forced' })).toEqual({ applied: true, outcome: 'adopted' });
 
-    expect(storage._data.lithium_data.cid).toBe(otherCid);
+    const record = storage._data.lithium_data;
+    expect(record.base).toBe(otherCid);
+    expect(record.fields.clocks).toEqual(localClocks);
     expect(fb._isDirty()).toBe(true);
-    expect(storage._data.lithium_sync_transit.syncedCid).not.toBe(otherCid);
+    const { syncedCid } = storage._data.lithium_sync_transit;
+    expect(syncedCid).not.toBe(record.cid);
+    expect(record.anc).toContain(syncedCid);
   });
 
   it('equal only after normalization (a lossless cloud reshape): the canonical form is re-uploaded (review Minor d)', async () => {
@@ -151,7 +174,7 @@ describe('local-changed re-judge (_afterLocalChanged; review #2 m8, #3 m6)', () 
     let otherCid;
     const { storage } = await boot(fb, {
       docFields: fields([{ id: 'cloud' }]), // normalizes to canonLink('cloud'): changed, not lossy
-      onGet: () => { otherCid = otherPageWrites(storage, fields(CLOUD_ITEMS)); },
+      onDecide: () => { otherCid = otherPageWrites(storage, fields(CLOUD_ITEMS)); },
     });
 
     expect(await fb._runPullTask({ mode: 'forced' })).toEqual({ applied: true, outcome: 'adopted' });
@@ -226,8 +249,8 @@ describe('a landing that is not written (_landingNotWritten; addendum A row 1)',
   });
 });
 
-describe('the landing write (R-T11d, D5a)', () => {
-  it('the v2 sync view written with the data and the legacy baseline write agree', async () => {
+describe('the landing write (R-T11d retired by Task 13 / F8, D5a)', () => {
+  it('the sync view goes with the data in one set; no separate legacy baseline write', async () => {
     const fb = loadFirebaseModule();
     const { storage } = await boot(fb);
     const sets = [];
@@ -237,11 +260,9 @@ describe('the landing write (R-T11d, D5a)', () => {
     expect(await fb._runPullTask({ mode: 'forced' })).toMatchObject({ applied: true });
 
     const landing = sets.find((obj) => 'lithium_data' in obj);
-    const legacy = sets.find((obj) => !('lithium_data' in obj) && '_fb_cloud_update_time' in obj);
     expect(landing).toMatchObject({ _fb_cloud_update_time: CLOUD_TIME, _fb_sync_baseline_uid: TEST_UID });
-    expect(legacy._fb_cloud_update_time).toBe(landing._fb_cloud_update_time);
-    expect(legacy._fb_cloud_sync_ts).toBe(landing._fb_cloud_sync_ts);
-    expect(storage._data._fb_sync_baseline_uid).toBe(landing._fb_sync_baseline_uid);
+    expect(sets.filter((obj) => '_fb_cloud_update_time' in obj)).toEqual([landing]);
+    expect(fb._getCloudBaseline().baseline).toMatchObject({ kind: 'known', raw: CLOUD_TIME });
     expect(landing.lithium_sync_transit).toMatchObject({ baselineInvalid: false, syncedCid: landing.lithium_data.cid });
   });
 

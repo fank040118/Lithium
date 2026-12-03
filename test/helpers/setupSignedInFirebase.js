@@ -80,7 +80,10 @@ function baselineSeed(baseline) {
 // baseline: raw updateTime string (Known), 'absent', or null (Unknown).
 // store: installs the LithiumStore double over the app globals (globalsStore.js), which the
 // landing needs since stage 2 Task 11; pass false when the test brings its own store.
-export async function setupSignedInFirebase(fb, { extraRoutes = [], baseline = SEED_UPDATE_TIME, store = true } = {}) {
+// synced (with the double): the initial globals are the synced record (syncedCid = their cid), the
+// clean starting point; a test then makes the state dirty by changing the globals (Task 13).
+// gridColumns: the initial mainGridColumns (part of the synced record).
+export async function setupSignedInFirebase(fb, { extraRoutes = [], baseline = SEED_UPDATE_TIME, store = true, synced = true, gridColumns = 4 } = {}) {
   const storage = createMockChromeStorage({
     _fb_refresh: 'seed-refresh-token',
     _fb_uid: TEST_UID,
@@ -96,15 +99,45 @@ export async function setupSignedInFirebase(fb, { extraRoutes = [], baseline = S
   globalThis.customEngines = [];
   globalThis.selectedEngineId = 'google';
   globalThis.clocks = [];
-  globalThis.mainGridColumns = 4;
+  globalThis.mainGridColumns = gridColumns;
   globalThis.applyWallpaper = () => {};
   globalThis.applyMainGridColumns = () => {};
   globalThis.render = () => {};
   globalThis.getSelectedEngine = () => ({ name: 'Google' });
   document.body.innerHTML = '<div id="engine-name"></div>';
-  if (store) installGlobalsStore();
+  if (store) {
+    const double = installGlobalsStore();
+    if (synced) await double.markSynced();
+  }
 
   await fb._loadAuth();
   if (fb._loadCloudBaseline) await fb._loadCloudBaseline();
   return { storage, uid: TEST_UID };
+}
+
+// Stage 2 Task 13 (dirtiness is cid vs syncedCid): the synced cid in storage, and whether it is the
+// current record's (the globals store double's cid of the globals).
+export const storedSyncedCid = (storage) => storage._data.lithium_sync_transit?.syncedCid ?? null;
+export const isSyncedNow = (storage) => storedSyncedCid(storage) === globalThis.LithiumStore.snapshot().cid;
+
+// A local edit as a page's commit makes it: the globals change (a new cid, dirty) and the upload is
+// scheduled (what firebase.js does on the store's own data event).
+export function localEdit(fb, item) {
+  globalThis.items = [...(globalThis.items || []), item];
+  fb.scheduleSyncToCloud();
+}
+
+// Records the current globals as the synced record (the globals store double) and re-reads the sync
+// view into fb's memory, as the store's sync event would on the page.
+export async function markSynced(fb) {
+  await globalThis.LithiumStore.markSynced();
+  await fb._loadCloudBaseline();
+}
+
+// Sets the persisted cloud baseline to the Known `raw` through the store's sync view (stage 2 ruling
+// F8; replaces the removed _setCloudBaseline) and loads it into fb's memory.
+export async function setBaseline(fb, raw) {
+  const r = await globalThis.LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw } }));
+  if (r.status !== 'ok') throw new Error(`setBaseline: ${r.status}`);
+  await fb._loadCloudBaseline();
 }
