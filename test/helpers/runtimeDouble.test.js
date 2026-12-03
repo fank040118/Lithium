@@ -267,4 +267,74 @@ describe('runtimeDouble', () => {
     await clock.advance(100);
     expect(bgA).toHaveBeenCalledTimes(1);
   });
+
+  describe('message then disconnect keeps FIFO order', () => {
+    // Records what the receiving end sees; `from` is the side that posts and disconnects.
+    async function run({ from, delay }) {
+      const clock = createFakeClock();
+      const runtime = createRuntime({ clock });
+      const log = [];
+      let bgPort;
+      runtime.backgroundApi('bg').onConnect.addListener((p) => { bgPort = p; });
+      const page = runtime.pageApi('p1').connect({ name: 'a' });
+      await clock.flush();
+      const watch = (port) => {
+        port.onMessage.addListener((m) => log.push(['m', m]));
+        port.onDisconnect.addListener(() => log.push(['d']));
+      };
+      const sender = from === 'page' ? page : bgPort;
+      watch(from === 'page' ? bgPort : page);
+      if (delay) runtime.delayMessages(from === 'page' ? 'toBackground' : 'toPage', delay);
+      sender.postMessage('x');
+      sender.disconnect();
+      await clock.advance(100);
+      return log;
+    }
+
+    for (const from of ['page', 'background']) {
+      for (const delay of [0, 50]) {
+        it(`${from} -> peer, delay ${delay}`, async () => {
+          expect(await run({ from, delay })).toEqual([['m', 'x'], ['d']]);
+        });
+      }
+    }
+
+    it('a delay reduced between the message and the disconnect does not reorder them', async () => {
+      const clock = createFakeClock();
+      const runtime = createRuntime({ clock });
+      const log = [];
+      runtime.backgroundApi('bg').onConnect.addListener((p) => {
+        p.onMessage.addListener((m) => log.push(['m', m]));
+        p.onDisconnect.addListener(() => log.push(['d']));
+      });
+      const page = runtime.pageApi('p1').connect({ name: 'a' });
+      await clock.flush();
+      runtime.delayMessages('toBackground', 50);
+      page.postMessage('x');
+      runtime.delayMessages('toBackground', 0);
+      page.disconnect();
+      await clock.advance(100);
+      expect(log).toEqual([['m', 'x'], ['d']]);
+    });
+
+    it('delayDisconnect adds on top of the message delay', async () => {
+      const clock = createFakeClock();
+      const runtime = createRuntime({ clock });
+      const log = [];
+      runtime.backgroundApi('bg').onConnect.addListener((p) => {
+        p.onMessage.addListener((m) => log.push(['m', m]));
+        p.onDisconnect.addListener(() => log.push(['d']));
+      });
+      const page = runtime.pageApi('p1').connect({ name: 'a' });
+      await clock.flush();
+      runtime.delayMessages('toBackground', 20);
+      runtime.delayDisconnect('p1', 30);
+      page.postMessage('x');
+      page.disconnect();
+      await clock.advance(25);
+      expect(log).toEqual([['m', 'x']]);
+      await clock.advance(25);
+      expect(log).toEqual([['m', 'x'], ['d']]);
+    });
+  });
 });

@@ -57,9 +57,23 @@ export function createRuntime({ clock } = {}) {
     return tabIds.get(ctxId);
   }
 
-  function later(ms, fn) {
-    if (ms > 0) clock.setTimeout(fn, ms);
-    else fn();
+  // Runs fn after the direction's message delay (+ extra), never before anything already
+  // scheduled on the same link and direction: a port preserves order between its messages
+  // and its disconnect event, whatever delays were configured in between.
+  function schedule(link, dir, extra, fn) {
+    const lane = link.lanes[dir];
+    const delay = Math.max(0, messageDelay[dir] + extra);
+    const due = Math.max(clock.now() + delay, lane.lastDue);
+    if (due <= clock.now() && lane.pending === 0) {
+      fn();
+      return;
+    }
+    lane.lastDue = due;
+    lane.pending += 1;
+    clock.setTimeout(() => {
+      lane.pending -= 1;
+      fn();
+    }, due - clock.now());
   }
 
   function makeEnd(link, side, sender) {
@@ -119,7 +133,7 @@ export function createRuntime({ clock } = {}) {
 
   function sendMessage(link, dir, payload) {
     const to = dir === 'toPage' ? link.ends.page : link.ends.background;
-    later(messageDelay[dir], () => {
+    schedule(link, dir, 0, () => {
       clock.deliver(ctxOf(link, to), 'port-message', () => {
         if (to.disconnected) return;
         for (const fn of to.onMessage.list()) fn(clone(payload), to.port);
@@ -135,8 +149,9 @@ export function createRuntime({ clock } = {}) {
         for (const fn of to.onDisconnect.list()) fn(to.port);
       });
     };
-    if (to.side === 'background') later(disconnectDelays.get(link.pageCtx) || 0, run);
-    else run();
+    // delayDisconnect only postpones the page -> background direction, on top of message delay.
+    const dir = to.side === 'background' ? 'toBackground' : 'toPage';
+    schedule(link, dir, dir === 'toBackground' ? disconnectDelays.get(link.pageCtx) || 0 : 0, run);
   }
 
   function closeLink(link, initiator) {
@@ -173,6 +188,10 @@ export function createRuntime({ clock } = {}) {
           state: 'pending',
           queued: [],
           ends: {},
+          lanes: {
+            toPage: { lastDue: 0, pending: 0 },
+            toBackground: { lastDue: 0, pending: 0 },
+          },
           bgSender: {
             id: EXTENSION_ID,
             url,
