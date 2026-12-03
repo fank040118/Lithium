@@ -79,6 +79,7 @@
         quarantined: 'Some data was not recognized, so cloud sync is paused. Choose whether to continue syncing first.',
         cloudBackupFailed: 'The cloud has data that could not be recognized or backed up, so it was not overwritten. Please try again later.',
         readOnlyAction: 'Local data could not be read, so this action is unavailable. Reload the page and try again.',
+        initializing: 'Your data is still being prepared. Please try again in a moment.',
         busy: 'Another tab is saving. Please try again in a moment.',
         targetMissing: 'This item was changed or removed in another tab, so your edit was not saved.',
         folderDeleted: 'This folder was deleted in another tab.',

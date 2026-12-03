@@ -360,7 +360,9 @@ async function fbDeleteAccount() {
   if (!fbIsSignedIn()) throw new Error('NOT_SIGNED_IN');
   // Addendum A delete-account row (review I7, ruling F12): a read-only page (any stage-2 reason:
   // read-failed, page-failed, lock-unavailable, unsupported-schema) is refused before the queue is
-  // touched or the flag is set. Task 13b adds the store-initializing check in front of this one.
+  // touched or the flag is set. A load whose initialization is still pending is refused the
+  // same way, checked first (stage 2 Task 13b; _handleDeleteAccount maps both reasons).
+  if (_storeInitializing()) throw new Error('store-initializing');
   if (_storeReadOnly()) throw new Error('storage-read-only');
   _accountDeleting = true;
   _dropQueuedSyncTasks('session-changed');
@@ -535,9 +537,32 @@ async function _readSyncView() {
 }
 
 // fbInit's baseline load, through the store's sync view (ruling F8).
+// Readiness gate (S-L5, review m16): until this read succeeds no sync task
+// runs (_dequeueGuard: storage-unavailable) and the store's data / sync events
+// are only noted (_rejudgeAfterReady), then judged once here. A read that
+// throws leaves the page not ready; the store's next status event retries it
+// (_afterStoreStatus). Without a store (unit tests of firebase.js alone) the
+// page is ready with the in-memory defaults.
 async function _loadCloudBaseline() {
-  const view = await _readSyncView();
-  if (view) _adoptSyncView(view);
+  const store = globalThis.LithiumStore;
+  if (!store || typeof store.readSyncView !== 'function') {
+    _syncViewReady = true;
+    return _cloudBaseline;
+  }
+  let view;
+  try {
+    view = (await store.readSyncView()).view;
+  } catch (err) {
+    console.warn('[firebase] the sync view could not be read; sync waits for the store:', err);
+    _syncViewReady = false;
+    return _cloudBaseline;
+  }
+  _adoptSyncView(view);
+  _syncViewReady = true;
+  if (_rejudgeAfterReady) {
+    _rejudgeAfterReady = false;
+    if (_isDirty()) scheduleSyncToCloud();
+  }
   return _cloudBaseline;
 }
 
@@ -886,16 +911,33 @@ function _isDirty() { return _isDirtyAgainst(_storeSnapshot(), _syncedCid); }
 // newtab.html loads store.js before firebase.js, so LithiumStore is always
 // there on the page; unit tests that load firebase.js alone run without it,
 // which reads as a writable store with nothing quarantined.
+// Stage 2 (addendum A "统一谓词"): read-only is `readOnly`, or `canWrite` false
+// (a first load still running counts too); a double without `canWrite` is
+// judged by `readOnly` alone. Initializing is a pending load initialization
+// (`pendingInit`, missing reads as none). Every caller checks initializing
+// first, then read-only.
 function _storeStatus() {
   const store = globalThis.LithiumStore;
   const status = store && typeof store.status === 'function' ? store.status() : null;
-  return { readOnly: !!status?.readOnly, quarantined: !!status?.quarantined };
+  return {
+    readOnly: status?.readOnly === true || status?.canWrite === false,
+    readOnlyReason: status?.readOnlyReason ?? null,
+    quarantined: !!status?.quarantined,
+    initializing: status?.pendingInit != null,
+  };
 }
 
-// D11 / S-L6: a read-only page (stage 1: a failed storage read) holds no real
-// data. It never syncs, and only a reload lifts it (§9 stage 1).
+// D11 / S-L6: a read-only page holds no real data (or not yet). It never
+// syncs; only a reload or the store's recovery lifts it.
 function _storeReadOnly() {
   return _storeStatus().readOnly;
+}
+
+// The store's load is waiting to write its initialization (pendingInit, D26):
+// what is shown is not stored yet (D12: a lossy one must never be uploaded), so
+// no sync task runs (stage 2 Task 13b, review #2 I1 / #3 I2).
+function _storeInitializing() {
+  return _storeStatus().initializing;
 }
 
 // §6.7: a pending quarantine pauses automatic sync until the user consents.
@@ -1226,6 +1268,7 @@ async function fbResolveSyncConflict(choice) {
 // Resolves { resolved: true } | { resolved: false, reason }; other errors reject.
 async function _resolveLocalTask(ctx, captured) {
   const stop = (reason) => ({ resolved: false, reason });
+  if (_storeInitializing()) return stop('store-initializing');
   if (_storeReadOnly()) return stop('storage-read-only');
   // §6.7: never PATCH over a lossy cloud whose raw is not backed up.
   if (_lossyCloudUnbacked()) return stop('cloud-backup-missing');
@@ -1285,6 +1328,7 @@ async function _resolveCloudTask(ctx, expectedLocal = null) {
 async function _resolveCloudImport(ctx) {
   const stop = (reason) => ({ resolved: false, reason });
   // The firewall: a read-only page holds no real data to import (D11).
+  if (_storeInitializing()) return stop('store-initializing');
   if (_storeReadOnly()) return stop('storage-read-only');
   // A quarantined local state is not uploaded before consent (D12, §6.7).
   if (_storeQuarantined()) return stop('quarantined');
@@ -1411,9 +1455,21 @@ async function _dequeueGuard(task, ctx) {
   if (_accountDeleting && task.kind !== 'delete-account') {
     return skip(isUpload ? 'account-deleting' : 'session-changed');
   }
-  // D11 / S-L6 (stage 1): a read-only page never syncs. Every task kind is
-  // skipped, so no pull lands over it and no conflict is raised.
+  // Stage 2 Task 13b: while the load's initialization is pending, no task runs
+  // (D12: a lossy pending view is never uploaded); _isDirty is not consulted.
+  // An automatic upload is re-armed once it completes (_afterStoreStatus); a
+  // startup / sign-in pull is recorded by _pullAfterSignIn; manual actions are
+  // told to retry (store.toast.initializing).
+  if (_storeInitializing()) {
+    if (task.kind === 'upload' && task.auto) _uploadDeferredForInit = true;
+    return skip('store-initializing');
+  }
+  // D11 / S-L6: a read-only page never syncs. Every task kind is skipped, so
+  // no pull lands over it and no conflict is raised.
   if (_storeReadOnly()) return skip('storage-read-only');
+  // m16: the sync view could not be read yet (fbInit's read threw): nothing
+  // runs until it is (retried on the store's next status event).
+  if (!_syncViewReady) return skip('storage-unavailable');
   // 3. Storage and auth, for every task: each one ends up writing keys back.
   const read = await _readSyncStorage();
   if (!ctx.alive()) return skip('session-changed');
@@ -1483,6 +1539,9 @@ function _resetSession() {
   _clearConflictPending();
   // So is an upload of unknown outcome: it was written for the old account.
   _inflightUpload = null;
+  // And the work deferred while the store initialized (Task 13b).
+  _pendingPullAfterInit = null;
+  _uploadDeferredForInit = false;
   // The cloud baseline belongs to the previous session: the new one must
   // re-establish it with a pull. Persisted keys are only removed by _clearAuth.
   _cloudBaseline = { kind: 'unknown' };
@@ -1549,6 +1608,7 @@ async function _uploadTask(ctx, { manual }) {
   // A read-only page (failed storage read) holds no real data; uploading it
   // would overwrite the real cloud document — an unrecoverable direction.
   // Every upload path is blocked, including the forced manual one (D11).
+  if (_storeInitializing()) return { uploaded: false, reason: 'store-initializing' };
   if (_storeReadOnly()) return { uploaded: false, reason: 'storage-read-only' };
 
   // §8: re-read storage right before any request. The dequeue read cannot be
@@ -2302,7 +2362,17 @@ function scheduleSyncToCloud() {
 //    (_afterQuarantineLifted); other pages leave it to that page;
 //  - fork: the next upload compares first (D29).
 function _onStoreEvent(event) {
-  switch (event && event.type) {
+  const type = event && event.type;
+  // m16: before the sync view is read, a data or sync event is only noted;
+  // _loadCloudBaseline judges once when it succeeds.
+  if (!_syncViewReady && (type === 'data' || type === 'sync')) {
+    _rejudgeAfterReady = true;
+    return;
+  }
+  switch (type) {
+    case 'status':
+      _afterStoreStatus();
+      break;
     case 'data':
       if (event.source === 'self' && (event.kind === 'edit' || event.kind === 'rebuild') && _isDirty()) {
         scheduleSyncToCloud();
@@ -2328,6 +2398,10 @@ function _onStoreEvent(event) {
 }
 
 let _storeSubscribed = false;
+// m16 readiness (see _loadCloudBaseline): fbInit clears it before its first
+// read of the sync view; a page that never ran fbInit (unit tests) is ready.
+let _syncViewReady = true;
+let _rejudgeAfterReady = false;
 // The store's quarantined status as of the last quarantine event this page saw.
 let _wasQuarantined = false;
 
@@ -2373,6 +2447,11 @@ async function _afterQuarantineLifted() {
 //   - force: explicit override for tests/tools.
 async function _pullAfterSignIn({ trigger = 'sign-in', force = false } = {}) {
   if (!fbIsSignedIn() || !_uid) return;
+  // Not ready to sync yet (m16): run this pull once the sync view is read.
+  if (!_syncViewReady) {
+    _recordPendingPull(trigger, force);
+    return;
+  }
   const forced = force || _needsSwitchPull();
   let pull;
   try {
@@ -2386,7 +2465,56 @@ async function _pullAfterSignIn({ trigger = 'sign-in', force = false } = {}) {
     console.error('[firebase] initial pull failed', err);
     return;
   }
+  // Skipped while the store initializes: redo it, with this whole function's
+  // semantics, once the initialization completed (review #3 I2).
+  if (pull.outcome === 'store-initializing') {
+    _recordPendingPull(trigger, force);
+    return;
+  }
   if (pull.outcome === 'cloud-empty') scheduleSyncToCloud();
+}
+
+// The pull _pullAfterSignIn could not run yet (store initializing, sync view
+// not read): one per page; a later `force` is or-ed in, the latest trigger
+// kept. Checked again at once, since the status event that would consume it
+// may already have passed (check #4).
+let _pendingPullAfterInit = null;
+
+function _recordPendingPull(trigger, force) {
+  const prev = _pendingPullAfterInit;
+  _pendingPullAfterInit = { trigger, force: !!(force || (prev && prev.force)) };
+  _maybeRunPendingPull();
+}
+
+// Consumed only when the store is done initializing, not read-only and the sync
+// view is read (check #4: an initialization that ended read-failed keeps it
+// until the store recovers). Cleared synchronously, then redone in full: the
+// forced-pull decision (_needsSwitchPull) is made again then.
+function _maybeRunPendingPull() {
+  const pending = _pendingPullAfterInit;
+  if (!pending || !_syncViewReady) return;
+  const st = _storeStatus();
+  if (st.initializing || st.readOnly || st.readOnlyReason !== null) return;
+  _pendingPullAfterInit = null;
+  _pullAfterSignIn({ trigger: pending.trigger, force: pending.force });
+}
+
+// An automatic upload skipped while the store initialized (_dequeueGuard).
+let _uploadDeferredForInit = false;
+
+// The store's status changed (load, initialization, read-only, recovery): retry
+// a sync view read that failed, then run what initialization held back.
+async function _afterStoreStatus() {
+  if (!_syncViewReady) {
+    await _loadCloudBaseline();
+    if (!_syncViewReady) return;
+  }
+  _maybeRunPendingPull();
+  const st = _storeStatus();
+  if (_uploadDeferredForInit && !st.initializing && !st.readOnly) {
+    _uploadDeferredForInit = false;
+    if (_isDirty()) scheduleSyncToCloud();
+  }
 }
 
 // ── UI ──────────────────────────────────────────────────────
@@ -2401,6 +2529,8 @@ function _syncErrorToastKey(code) {
     case 'quota': return 'toast.syncQuotaFailed';
     case 'payload-too-large': return 'toast.syncPayloadTooLarge';
     case 'storage-read-only': return 'toast.syncStorageReadOnly';
+    // The load's initialization is still pending (stage 2 Task 13b; stage 4 rewords it, P9).
+    case 'store-initializing': return 'store.toast.initializing';
     // Another tab changed the data while this pull ran (it skipped instead of landing).
     case 'local-changed': return 'store.toast.busy';
     case 'quarantined': return 'store.toast.quarantined';
@@ -3155,6 +3285,11 @@ async function _handleConflictChoice(choice) {
       showToast(t('toast.syncConflictCloudGone'), 'default');
     } else if (r?.code === 'no-conflict' || r?.code === 'session-changed' || !fbIsSignedIn()) {
       _closeSyncConflictDialog();
+    } else if (r?.code === 'quarantined' && _reaskQuarantine()) {
+      // Addendum A row 14 (§17 row 22): a pending quarantine stops choose-local and
+      // choose-cloud's import; the quarantine prompt asks again. The conflict
+      // dialog stays for after the answer, unless the pull already resolved it.
+      if (!fbGetSyncConflict()) _closeSyncConflictDialog();
     } else if (!fbGetSyncConflict()) {
       _closeSyncConflictDialog();
       showToast(t(_syncErrorToastKey(r?.code)), 'error');
@@ -3232,8 +3367,13 @@ function _refreshSyncConflictDialogOnLangChange() {
 
 async function _handleDeleteAccount() {
   if (!fbIsSignedIn()) return;
-  // D11: a read-only page runs no sync task, account deletion included; say
-  // why instead of asking for a confirmation that would only fail.
+  // A pending initialization, then D11: a read-only page runs no sync task,
+  // account deletion included; say why instead of asking for a confirmation
+  // that would only fail.
+  if (_storeInitializing()) {
+    if (typeof showToast === 'function') showToast(t('store.toast.initializing'), 'error');
+    return;
+  }
   if (_storeReadOnly()) {
     if (typeof showToast === 'function') showToast(t('store.toast.readOnlyAction'), 'error');
     return;
@@ -3254,8 +3394,9 @@ async function _handleDeleteAccount() {
     _updateSyncUI();
   } catch (e) {
     if (typeof showToast === 'function') {
-      // The page became read-only after the check above (D11).
-      if (e?.message === 'storage-read-only') showToast(t('store.toast.readOnlyAction'), 'error');
+      // The page became initializing / read-only after the check above (D11).
+      if (e?.message === 'store-initializing') showToast(t('store.toast.initializing'), 'error');
+      else if (e?.message === 'storage-read-only') showToast(t('store.toast.readOnlyAction'), 'error');
       else showToast(t('auth.deleteAccountError', { detail: _friendlyAuthError(e.message, e.code) }), 'error');
     }
     if (btn) {
@@ -3294,8 +3435,11 @@ async function fbInit() {
   // A preset hook (e.g. from a test) is left alone.
   if (typeof globalThis.onSyncConflict !== 'function') globalThis.onSyncConflict = _openSyncConflictDialog;
   await _loadAuth();
-  await _loadCloudBaseline();
+  // Subscribed before the sync view is read, so no event is lost; until the
+  // read succeeds the page is not ready to sync (m16).
   _subscribeStore();
+  _syncViewReady = false;
+  await _loadCloudBaseline();
   // Seed the displayed sync time from the persisted cloud timestamp so a
   // fresh page load shows "synced at HH:MM" immediately instead of falling
   // through to the "syncing..." placeholder while nothing has actually
@@ -3405,8 +3549,10 @@ async function fbInit() {
     return;
   }
 
-  // D11 / S-L6: a read-only page never syncs (reload to retry).
-  if (_storeReadOnly()) return;
+  // D11 / S-L6: a read-only page never syncs (reload to retry). A pending
+  // initialization is not read-only: the startup pull is recorded by
+  // _pullAfterSignIn and runs once the initialization completes (Task 13b).
+  if (!_storeInitializing() && _storeReadOnly()) return;
 
   await _pullAfterSignIn({ trigger: 'startup' });
 }
