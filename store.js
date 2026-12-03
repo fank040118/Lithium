@@ -385,11 +385,18 @@
     },
   });
 
+  // D11: read-only until reload, with no data and no pending quarantine view
+  // (review m3: a quarantine prompt on a read-only page only has dead buttons).
   function setReadFailed() {
+    const wasQuarantined = state.quarantined;
     state.load = 'read-failed';
     state.readOnly = true;
     state.readOnlyReason = 'read-failed';
     state.snapshot = freezeSnapshot(null);
+    adoptQuarantine(null);
+    emit({ type: 'status' });
+    if (wasQuarantined) emit({ type: 'quarantine' });
+    return status();
   }
 
   async function doLoad() {
@@ -402,102 +409,128 @@
       ]);
     } catch (err) {
       console.warn('[Lithium] Failed to read storage, store is read-only:', err);
-      setReadFailed();
-      emit({ type: 'status' });
-      return status();
+      return setReadFailed();
     }
-    raw = raw || {};
 
+    // Review I1: everything after the read fails closed. The store becomes
+    // writable only once the whole processing has succeeded; any unexpected
+    // throw (normalize, merge, freeze) leaves it read-failed with no data.
+    let outcome;
+    try {
+      outcome = await processRead(area, raw || {});
+    } catch (err) {
+      console.error('[Lithium] Failed to process stored data, store is read-only:', err);
+      return setReadFailed();
+    }
+    if (outcome === null) return setReadFailed(); // a lossy backup/quarantine write failed
+
+    const wasQuarantined = state.quarantined;
+    state.readOnly = false;
+    state.readOnlyReason = null;
+    state.load = outcome.load;
+    state.snapshot = outcome.snapshot;
+    adoptQuarantine(outcome.quarantineRecord);
+    emit({ type: 'status' });
+    if (outcome.newQuarantine || state.quarantined !== wasQuarantined) emit({ type: 'quarantine' });
+    return status();
+  }
+
+  // Normalizes the raw read and performs the load's write-back. Touches no
+  // store state; the caller commits the result. Resolves
+  // { load, snapshot, quarantineRecord, newQuarantine }, or null when a lossy
+  // backup/quarantine write failed (the raw keys are then intact).
+  async function processRead(area, raw) {
     const N = LithiumNormalize;
     const present = (key) => raw[key] !== undefined;
     const isFresh = !Object.values(FIELD_KEYS).some(present)
       && !present(WEATHER_CITIES_KEY) && !present(QUARANTINE_KEY)
       && !FRESH_PROBE_KEYS.some(present);
-
-    const wasQuarantined = state.quarantined;
-    let newQuarantine = false;
-    state.readOnly = false;
-    state.readOnlyReason = null;
-    adoptQuarantine(parseQuarantine(raw[QUARANTINE_KEY]));
+    let quarantineRecord = parseQuarantine(raw[QUARANTINE_KEY]);
 
     if (isFresh) {
-      state.load = 'fresh';
-      state.snapshot = freezeSnapshot(N.normalize({}, 'local').fields);
-    } else {
-      state.load = 'ok';
-      const input = {};
-      for (const [name, key] of Object.entries(FIELD_KEYS)) input[name] = raw[key];
-      const result = N.normalize(input, 'local');
-      let fields = result.fields;
-      let lossy = result.lossy;
-
-      const legacyCities = Array.isArray(raw[WEATHER_CITIES_KEY]) ? raw[WEATHER_CITIES_KEY] : [];
-      let droppedCount = result.droppedCount;
-      if (present(WEATHER_CITIES_KEY) && raw[WEATHER_CITIES_KEY] !== null && !Array.isArray(raw[WEATHER_CITIES_KEY])) {
-        lossy = true;
-        droppedCount += 1;
-      }
-      const merge = mergeLegacyWeatherCities(fields.items, legacyCities);
-      if (merge.dropped > 0) {
-        lossy = true;
-        droppedCount += merge.dropped;
-      }
-      fields = { ...fields, items: merge.items };
-
-      const writes = {};
-      for (const [name, key] of Object.entries(FIELD_KEYS)) {
-        if (raw[key] === undefined) continue; // never materialize a missing key
-        if (N.canonicalJson(raw[key]) !== N.canonicalJson(fields[name])) writes[key] = fields[name];
-      }
-      if (merge.added) writes[FIELD_KEYS.items] = fields.items;
-
-      if (lossy) {
-        // D5a / §6.7, stage-1 form: back up the raw read first (its own `set`,
-        // so a failed backup writes nothing else), then record the quarantine
-        // together with the normalized legacy keys in ONE `set`. No later write
-        // can persist dropped data without a backup already on disk. A failure
-        // of either write leaves the store read-only: the raw keys are intact.
-        const now = nextBackupStamp();
-        const backupKey = BACKUP_PREFIX + now;
-        const record = { origin: 'local', droppedCount, backupKey, consent: null, at: now };
-        const lossyWrites = { ...writes, [QUARANTINE_KEY]: record };
-        // The legacy cities now live in items (or were dropped into the backup).
-        if (raw[WEATHER_CITIES_KEY] !== undefined && raw[WEATHER_CITIES_KEY] !== null) lossyWrites[WEATHER_CITIES_KEY] = [];
-        try {
-          await area.set({ [backupKey]: pickRawData(raw) });
-          await area.set(lossyWrites);
-        } catch (err) {
-          console.warn('[Lithium] Failed to back up or quarantine lossy data, store is read-only:', err);
-          setReadFailed();
-          emit({ type: 'status' });
-          return status();
-        }
-        adoptQuarantine(parseQuarantine(record));
-        newQuarantine = true;
-        if (legacyCities.length > 0) {
-          try { await area.remove([WEATHER_CITIES_KEY]); } catch { /* best effort: emptied above */ }
-        }
-      } else {
-        try {
-          if (Object.keys(writes).length > 0) await area.set(writes);
-          if (legacyCities.length > 0) await area.remove([WEATHER_CITIES_KEY]);
-        } catch (err) {
-          // Not fatal: the normalized view is still correct, the next load
-          // repeats the write-back.
-          console.warn('[Lithium] Failed to write back normalized data:', err);
-        }
-      }
-      state.snapshot = freezeSnapshot(fields);
+      return {
+        load: 'fresh',
+        snapshot: freezeSnapshot(N.normalize({}, 'local').fields),
+        quarantineRecord,
+        newQuarantine: false,
+      };
     }
 
-    emit({ type: 'status' });
-    if (newQuarantine || state.quarantined !== wasQuarantined) emit({ type: 'quarantine' });
-    return status();
+    const input = {};
+    for (const [name, key] of Object.entries(FIELD_KEYS)) input[name] = raw[key];
+    const result = N.normalize(input, 'local');
+    let fields = result.fields;
+    let lossy = result.lossy;
+
+    const legacyCities = Array.isArray(raw[WEATHER_CITIES_KEY]) ? raw[WEATHER_CITIES_KEY] : [];
+    let droppedCount = result.droppedCount;
+    if (present(WEATHER_CITIES_KEY) && raw[WEATHER_CITIES_KEY] !== null && !Array.isArray(raw[WEATHER_CITIES_KEY])) {
+      lossy = true;
+      droppedCount += 1;
+    }
+    const merge = mergeLegacyWeatherCities(fields.items, legacyCities);
+    if (merge.dropped > 0) {
+      lossy = true;
+      droppedCount += merge.dropped;
+    }
+    fields = { ...fields, items: merge.items };
+
+    const writes = {};
+    for (const [name, key] of Object.entries(FIELD_KEYS)) {
+      // Never materialize a missing key; null counts as missing (stage-1
+      // ruling, review m2).
+      if (raw[key] === undefined || raw[key] === null) continue;
+      if (N.canonicalJson(raw[key]) !== N.canonicalJson(fields[name])) writes[key] = fields[name];
+    }
+    if (merge.added) writes[FIELD_KEYS.items] = fields.items;
+
+    let newQuarantine = false;
+    if (lossy) {
+      // D5a / §6.7, stage-1 form: back up the raw read first (its own `set`,
+      // so a failed backup writes nothing else), then record the quarantine
+      // together with the normalized legacy keys in ONE `set`. No later write
+      // can persist dropped data without a backup already on disk. A failure
+      // of either write leaves the store read-only: the raw keys are intact.
+      const now = nextBackupStamp();
+      const backupKey = BACKUP_PREFIX + now;
+      const record = { origin: 'local', droppedCount, backupKey, consent: null, at: now };
+      const lossyWrites = { ...writes, [QUARANTINE_KEY]: record };
+      // The legacy cities now live in items (or were dropped into the backup).
+      if (raw[WEATHER_CITIES_KEY] !== undefined && raw[WEATHER_CITIES_KEY] !== null) lossyWrites[WEATHER_CITIES_KEY] = [];
+      try {
+        await area.set({ [backupKey]: pickRawData(raw) });
+        await area.set(lossyWrites);
+      } catch (err) {
+        console.warn('[Lithium] Failed to back up or quarantine lossy data, store is read-only:', err);
+        return null;
+      }
+      quarantineRecord = parseQuarantine(record);
+      newQuarantine = true;
+      if (legacyCities.length > 0) {
+        try { await area.remove([WEATHER_CITIES_KEY]); } catch { /* best effort: emptied above */ }
+      }
+    } else {
+      try {
+        if (Object.keys(writes).length > 0) await area.set(writes);
+        if (legacyCities.length > 0) await area.remove([WEATHER_CITIES_KEY]);
+      } catch (err) {
+        // Not fatal: the normalized view is still correct, the next load
+        // repeats the write-back.
+        console.warn('[Lithium] Failed to write back normalized data:', err);
+      }
+    }
+    return { load: 'ok', snapshot: freezeSnapshot(fields), quarantineRecord, newQuarantine };
   }
 
   function load() {
     if (!loading) {
-      loading = doLoad().finally(() => { loading = null; });
+      // Never rejects (review I1): doLoad fails closed, this is the backstop.
+      loading = doLoad()
+        .catch((err) => {
+          console.error('[Lithium] Store load failed, store is read-only:', err);
+          return setReadFailed();
+        })
+        .finally(() => { loading = null; });
     }
     return loading;
   }
@@ -581,8 +614,17 @@
     },
   });
 
+  // Review I1, page-side backstop: the page could not adopt the loaded data
+  // (its mapping threw), so the store must not accept writes or let sync run
+  // against globals that do not hold the real data. Read-only until reload.
+  function failClosed() {
+    if (state.load === 'read-failed') return status();
+    return setReadFailed();
+  }
+
   globalThis.LithiumStore = Object.freeze({
     load,
+    failClosed,
     status,
     snapshot,
     saveFields,

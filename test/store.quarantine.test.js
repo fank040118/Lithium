@@ -244,6 +244,28 @@ describe('quarantine.resolve', () => {
     expect(calls).toHaveLength(1);
   });
 
+  // Review m3: a lossy write that fails turns the store read-only; a pending record already on
+  // disk must not leave a quarantine view behind (its prompt would only have dead buttons).
+  it('a failed lossy write over a pending record leaves no quarantine view', async () => {
+    const pending = { origin: 'local', droppedCount: 1, backupKey: 'lithium_backup_1', consent: null, at: 1 };
+    boot({ ...lossyData(), lithium_backup_1: { startpage_items: [] }, lithium_quarantine: pending }, { failSet: () => true });
+    expect(await store.load()).toEqual({ load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false });
+    expect(store.quarantine.get()).toBeNull();
+    expect(cs._data.lithium_quarantine).toEqual(pending);
+  });
+
+  it('failClosed() on a quarantined store clears the view and notifies', async () => {
+    boot(lossyData());
+    await store.load();
+    expect(store.status().quarantined).toBe(true);
+    const events = [];
+    store.subscribe((e) => events.push(e.type));
+    store.failClosed();
+    expect(store.status().quarantined).toBe(false);
+    expect(store.quarantine.get()).toBeNull();
+    expect(events).toEqual(['status', 'quarantine']);
+  });
+
   it('with nothing quarantined resolve is a no-op ok; an unknown choice throws', async () => {
     boot({ startpage_items: [link()] });
     await store.load();
@@ -366,8 +388,8 @@ describe('quarantine prompt (app.js, temporary UI)', () => {
     document.body.innerHTML = '';
   });
 
-  function bootApp(initial) {
-    boot(initial);
+  function bootApp(initial, options) {
+    boot(initial, options);
     app = loadAppModule({ keepStore: true }); // after the store: shares chrome.storage and the real i18n
   }
 
@@ -477,6 +499,31 @@ describe('quarantine prompt (app.js, temporary UI)', () => {
     await vi.waitFor(() => expect(document.getElementById('app-toast').textContent).toContain('保存选择失败'));
     expect(visible(overlay())).toBe(true);
     expect(visible(hint())).toBe(true);
+  });
+
+  // Review m3: the store went read-only during the lossy load, so no prompt or hint appears.
+  it('a lossy load whose writes fail shows no quarantine prompt or hint', async () => {
+    const pending = { origin: 'local', droppedCount: 1, backupKey: 'lithium_backup_1', consent: null, at: 1 };
+    bootApp({ ...lossyData(), lithium_backup_1: {}, lithium_quarantine: pending }, { failSet: () => true });
+    app.setupQuarantineUi();
+    await store.load();
+    expect(store.status().load).toBe('read-failed');
+    expect(visible(overlay())).toBe(false);
+    expect(visible(hint())).toBe(false);
+  });
+
+  // Ledger T3: 'not-now' saves nothing, so it never reports a failed save, even on a read-only store.
+  it('not now on a store that turned read-only shows no save-failed toast', async () => {
+    bootApp(lossyData());
+    app.setupQuarantineUi();
+    await store.load();
+    expect(visible(overlay())).toBe(true);
+    store.failClosed();
+    expect(visible(overlay())).toBe(false);
+    await app.handleQuarantineChoice('not-now');
+    await flush();
+    expect(document.getElementById('app-toast').textContent).toBe('');
+    expect(visible(overlay())).toBe(false);
   });
 
   it('a dismissed prompt stays hidden across re-syncs while the hint stays', async () => {

@@ -510,3 +510,99 @@ describe('saveFields', () => {
     expect(cs._data).toEqual({ startpage_selected_engine: 'bing' });
   });
 });
+
+// Review I1: everything after the read fails closed. An unexpected throw while normalizing,
+// merging or freezing leaves the store read-failed (no data, no writes); load() never rejects.
+describe('load fails closed on unexpected processing errors (review I1)', () => {
+  const throwingNormalize = () => {
+    const N = globalThis.LithiumNormalize;
+    globalThis.LithiumNormalize = Object.freeze({ ...N, normalize() { throw new Error('normalize bug'); } });
+  };
+
+  beforeEach(() => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  it('a throwing normalize leaves the store read-failed with zero writes', async () => {
+    boot({ startpage_items: [link()], startpage_grid_columns: '9' });
+    throwingNormalize();
+    const events = [];
+    store.subscribe((e) => events.push(e.type));
+    const status = await store.load();
+    expect(status).toEqual({ load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false });
+    expect(store.snapshot().fields).toBeNull();
+    expect(writes()).toBe(0);
+    expect(events).toContain('status');
+    expect(cs._data.startpage_items).toEqual([link()]);
+  });
+
+  it('a throwing normalize on a fresh store is read-failed too', async () => {
+    boot();
+    throwingNormalize();
+    expect((await store.load()).load).toBe('read-failed');
+    expect(store.snapshot().fields).toBeNull();
+    expect(writes()).toBe(0);
+  });
+
+  it('edits after a failed processing write nothing', async () => {
+    boot({ startpage_items: [link()] });
+    throwingNormalize();
+    await store.load();
+    expect(await store.saveFields({ items: [link({ id: 'n1' })] })).toBe('read-only');
+    expect(await store.quarantine.resolve('continue')).toBe('read-only');
+    expect(writes()).toBe(0);
+    expect(cs._data.startpage_items).toEqual([link()]);
+  });
+
+  it('the status is not writable while processing runs', async () => {
+    boot({ startpage_items: [link()] });
+    const N = globalThis.LithiumNormalize;
+    let seen = null;
+    globalThis.LithiumNormalize = Object.freeze({
+      ...N,
+      normalize(...args) { seen = store.status(); return N.normalize(...args); },
+    });
+    expect((await store.load()).load).toBe('ok');
+    expect(seen).toEqual({ load: 'loading', readOnly: false, readOnlyReason: null, quarantined: false });
+  });
+
+  it('load() never rejects, even when the storage area itself throws', async () => {
+    cs = createMockChromeStorage({ startpage_items: [link()] });
+    store = loadStoreModule({ storage: { get local() { throw new Error('no area'); } } });
+    await expect(store.load()).resolves.toEqual({
+      load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false,
+    });
+    expect(store.snapshot().fields).toBeNull();
+  });
+
+  it('failClosed() turns a loaded store read-failed (page-side backstop)', async () => {
+    boot({ startpage_items: [link()] });
+    expect((await store.load()).load).toBe('ok');
+    expect(store.failClosed()).toEqual({ load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false });
+    expect(store.snapshot().fields).toBeNull();
+    expect(await store.saveFields({ items: [] })).toBe('read-only');
+    expect(writes()).toBe(0);
+  });
+});
+
+// Review m2: null counts as missing (stage-1 ruling), so a null key is never materialized.
+describe('null keys are not materialized (review m2)', () => {
+  it('null items and clocks load defaults without writing them back', async () => {
+    boot({ startpage_items: null, startpage_clocks: null, startpage_grid_columns: 10 });
+    expect((await store.load()).load).toBe('ok');
+    const { fields } = store.snapshot();
+    expect(fields.items.map((i) => i.id)).toEqual(['1', '2', '3']);
+    expect(fields.clocks).toHaveLength(1);
+    expect(fields.grid_columns).toBe(10);
+    expect(writes()).toBe(0);
+    expect(cs._data.startpage_items).toBeNull();
+    expect(cs._data.startpage_clocks).toBeNull();
+  });
+
+  it('a null items key still takes valid legacy weather cities (real data is written)', async () => {
+    boot({ startpage_items: null, startpage_weather_cities: [weatherCity()] });
+    expect((await store.load()).load).toBe('ok');
+    expect(setSpy).toHaveBeenCalledTimes(1);
+    expect(Object.keys(setSpy.mock.calls[0][0])).toEqual(['startpage_items']);
+  });
+});

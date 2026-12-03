@@ -313,6 +313,14 @@ function insertOrCombineItem(list, targetId, action, itemObj) {
   return false;
 }
 
+function clearDataGlobals() {
+  items = [];
+  customEngines = [];
+  selectedEngineId = 'google';
+  clocks = [];
+  mainGridColumns = DEFAULT_MAIN_GRID_COLUMNS;
+}
+
 // Maps the store's frozen snapshot onto the mutable globals. The snapshot is
 // deep-frozen but this file mutates items/engines/clocks in place (non-strict
 // mode would silently ignore writes to frozen objects, `push`/`splice` throw),
@@ -322,11 +330,7 @@ async function loadAll() {
   await LithiumStore.load();
   const fields = LithiumStore.snapshot().fields;
   if (fields === null) {
-    items = [];
-    customEngines = [];
-    selectedEngineId = 'google';
-    clocks = [];
-    mainGridColumns = DEFAULT_MAIN_GRID_COLUMNS;
+    clearDataGlobals();
     return;
   }
   items = deepClone(fields.items);
@@ -1463,7 +1467,8 @@ async function handleQuarantineChoice(choice) {
     hideQuarantinePrompt();
   }
   const result = await store.quarantine.resolve(choice);
-  if (result !== 'ok') {
+  // 'not-now' saves nothing, so it has nothing to report as failed (ledger T3).
+  if (result !== 'ok' && choice === 'continue') {
     showToast(t('store.quarantine.writeFailed'), 'error');
     return;
   }
@@ -2404,9 +2409,13 @@ async function init() {
   try {
     await loadAll();
   } catch (err) {
-    // The store never rejects; if it somehow does, the page stays empty and the
-    // notice below explains it. No default fallback (spec 9 stage 1).
+    // The store never rejects, so this is the page failing to adopt the data.
+    // Fail closed (review I1): the store goes read-failed, so nothing is
+    // written, fbInit skips its pull and the notice below explains the empty
+    // page. No default fallback (spec 9 stage 1).
     console.error('[Lithium] Failed to load data:', err);
+    LithiumStore.failClosed();
+    clearDataGlobals();
   }
   try {
     await loadPrefs();

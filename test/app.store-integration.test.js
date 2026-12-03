@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import * as S from './characterization/support.js';
+import { readNewtabScripts } from './helpers/world.js';
 
 // Stage 1 Task 4: app.js reads and writes through LithiumStore (spec §9 stage 1, §10.4, D11; overview
 // P10, user ruling Q14). Every test opens the full newtab page in a multi-page world, so app.js runs
@@ -279,5 +280,55 @@ describe('app.js on LithiumStore', () => {
     page.run('setMainGridColumns(10, true)');
     await world.clock.flush();
     expect(world.storage.dump()[backupKey]).toEqual(backup);
+  });
+});
+
+// Review I1: an unexpected throw while loading fails closed on a real page: read-failed, nothing is
+// written, no startup pull, edits store nothing and the read-failed notice is shown.
+describe('load fails closed on a real page (review I1)', () => {
+  afterEach(() => S.assertWorldsClean());
+
+  const withFixture = (after, fixture) => {
+    const list = readNewtabScripts();
+    list.splice(list.indexOf(after) + 1, 0, fixture);
+    return list;
+  };
+
+  async function openSignedIn(scripts) {
+    const world = S.newWorld();
+    // An older baseline and a clean local state: a writable page's startup pull would GET and land.
+    world.cloud.setDoc(S.UID, S.docFields(S.CLOUD_ITEMS));
+    world.storage.seed(S.signedInSeed({ baselineTime: S.STALE_UPDATE_TIME }));
+    const page = await world.openPage({ scripts });
+    return { world, page };
+  }
+
+  async function expectFailedClosed(world, page) {
+    expect(page.run('LithiumStore.status()')).toEqual({
+      load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false,
+    });
+    expect(S.requestOps(world.cloud).filter(Boolean)).toEqual([]);
+    expect(page.run('items')).toEqual([]);
+    expect(S.gridNames(page)).toEqual([]);
+    expect(page.document.getElementById('store-read-failed-hint').classList.contains('hidden')).toBe(false);
+    expect(keysWritten(world)).toEqual([]);
+
+    page.run('setMainGridColumns(10, true)');
+    page.run('items.push({ id: "n1", type: "link", name: "New", url: "https://n.example/", size: "1x1" }); saveItems()');
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    expect(keysWritten(world)).toEqual([]);
+    expect(world.storage.dump()).toMatchObject({ startpage_items: S.LOCAL_ITEMS, _fb_edit_rev: 0, _fb_synced_rev: 0 });
+    expect(S.requestOps(world.cloud).filter(Boolean)).toEqual([]);
+  }
+
+  it('a throwing normalize during load: read-failed, zero writes, no pull, edits write nothing', async () => {
+    const { world, page } = await openSignedIn(withFixture('store-normalize.js', 'test/fixtures/normalize-throws.js'));
+    await expectFailedClosed(world, page);
+  });
+
+  it('a throwing snapshot mapping in loadAll: the page fails the store closed, no pull, edits write nothing', async () => {
+    const { world, page } = await openSignedIn(withFixture('app.js', 'test/fixtures/deepclone-throws.js'));
+    await expectFailedClosed(world, page);
+    expect(page.consoleLog.some((l) => l.includes('Failed to load data'))).toBe(true);
   });
 });
