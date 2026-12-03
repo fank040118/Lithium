@@ -37,7 +37,7 @@ afterEach(() => {
   vi.useRealTimers();
   for (const name of [
     'chrome', 'fetch', 'items', 'customEngines', 'selectedEngineId', 'clocks', 'mainGridColumns',
-    'applyWallpaper', 'applyMainGridColumns', 'render', 'getSelectedEngine', 'onSyncConflict', 'LithiumStore',
+    'applyWallpaper', 'applyMainGridColumns', 'render', 'getSelectedEngine', 'onSyncConflict', 'LithiumStore', 't',
   ]) delete globalThis[name];
   document.body.innerHTML = '';
 });
@@ -191,6 +191,75 @@ describe('auth load and sign-out', () => {
     expect(storage._data).not.toHaveProperty('_fb_refresh');
     expect(warn).toHaveBeenCalled();
     warn.mockRestore();
+  });
+});
+
+// Ruling R-FIN5 (final review sync m-1): the sign-out still invalidates the baseline before the
+// auth keys go (spec §17 row 10), but the sidebar shows the signed-out pane before the data-lock
+// wait, and a late removal never deletes another tab's fresh sign-in.
+describe('sign-out while the baseline write waits for the data lock (R-FIN5)', () => {
+  function sidebar() {
+    globalThis.t = (key) => key;
+    document.body.innerHTML = `
+      <span id="sync-status-text"></span>
+      <div id="sync-login-section" class="hidden"></div>
+      <div id="sync-logged-section"></div>`;
+    return {
+      loginShown: () => !document.getElementById('sync-login-section').classList.contains('hidden'),
+      loggedShown: () => !document.getElementById('sync-logged-section').classList.contains('hidden'),
+    };
+  }
+
+  // updateSync parks on a gate (a slow lock holder); `entered` resolves once it is called.
+  function parkUpdateSync() {
+    const store = globalThis.LithiumStore;
+    const real = store.updateSync.bind(store);
+    const gate = deferred();
+    const entered = deferred();
+    store.updateSync = async (fn) => {
+      entered.resolve();
+      await gate.promise;
+      return real(fn);
+    };
+    return { gate, entered };
+  }
+
+  it('the sidebar shows the signed-out pane before the data-lock wait ends', async () => {
+    const fb = loadFirebaseModule();
+    const { storage } = await setupSignedInFirebase(fb);
+    const ui = sidebar();
+    fb._updateSyncUI();
+    expect(ui.loggedShown()).toBe(true);
+    const { gate, entered } = parkUpdateSync();
+
+    const signingOut = fb.fbSignOut();
+    await entered.promise;
+
+    expect(ui.loginShown()).toBe(true);
+    expect(ui.loggedShown()).toBe(false);
+    // Spec §17 row 10: the keys are still there until the baseline write is done.
+    expect(storage._data).toHaveProperty('_fb_refresh');
+    gate.resolve();
+    await signingOut;
+    expect(storage._data).not.toHaveProperty('_fb_refresh');
+    expect(ui.loginShown()).toBe(true);
+  });
+
+  it('another tab\'s sign-in during the wait keeps its auth keys', async () => {
+    const fb = loadFirebaseModule();
+    const { storage } = await setupSignedInFirebase(fb);
+    const { gate, entered } = parkUpdateSync();
+
+    const signingOut = fb._clearAuth();
+    await entered.promise;
+    const fresh = {
+      _fb_refresh: 'other-tab-refresh', _fb_uid: 'other-uid', _fb_email_verified: true, _fb_email: 'o@example.test',
+    };
+    Object.assign(storage._data, fresh);
+    gate.resolve();
+    await signingOut;
+
+    expect(storage._data).toMatchObject(fresh);
   });
 });
 

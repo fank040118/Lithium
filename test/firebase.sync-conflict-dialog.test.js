@@ -737,6 +737,8 @@ describe('real sign-out from the conflict dialog', () => {
     $('sync-conflict-signout-row').classList.remove('hidden');
     $('sync-conflict-signout').click();
     await vi.waitFor(() => expect($('sync-conflict-overlay').classList.contains('hidden')).toBe(true));
+    // The dialog closes before the sign-out's baseline write (ruling R-FIN5); the auth keys go last.
+    await vi.waitFor(() => expect(storage._data).not.toHaveProperty('_fb_refresh'));
 
     expect(fb.fbGetSyncConflict()).toBeNull();
     expect(globalThis.items).toBe(localItems);

@@ -117,6 +117,9 @@ async function _clearAuth() {
   // torn down; the reset bumps the epoch (making their late responses no-ops),
   // drops queued tasks, the debounce timer and the pending conflict. Must stay
   // the first, synchronous step: _clearAuth also runs inside a sync task.
+  // The refresh token being signed out: the stored auth keys are removed at the
+  // end only while they still hold it (ruling R-FIN5).
+  const signingOut = _refreshToken;
   _resetSession();
   _idToken = null;
   _tokenExpiry = 0;
@@ -139,9 +142,25 @@ async function _clearAuth() {
   // 10: the store flags it invalid), before the auth keys go, so another page
   // never sees this page's auth gone with the old baseline still valid.
   _lastSyncDisplayTs = 0;
+  // Ruling R-FIN5: the page shows the signed-out state now, not after the data
+  // lock wait below (the in-memory session is already gone).
+  _updateSyncUI();
   await _invalidateStoredBaseline();
+  await _removeStoredAuth(signingOut);
+}
+
+// Removes the stored auth keys unless they now belong to another session: a
+// sign-in on another page during the baseline write's lock wait stored its own
+// refresh token, which must survive this late removal (ruling R-FIN5). Keys
+// already gone (another page signed out too) are removed again, harmlessly.
+// Not atomic: the read and the remove are two storage operations (closed in 3a
+// by an auth record written under the data lock).
+async function _removeStoredAuth(signingOut) {
   const s = _fbStore();
-  if (s) await s.remove(['_fb_refresh', '_fb_uid', '_fb_email_verified', '_fb_email']);
+  if (!s) return;
+  const stored = (await s.get(['_fb_refresh']))._fb_refresh || null;
+  if (stored !== null && stored !== signingOut) return;
+  await s.remove(['_fb_refresh', '_fb_uid', '_fb_email_verified', '_fb_email']);
 }
 
 // The persisted baseline becomes Unknown in one store write; the baseline
