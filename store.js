@@ -124,6 +124,10 @@
   };
   const listeners = new Set();
   let loading = null;
+  // Bumped on every adoption of a lithium_data record / a quarantine view, so an unlocked read
+  // that started before a newer adoption does not overwrite it (refreshRecords).
+  let recordGen = 0;
+  let quarantineGen = 0;
   let lastBackupMs = 0;
 
   function deepFreeze(value) {
@@ -284,6 +288,7 @@
   }
 
   function adoptQuarantine(record) {
+    quarantineGen += 1;
     state.quarantineRecord = record;
     state.quarantined = record !== null && record.consent === null;
   }
@@ -408,6 +413,10 @@
   function enterReadOnly(load, reason, fields) {
     if (state.readOnlyReason === 'page-failed') return [];
     const wasQuarantined = state.quarantined;
+    const N = LithiumNormalize;
+    // The same read-only state again (e.g. a recovery load that failed again): no status event.
+    const same = state.readOnly && state.load === load && state.readOnlyReason === reason
+      && N.canonicalJson(state.snapshot.fields) === N.canonicalJson(fields === undefined ? null : fields);
     clearPendingInit();
     state.load = load;
     state.readOnly = true;
@@ -415,7 +424,8 @@
     state.snapshot = freezeSnapshot(fields);
     state.record = null;
     adoptQuarantine(null);
-    return wasQuarantined ? [{ type: 'status' }, { type: 'quarantine' }] : [{ type: 'status' }];
+    if (wasQuarantined) return [{ type: 'status' }, { type: 'quarantine' }];
+    return same ? [] : [{ type: 'status' }];
   }
 
   function setReadFailed() {
@@ -841,6 +851,7 @@
     state.load = outcome.kind;
     state.readOnly = false;
     state.readOnlyReason = null;
+    recordGen += 1;
     state.record = outcome.record || null;
     state.snapshot = freezeSnapshot(outcome.fields, state.record);
     adoptQuarantine(outcome.quarantineRecord);
@@ -1152,10 +1163,6 @@
     return { type: 'data', source: 'self', kind, cid: record.cid };
   }
 
-  // Bumped on every adoption of a lithium_data record, so a read that started before a newer
-  // adoption does not overwrite it with what it read (refreshRecords).
-  let recordGen = 0;
-
   // Makes `record` the cache and its normalized fields the snapshot; true when the fields on
   // display changed.
   function adoptRecord(record, fields = LithiumNormalize.normalize(record.fields, 'local').fields) {
@@ -1201,6 +1208,7 @@
   // A record adopted meanwhile (an own write, an event) is newer than this read and is kept.
   async function refreshRecords() {
     const gen = recordGen;
+    const qGen = quarantineGen;
     const read = (await getArea().get([KEYS.data, KEYS.quarantine])) || {};
     const raw = read[KEYS.data];
     const record = recordProblem(raw) === null ? raw : null;
@@ -1209,7 +1217,7 @@
       if (record && gen === recordGen && (!state.record || state.record.cid !== record.cid)) {
         if (adoptRecord(record)) events.push({ type: 'data', source: 'refresh' });
       }
-      events.push(...adoptQuarantineRead(parseQuarantine(read[KEYS.quarantine])));
+      if (qGen === quarantineGen) events.push(...adoptQuarantineRead(parseQuarantine(read[KEYS.quarantine])));
     }
     return { record, events };
   }
@@ -1468,6 +1476,16 @@
     }
   }
 
+  // Whether a change of `key` to `newValue` is this page's own write. The entry is used up by the
+  // first change seen for the key, matching or not, so a later identical value written by another
+  // page (or a removal of a key this page never wrote) is not taken as own.
+  function consumeOwnSync(key, newValue) {
+    if (!ownSyncValues.has(key)) return false;
+    const own = ownSyncValues.get(key) === LithiumNormalize.canonicalJson(newValue);
+    ownSyncValues.delete(key);
+    return own;
+  }
+
   function holdStorageEvents() {
     framesHeld += 1;
   }
@@ -1536,7 +1554,8 @@
     if (KEYS.quarantine in changes) events.push(...quarantineEvents(changes[KEYS.quarantine]));
     const syncKeys = SYNC_EVENT_KEYS.filter((key) => key in changes);
     if (syncKeys.length > 0) {
-      const own = syncKeys.every((key) => ownSyncValues.get(key) === LithiumNormalize.canonicalJson(changes[key].newValue));
+      // Evaluate every key: each one consumes its entry.
+      const own = syncKeys.map((key) => consumeOwnSync(key, changes[key].newValue)).every(Boolean);
       events.push({ type: 'sync', source: own ? 'self' : 'other-page' });
     }
     if (PREF_KEYS.some((key) => key in changes)) events.push({ type: 'prefs' });
@@ -1547,7 +1566,8 @@
   // initialization); a load in flight is followed by one refresh instead.
   function following() {
     if (loading) {
-      resyncAfterLoad = true;
+      // A read-failed page's resync() already arranged the next load.
+      if (state.readOnlyReason !== 'read-failed') resyncAfterLoad = true;
       return false;
     }
     return status().canWrite && state.pendingInit === null;
@@ -1567,10 +1587,12 @@
       return events;
     }
     if (!following()) return events;
-    if (c.action === 'accept') {
+    if (c.action === 'accept' && recordProblem(newValue) === null) {
       adoptRecord(newValue);
       events.push({ type: 'data', source: 'other-page', cid: newValue.cid });
-    } else if (c.action === 'refresh') {
+    } else if (c.action !== 'drop') {
+      // 'refresh', or an 'accept' of a record this code cannot use (schema > SCHEMA): the refresh
+      // applies the same check as every read.
       refresh().catch((err) => console.error('[Lithium] Refresh after a storage event failed:', err));
     }
     return events;

@@ -281,6 +281,14 @@ describe('ordering (spec §4.4 step 3; D21)', () => {
     expect(getSpy).not.toHaveBeenCalled();
   });
 
+  it('a newer record with an unsupported schema is not adopted from the event', async () => {
+    const store = await loaded();
+    otherPageWrites(next(record(), { schema: 2 }));
+    await flush();
+    expect(store.snapshot()).toMatchObject({ cid: 'c3', rev: 3 });
+    expect(h.events.filter((e) => e.type === 'data')).toEqual([]);
+  });
+
   it('an older unknown cid falls back to refresh, whose result is accepted', async () => {
     const store = await loaded();
     // Storage holds the authoritative value; the event shows an older write nobody chained on.
@@ -371,6 +379,44 @@ describe('refresh()', () => {
   });
 });
 
+describe('sync and prefs events', () => {
+  const T1 = '2024-06-01T00:00:00.123Z';
+  const T2 = '2024-07-01T00:00:00.5Z';
+  const adoptRaw = (raw) => (view) => ({ ...view, baseline: { kind: 'known', raw }, baseUid: 'u1' });
+  const syncEvents = () => h.events.filter((e) => e.type === 'sync');
+
+  it('own sync write is self; another page removing a key this page never wrote is other-page', async () => {
+    const store = await loaded();
+    await store.updateSync(adoptRaw(T1));
+    await flush();
+    expect(syncEvents()).toEqual([{ type: 'sync', source: 'self' }]);
+    h.events.length = 0;
+    // Sign-out on another page removes the baseline keys (firebase.js remove path).
+    h.hub.fire({ _fb_cloud_sync_ts: { oldValue: 1, newValue: undefined }, _fb_cloud_update_time: { oldValue: T1, newValue: undefined } });
+    await flush();
+    expect(syncEvents()).toEqual([{ type: 'sync', source: 'other-page' }]);
+  });
+
+  it('another page writing back this page\'s earlier value after a change is other-page', async () => {
+    const store = await loaded();
+    await store.updateSync(adoptRaw(T1));
+    await flush();
+    const mine = h.cs._data._fb_cloud_update_time;
+    h.events.length = 0;
+    h.hub.fire({ _fb_cloud_update_time: { oldValue: mine, newValue: T2 } });
+    h.hub.fire({ _fb_cloud_update_time: { oldValue: T2, newValue: mine } });
+    await flush();
+    expect(syncEvents()).toEqual([{ type: 'sync', source: 'other-page' }, { type: 'sync', source: 'other-page' }]);
+  });
+
+  it('another page\'s wallpaper change is a prefs event', async () => {
+    await loaded();
+    h.hub.fire({ startpage_wallpaper_dim: { oldValue: 0, newValue: 30 } });
+    await flush();
+    expect(h.events).toEqual([{ type: 'prefs' }]);
+  });
+});
+
 describe('quarantine events (addendum m7 row)', () => {
   const pending = { origin: 'local', droppedCount: 2, backupKey: 'lithium_backup_1', consent: null, at: 1 };
 
@@ -383,6 +429,29 @@ describe('quarantine events (addendum m7 row)', () => {
     await flush();
     expect(seenQuarantined).toBe(true);
     expect(store.quarantine.get()).toMatchObject({ backupKey: 'lithium_backup_1', consent: null });
+    expect(h.eventNames()).toEqual(['quarantine']);
+  });
+
+  it('a refresh read that started before a quarantine was taken in does not clear it', async () => {
+    let hold = null;
+    const store = await loaded(undefined, {
+      failures: {
+        get: async (keys, real) => {
+          const out = await real(keys);
+          const isRefreshRead = keys.length === 2 && keys.includes('lithium_data') && keys.includes('lithium_quarantine');
+          if (isRefreshRead && hold === null) await new Promise((resolve) => { hold = resolve; });
+          return out;
+        },
+      },
+    });
+    const refreshing = store.refresh();
+    await flush(); // its read saw no quarantine record
+    h.cs._data.lithium_quarantine = pending;
+    h.hub.fire({ lithium_quarantine: { oldValue: undefined, newValue: pending } });
+    await flush();
+    hold();
+    await refreshing;
+    expect(store.status().quarantined).toBe(true);
     expect(h.eventNames()).toEqual(['quarantine']);
   });
 
@@ -435,6 +504,16 @@ describe('read-only recovery (spec §17 rows 7, 26, 28)', () => {
     state.fail = false;
     await store.refresh();
     expect(store.status().load).toBe('ok');
+  });
+
+  it('a recovery load that fails again dispatches no repeated status event', async () => {
+    const { store, state } = await readFailed();
+    state.fail = true;
+    h.events.length = 0;
+    h.hub.fire({ lithium_icon_cache: { oldValue: undefined, newValue: { a: 1 } } });
+    await flush();
+    expect(store.status().readOnlyReason).toBe('read-failed');
+    expect(h.events).toEqual([]);
   });
 
   it('reload during read-failed recovery never exposes a writable loading state', async () => {
