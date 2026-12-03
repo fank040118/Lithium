@@ -344,6 +344,48 @@ describe('degradation (spec 4.4 降级)', () => {
     expect(await write(a, 'w', ['g'])).toEqual({ status: 'rejected', code: 'lock-lost' });
     expect(calls(a)).toEqual([]);
     expect((await acquire(a, 'g2', 'data', 'h2')).code).toBe('lock-unavailable');
+
+    // Nothing in flight: the reconnect waits for the backoff.
+    const downAt = lastAckedAt + (M_MISSES + 1) * H_MS;
+    const { RECONNECT_BACKOFF_MS } = params();
+    const hellos = () => sent(a, 'hello').map((m) => m.at);
+    expect(hellos()).toEqual([t0]);
+    await advanceTo(downAt + RECONNECT_BACKOFF_MS[0]);
+    expect(hellos()).toEqual([t0, downAt + RECONNECT_BACKOFF_MS[0]]);
+    expect(a.run('client.state()')).toBe('ready');
+  });
+
+  it('unavailable with a write in flight reconnects at once and reports it, the broker waits for settled', async () => {
+    startWorld('n7-unsettled');
+    const { H_MS, M_MISSES, L_MS, Q_MS } = params();
+    const a = await openClientPage();
+    const b = await openClientPage();
+    const t0 = world.clock.now();
+    await acquire(a, 'd', 'data', 'ha');
+    await write(a, 'w', ['d']); // in flight
+    const grantId = result(a, 'd').grantId;
+
+    // M acks lost: unavailable at the heartbeat after the M-th miss window; the client closes its
+    // own port and, because a write is in flight, says hello again in the same instant.
+    world.runtime.dropNext('toPage', M_MISSES);
+    const downAt = t0 + (M_MISSES + 1) * H_MS;
+    await advanceTo(downAt);
+    expect(get(a, 'T.states')).toContain('unavailable');
+    const hello = sent(a, 'hello').at(-1);
+    expect(hello).toMatchObject({
+      at: downAt, unsettled: true, unsettledGrant: { instanceId: result(a, 'd').instanceId, grantId },
+    });
+    expect(a.run('client.state()')).toBe('ready'); // the broker is alive and welcomed it
+
+    // The broker holds the data lock past the lease's quiet period until `settled`.
+    await acquire(b, 'gb', 'data', 'hb');
+    const lastListed = t0 + M_MISSES * H_MS; // the last heartbeat reached the broker; its ack was lost
+    await advanceTo(lastListed + L_MS + Q_MS + 1000);
+    expect(result(b, 'gb').status).toBe('pending');
+    const settledAt = world.clock.now();
+    await finish(a, 'w');
+    expect(sent(a, 'settled').map((m) => [m.at, m.conn])).toEqual([[settledAt, hello.conn]]);
+    expect(result(b, 'gb')).toMatchObject({ status: 'granted', at: settledAt });
   });
 
   it('no welcome within W is unavailable; deny unavailable is unavailable', async () => {
@@ -451,6 +493,87 @@ describe('degradation (spec 4.4 降级)', () => {
     expect(calls(a)).toEqual(['w0']);
     expect(a.run('G.s.invalidated && G.d.invalidated')).toBe(true);
     expect(holders().data).toBe(result(b, 'gb').grantId);
+  });
+});
+
+describe('rule 3: guardedWrite decides after the pre-write heartbeat (ruling R-T5a)', () => {
+  // A grant whose request waited in the queue longer than L - delta arrives already past the local
+  // lease; guardedWrite asks the broker before deciding.
+  async function longQueuedGrant(seed) {
+    startWorld(seed);
+    const { L_MS, DELTA_MS } = params();
+    const a = await openClientPage();
+    const b = await openClientPage();
+    await acquire(b, 'gb', 'data', 'hb');
+    const t0 = world.clock.now();
+    await acquire(a, 'g', 'data', 'ha');
+    const grantAt = t0 + L_MS - DELTA_MS + 1000;
+    await advanceTo(grantAt);
+    b.run('G.gb.release()');
+    await flush();
+    expect(result(a, 'g')).toMatchObject({ status: 'granted', at: grantAt });
+    return { a, b, t0, grantAt };
+  }
+
+  it('queued longer than L - delta: the ack lists the grant, the write proceeds', async () => {
+    const { a, grantAt } = await longQueuedGrant('r3-ok');
+    await write(a, 'w', ['g']);
+    const hb = sent(a, 'heartbeat').at(-1);
+    expect(hb).toMatchObject({ at: grantAt, grantIds: [result(a, 'g').grantId] });
+    expect(get(a, 'T.calls')).toEqual([{ name: 'w', at: grantAt }]);
+    await finish(a, 'w');
+    expect(result(a, 'w').status).toBe('done');
+    expect(a.run('G.g.isValid()')).toBe(true); // lastSentAt moved to the heartbeat
+  });
+
+  it('wall clock only advanced past L - delta: the ack lists the grant, the write proceeds', async () => {
+    startWorld('r3-wall');
+    const a = await openClientPage();
+    await acquire(a, 'g', 'data', 'ha');
+    world.clock.suspendSystem(30000); // same live broker instance; its monotonic clock stalled too
+    const at = world.clock.now();
+    await write(a, 'w', ['g']);
+    expect(sent(a, 'heartbeat').at(-1)).toMatchObject({ at, grantIds: [result(a, 'g').grantId] });
+    expect(calls(a)).toEqual(['w']);
+    await finish(a, 'w');
+    expect(result(a, 'w').status).toBe('done');
+  });
+
+  it('queued longer than L - delta: the ack does not list the grant, lock-lost and no write', async () => {
+    const { a, b } = await longQueuedGrant('r3-revoked');
+    const { L_MS, Q_MS } = params();
+    // A reads and freezes before the write; the broker revokes the untouched lease after L.
+    a.run(`chrome.storage.local.get('k').then(() => W('w', ['g']))`);
+    a.freeze();
+    await acquire(b, 'gb2', 'data', 'hb2');
+    await world.clock.advance(L_MS + Q_MS + 1000);
+    expect(result(b, 'gb2').status).toBe('granted');
+    await a.thaw({ order: ['storage-resolve'] });
+    await flush();
+    const hb = sent(a, 'heartbeat').at(-1);
+    expect(hb.grantIds).toEqual([result(a, 'g').grantId]);
+    expect(result(a, 'w')).toEqual({ status: 'rejected', code: 'lock-lost' });
+    expect(calls(a)).toEqual([]);
+    expect(holders().data).toBe(result(b, 'gb2').grantId);
+  });
+
+  it('queued longer than L - delta: no ack before the deadline, lock-lost and no write', async () => {
+    const { a, grantAt } = await longQueuedGrant('r3-silent');
+    const { L_MS, DELTA_MS } = params();
+    a.run('T.holdAcks = true');
+    a.run(`W('w', ['g'])`);
+    await flush();
+    expect(sent(a, 'heartbeat').at(-1).at).toBe(grantAt);
+    await advanceTo(grantAt + L_MS - DELTA_MS - 1);
+    expect(result(a, 'w').status).toBe('pending');
+    await advanceTo(grantAt + L_MS - DELTA_MS);
+    expect(result(a, 'w')).toEqual({ status: 'rejected', code: 'lock-lost' });
+    expect(calls(a)).toEqual([]);
+    // Acks that come back after the deadline change nothing.
+    a.run('T.holdAcks = false; T.releaseHeld()');
+    await flush();
+    expect(a.run('G.g.isValid()')).toBe(false);
+    expect(calls(a)).toEqual([]);
   });
 });
 

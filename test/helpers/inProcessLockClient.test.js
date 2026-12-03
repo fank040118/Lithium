@@ -104,8 +104,22 @@ describe('inProcessLockClient', () => {
     await expect(client.acquire('sync', { holderId: 'h1' })).rejects.toMatchObject({ code: 'lock-order' });
     await expect(client.acquire('data', { holderId: 'h1' })).rejects.toMatchObject({ code: 'lock-order' });
 
-    const waiting = track(client.acquire('data', { holderId: 'h2', waitTimeout: 5 }));
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    // Timeouts on an injected timer (no real sleep): the wait timer fires when the test says so.
+    const waitTimers = [];
+    const timed = createInProcessLockClient({
+      setTimeout: (fn, ms) => (ms === 0 ? setTimeout(fn, 0) : waitTimers.push(fn)),
+      clearTimeout: () => {},
+    });
+    const holder = track(timed.acquire('data', { holderId: 't1' }));
+    await macrotask();
+    await microtasks();
+    expect(holder.status).toBe('granted');
+    const waiting = track(timed.acquire('data', { holderId: 't2', waitTimeout: 5 }));
+    await macrotask();
+    await microtasks();
+    expect(waiting.status).toBe('pending');
+    waitTimers.at(-1)();
+    await microtasks();
     expect(waiting.code).toBe('lock-timeout');
 
     const states = [];

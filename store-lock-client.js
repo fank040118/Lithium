@@ -67,7 +67,7 @@
     const waiters = new Set();
 
     let hbTimer = null;
-    let lastHb = null;
+    let lastRegularHb = null; // n7 counts misses on the H-periodic heartbeats only, not pre-write ones
     let misses = 0;
 
     function setState(next) {
@@ -175,12 +175,12 @@
       detach(conn, 'port disconnected');
       if (disposed || state === 'terminal') return;
       if (state === 'unavailable') {
-        scheduleReconnect();
+        reconnectAfterLoss();
         return;
       }
       // Dropped before the welcome: the broker cannot be reached, back off.
       if (!wasWelcomed) {
-        enterUnavailable('disconnected before welcome');
+        enterUnavailable('disconnected before welcome', { portLost: true });
         return;
       }
       // Rule 6: a write still in flight is reported at once; queued acquires are sent again on the
@@ -199,17 +199,34 @@
       }, ms);
     }
 
+    // While degraded, a port lost with writes still in flight is replaced at once, so the hello
+    // reporting them reaches the broker before it can hand the data lock on (rule 6; the broker
+    // records unsettled reports even while it is unavailable). Each write gets one immediate
+    // attempt; after that, and with nothing in flight, reconnects back off.
+    function reconnectAfterLoss() {
+      const writes = unsettledWrites().filter((w) => !w.rushed);
+      if (writes.length === 0) {
+        scheduleReconnect();
+        return;
+      }
+      for (const w of writes) w.rushed = true;
+      openConnection();
+    }
+
     function failPending(code) {
       for (const entry of [...pending]) settleEntry(entry, null, new LockError(code));
     }
 
-    function enterUnavailable(reason) {
+    // portLost: a port existed (closed here or just dropped); false when connect itself threw.
+    function enterUnavailable(reason, { portLost = current !== null } = {}) {
       if (disposed || state === 'terminal') return;
       say('lock broker unavailable:', reason);
       closeConnection();
       setState('unavailable');
       failPending('lock-unavailable');
-      scheduleReconnect();
+      // A connect that threw has no port to replace: back off (no tight retry loop).
+      if (portLost) reconnectAfterLoss();
+      else scheduleReconnect();
     }
 
     function enterTerminal() {
@@ -406,6 +423,10 @@
 
     // ---- grants ---------------------------------------------------------------------------------
 
+    // Grant contract (ruling R-T5a): guardedWrite is the only authority on whether a write may go
+    // out. isValid() and checkAll() run the bare rule-1 check and invalidate a grant whose request
+    // is older than L - delta (e.g. a long queue) at once, while guardedWrite would first send the
+    // rule-3 heartbeat and could keep it. Callers must not gate a write on isValid().
     function makeFacade(rec) {
       return Object.freeze({
         lock: rec.lock,
@@ -497,7 +518,7 @@
     function stopHeartbeats() {
       if (hbTimer !== null) clearTimeout(hbTimer);
       hbTimer = null;
-      lastHb = null;
+      lastRegularHb = null;
       misses = 0;
     }
 
@@ -505,14 +526,14 @@
     function onHeartbeatTick() {
       hbTimer = null;
       if (!needsHeartbeats()) return;
-      if (lastHb && !lastHb.acked) {
+      if (lastRegularHb && !lastRegularHb.acked) {
         misses += 1;
         if (misses >= M_MISSES) {
           enterUnavailable(`${misses} heartbeats without ack`);
           return;
         }
       }
-      sendHeartbeat();
+      lastRegularHb = sendHeartbeat();
       hbTimer = setTimeout(onHeartbeatTick, H_MS);
     }
 
@@ -522,7 +543,6 @@
         seq: ++hbSeq, hbId: hbSeq, sentAt: now(), sentAtWall: wallNow(), grantIds: listedGrantIds(conn), acked: false,
       };
       conn.heartbeats.set(hb.hbId, hb);
-      lastHb = hb;
       post(conn, { type: 'heartbeat', hbId: hb.hbId, grantIds: hb.grantIds });
       return hb;
     }
@@ -582,7 +602,7 @@
 
     function issueWrite(recs, fn) {
       const dataRec = recs.find((r) => r.lock === 'data') || null;
-      const write = { recs, dataRec };
+      const write = { recs, dataRec, rushed: false };
       inflight.add(write);
       for (const rec of recs) rec.writes += 1;
       let result;
