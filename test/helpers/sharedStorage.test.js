@@ -209,6 +209,40 @@ describe('events', () => {
   });
 });
 
+describe('flush with chained storage calls', () => {
+  it('flush returns only after a get, get, set, get chain has finished (m9)', async () => {
+    const { clock, storage } = setup();
+    storage.seed({ a: 1 });
+    const area = storage.api('page').local;
+    let result = null;
+    (async () => {
+      await area.get('a');
+      await area.get(null);
+      await area.set({ b: 2 });
+      result = await area.get('b');
+    })();
+    await clock.flush();
+    expect(result).toEqual({ b: 2 });
+  });
+
+  it('a chain that sets then reads its own event-driven state is complete after advance', async () => {
+    const { clock, storage } = setup();
+    const area = storage.api('page').local;
+    const seen = [];
+    area.onChanged.addListener((c) => seen.push(c));
+    let done = false;
+    (async () => {
+      await area.set({ a: 1 });
+      await area.set({ a: 2 });
+      await area.get('a');
+      done = true;
+    })();
+    await clock.advance(1);
+    expect(done).toBe(true);
+    expect(seen).toHaveLength(2);
+  });
+});
+
 describe('fault injection', () => {
   it('failNext rejects once and does not apply the write', async () => {
     const { storage } = setup();

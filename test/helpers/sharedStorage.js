@@ -202,7 +202,7 @@ function createBackend({ areaName, clock, hub, writes, sameValueEvents }) {
     const fault = takeFault(op, keys);
     if (!fault) {
       const result = apply(op, arg);
-      return new Promise((resolve) => settleAfterEvents(resolve, result));
+      return clock.track(new Promise((resolve) => settleAfterEvents(resolve, result)));
     }
     switch (fault.type) {
       case 'fail':
@@ -224,10 +224,10 @@ function createBackend({ areaName, clock, hub, writes, sameValueEvents }) {
       }
       case 'partial':
         apply(op, arg, fault.keys);
-        return new Promise((resolve, reject) => settleAfterEvents(
+        return clock.track(new Promise((resolve, reject) => settleAfterEvents(
           fault.error === null ? resolve : () => reject(fault.error),
           undefined,
-        ));
+        )));
       default:
         throw new Error(`sharedStorage: unknown fault ${fault.type}`);
     }

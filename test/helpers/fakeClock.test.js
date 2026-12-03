@@ -117,6 +117,59 @@ describe('createFakeClock', () => {
     expect(log).toEqual(['storage-1', 'storage-2', 'disconnect', 'message']);
   });
 
+  it('thaw honours order even when deliveries were never drained before thaw', async () => {
+    const clock = createFakeClock();
+    const log = [];
+    clock.freeze('p1');
+    clock.deliver('p1', 'port-disconnect', () => log.push('disconnect'));
+    clock.deliver('p1', 'storage', () => log.push('storage'));
+    await clock.thaw('p1', { order: ['storage', 'port-disconnect'] });
+    expect(log).toEqual(['storage', 'disconnect']);
+  });
+
+  it('thaw also orders deliveries queued before the freeze but not yet drained', async () => {
+    const clock = createFakeClock();
+    const log = [];
+    clock.deliver('p1', 'port-disconnect', () => log.push('disconnect'));
+    clock.freeze('p1');
+    clock.deliver('p1', 'storage', () => log.push('storage'));
+    await clock.thaw('p1', { order: ['storage', 'port-disconnect'] });
+    expect(log).toEqual(['storage', 'disconnect']);
+  });
+
+  it('a timeout cleared while its run is backlogged on a frozen context never fires', async () => {
+    const clock = createFakeClock();
+    const log = [];
+    const id = clock.setTimeout(() => log.push('t'), 10, 'p1');
+    clock.freeze('p1');
+    await clock.advance(20);
+    expect(clock.heldLabels('p1')).toEqual(['timer']);
+    clock.clearTimeout(id);
+    expect(clock.heldLabels('p1')).toEqual([]);
+    await clock.thaw('p1');
+    expect(log).toEqual([]);
+  });
+
+  it('flush and advance wait for tracked promises and the code chained on them', async () => {
+    const clock = createFakeClock();
+    let done = false;
+    const step = () => clock.track(new Promise((r) => setImmediate(r)));
+    (async () => { await step(); await step(); await step(); done = true; })();
+    await clock.flush();
+    expect(done).toBe(true);
+    done = false;
+    (async () => { await step(); await step(); done = true; })();
+    await clock.advance(5);
+    expect(done).toBe(true);
+  });
+
+  it('track does not leak unhandled rejections or block on rejected promises', async () => {
+    const clock = createFakeClock();
+    const p = clock.track(Promise.reject(new Error('x')));
+    await expect(p).rejects.toThrow('x');
+    await clock.flush();
+  });
+
   it('thaw without order is plain FIFO and drains microtasks between callbacks', async () => {
     const clock = createFakeClock();
     const log = [];
@@ -193,7 +246,7 @@ describe('createFakeClock', () => {
     expect(log).toEqual([]);
     target.clearInterval(id);
     await clock.thaw('p1');
-    expect(log).toEqual(['i', 't:arg']); // FIFO by due time (interval due at 5, timeout at 10)
+    expect(log).toEqual(['t:arg']); // the cleared interval's backlogged run is dropped
   });
 
   it('installInto works on a vm context and keeps instanceof of that realm', () => {

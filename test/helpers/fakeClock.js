@@ -29,6 +29,7 @@ export function createFakeClock({
   const ready = []; // deliveries waiting for the next drain: { ctxId, label, fn, seq }
   const frozen = new Set();
   const held = new Map(); // ctxId -> [{ label, fn, seq, timerId? }]
+  let inflight = 0; // tracked promises (e.g. storage calls) that have not settled yet
 
   function advanceTo(target) {
     if (target > mono) {
@@ -67,6 +68,27 @@ export function createFakeClock({
       if (!best || t.due < best.due || (t.due === best.due && t.seq < best.seq)) best = t;
     }
     return best;
+  }
+
+  function dropHeldTimer(id) {
+    for (const [ctxId, queue] of held) {
+      const kept = queue.filter((h) => h.timerId !== id);
+      if (kept.length) held.set(ctxId, kept);
+      else held.delete(ctxId);
+    }
+  }
+
+  // Runs queued deliveries until none are left AND no tracked promise is in flight, so page code
+  // chained on those promises (get -> get -> set -> get) has fully run when this returns.
+  async function quiesce() {
+    for (;;) {
+      await drainReady();
+      if (inflight > 0) {
+        await drainMicrotasks();
+        continue;
+      }
+      if (!ready.length) return;
+    }
   }
 
   async function drainReady() {
@@ -108,12 +130,24 @@ export function createFakeClock({
 
     setTimeout: (fn, ms, ctxId) => addTimer(fn, ms, ctxId, false),
     setInterval: (fn, ms, ctxId) => addTimer(fn, ms, ctxId, true),
-    clearTimeout: (id) => { timers.delete(id); },
-    clearInterval: (id) => { timers.delete(id); },
+    // A cleared timer never fires, even if its run is already backlogged on a frozen context.
+    clearTimeout: (id) => { timers.delete(id); dropHeldTimer(id); },
+    clearInterval: (id) => { timers.delete(id); dropHeldTimer(id); },
 
     // The only way a double hands a callback to a context. Frozen contexts keep it by label.
     deliver(ctxId, label, fn) {
-      ready.push({ ctxId, label, fn, seq: seq++ });
+      const item = { ctxId, label, fn, seq: seq++ };
+      if (ctxId !== undefined && frozen.has(ctxId)) hold(ctxId, item);
+      else ready.push(item);
+    },
+
+    // Registers a promise (a storage call, a port reply) as in-flight work: flush()/advance()
+    // do not return until it has settled and the code chained on it has run.
+    track(promise) {
+      inflight += 1;
+      const done = () => { inflight -= 1; };
+      Promise.resolve(promise).then(done, done);
+      return promise;
     },
 
     // Runs queued deliveries only (no timers, no time movement).
@@ -122,23 +156,23 @@ export function createFakeClock({
     async advance(ms) {
       if (!(ms >= 0)) throw new Error('fakeClock.advance: ms must be >= 0');
       const target = mono + ms;
-      await drainReady();
+      await quiesce();
       for (;;) {
         const t = nextTimer();
         if (!t || t.due > target) break;
         advanceTo(t.due);
         await runTimer(t);
-        await drainReady();
+        await quiesce();
       }
       advanceTo(target);
-      await drainReady();
+      await quiesce();
     },
 
     // Runs everything already due (timers with due <= now, queued deliveries) until quiescent.
     async flush() {
       let steps = 0;
       for (;;) {
-        await drainReady();
+        await quiesce();
         const t = nextTimer();
         if (!t || t.due > mono) break;
         if (++steps > MAX_FLUSH_STEPS) throw new Error('fakeClock.flush: not quiescent (runaway timers?)');
@@ -154,6 +188,10 @@ export function createFakeClock({
       frozen.delete(ctxId);
       const backlog = held.get(ctxId) || [];
       held.delete(ctxId);
+      // Deliveries queued for this ctx but not yet drained belong to the backlog too.
+      for (let i = ready.length - 1; i >= 0; i -= 1) {
+        if (ready[i].ctxId === ctxId) backlog.push(ready.splice(i, 1)[0]);
+      }
       const rank = (item) => {
         const i = order.indexOf(item.label);
         return i < 0 ? order.length : i;
