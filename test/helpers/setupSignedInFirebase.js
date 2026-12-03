@@ -1,5 +1,6 @@
 import { createMockChromeStorage } from './mockChromeStorage.js';
 import { createRoutedFetch, jsonResponse } from './mockFetch.js';
+import { installGlobalsStore } from './globalsStore.js';
 
 export const TEST_UID = 'test-uid';
 const FIRESTORE_DOC_URL_PART = `/documents/users/${TEST_UID}/data/settings`;
@@ -77,7 +78,9 @@ function baselineSeed(baseline) {
 }
 
 // baseline: raw updateTime string (Known), 'absent', or null (Unknown).
-export async function setupSignedInFirebase(fb, { extraRoutes = [], baseline = SEED_UPDATE_TIME } = {}) {
+// store: installs the LithiumStore double over the app globals (globalsStore.js), which the
+// landing needs since stage 2 Task 11; pass false when the test brings its own store.
+export async function setupSignedInFirebase(fb, { extraRoutes = [], baseline = SEED_UPDATE_TIME, store = true } = {}) {
   const storage = createMockChromeStorage({
     _fb_refresh: 'seed-refresh-token',
     _fb_uid: TEST_UID,
@@ -99,6 +102,7 @@ export async function setupSignedInFirebase(fb, { extraRoutes = [], baseline = S
   globalThis.render = () => {};
   globalThis.getSelectedEngine = () => ({ name: 'Google' });
   document.body.innerHTML = '<div id="engine-name"></div>';
+  if (store) installGlobalsStore();
 
   await fb._loadAuth();
   if (fb._loadCloudBaseline) await fb._loadCloudBaseline();

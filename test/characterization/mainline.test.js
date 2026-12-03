@@ -19,7 +19,7 @@ describe('sync main chain (current behavior)', () => {
     page.run('setMainGridColumns(10, true)');
     await world.clock.flush();
     // The edit is stored at once but nothing is uploaded before the debounce elapsed.
-    expect(world.storage.dump().startpage_grid_columns).toBe(10);
+    expect(S.storedFields(world.storage.dump()).grid_columns).toBe(10);
     expect(S.requestsOf(world.cloud, 'PATCH')).toHaveLength(0);
 
     await world.clock.advance(S.DEBOUNCE_MS + 100);
@@ -45,7 +45,7 @@ describe('sync main chain (current behavior)', () => {
     const page = await world.openPage();
 
     const stored = world.storage.dump();
-    expect(stored.startpage_items).toEqual(S.CLOUD_ITEMS);
+    expect(S.storedFields(stored).items).toEqual(S.CLOUD_ITEMS);
     expect(S.gridNames(page)).toEqual(['CloudBeta', 'CloudGamma']);
     expect(stored._fb_cloud_update_time).toBe(doc.updateTime);
     expect(stored._fb_synced_rev).toBe(stored._fb_edit_rev);
@@ -65,7 +65,7 @@ describe('sync main chain (current behavior)', () => {
 
     expect(S.requestOps(world.cloud).filter(Boolean)).toEqual(['token', 'GET']);
     expect(S.requestsOf(world.cloud, 'PATCH')).toHaveLength(0);
-    expect(world.storage.dump().startpage_items).toEqual(S.LOCAL_ITEMS);
+    expect(S.storedFields(world.storage.dump()).items).toEqual(S.LOCAL_ITEMS);
     expect(S.gridNames(page)).toEqual(['LocalAlpha']);
     expect(page.run('fbGetSyncConflict()')).toBeNull();
   });
@@ -81,7 +81,7 @@ describe('sync main chain (current behavior)', () => {
     expect(page.run('fbGetSyncConflict()')).not.toBeNull();
     expect(page.document.getElementById('sync-conflict-overlay').classList.contains('hidden')).toBe(false);
     const stored = world.storage.dump();
-    expect(stored.startpage_items).toEqual(S.LOCAL_ITEMS);
+    expect(S.storedFields(stored).items).toEqual(S.LOCAL_ITEMS);
     expect(stored._fb_edit_rev).toBe(2);
     expect(stored._fb_synced_rev).toBe(1);
     expect(S.gridNames(page)).toEqual(['LocalAlpha']);
@@ -101,7 +101,7 @@ describe('sync main chain (current behavior)', () => {
     await S.signInThroughForm(world, page, 'user@example.com');
 
     const stored = world.storage.dump();
-    expect(stored.startpage_items).toEqual(S.CLOUD_ITEMS);
+    expect(S.storedFields(stored).items).toEqual(S.CLOUD_ITEMS);
     expect(S.gridNames(page)).toEqual(['CloudBeta', 'CloudGamma']);
     expect(stored._fb_cloud_update_time).toBe(doc.updateTime);
     expect(stored._fb_sync_baseline_uid).toBe(S.UID);

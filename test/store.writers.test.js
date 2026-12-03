@@ -99,14 +99,14 @@ describe('storage.local writers (D1)', () => {
     world.cloud.setDoc(S.UID, S.docFields(S.CLOUD_ITEMS));
     const page = await world.openPage();
     await S.signInThroughForm(world, page, 'user@example.com');
-    // Every app.js save path: items, engines, clocks, grid columns, wallpaper prefs.
+    // Every app.js save path: items, engines, clocks, grid columns, wallpaper prefs (stage 2
+    // Task 11: commits under the data lock, so each is driven on the world clock).
     page.run("items.push({ id: 'w1', type: 'link', name: 'W', url: 'https://w.example/', size: '1x1' })");
-    await page.run('saveItems()');
-    page.run("customEngines.push({ id: 'e1', name: 'E1', url: 'https://e1.example/?q=%s' }); selectedEngineId = 'e1'");
-    await page.run('saveEngines()');
-    page.run("clocks = [{ id: 'c9', tz: 'Asia/Tokyo', key: 'tokyo' }]");
-    await page.run('saveClocks()');
-    page.run('setMainGridColumns(10, true)');
+    await S.runSettled(world, page, 'saveItems()');
+    await S.runSettled(world, page, "runCommit(LithiumMutations.addEngine({ id: 'e1', name: 'E1', url: 'https://e1.example/?q=%s' }))");
+    await S.runSettled(world, page, "selectEngine('e1')");
+    await S.runSettled(world, page, "runCommit(LithiumMutations.setWholeField('clocks', [{ id: 'c9', tz: 'Asia/Tokyo', key: 'tokyo' }]))");
+    await S.runSettled(world, page, 'setMainGridColumns(10, true)');
     page.run('wallpaperBlur = 4');
     await S.runSettled(world, page, 'saveWallpaperEffects()');
     await S.runSettled(world, page, 'removeWallpaperAction()');

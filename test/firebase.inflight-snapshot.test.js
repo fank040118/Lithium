@@ -69,7 +69,7 @@ async function seedDirty(fb, storage, items = LOCAL_ITEMS) {
   await fb._loadRevState();
 }
 
-// Records every storage write so "no landing" (no startpage_* key) is observable.
+// Records every storage write so "no landing" (no lithium_data write) is observable.
 function trackStorageWrites(storage) {
   const writes = [];
   const realSet = storage.storage.local.set;
@@ -77,7 +77,7 @@ function trackStorageWrites(storage) {
     writes.push(Object.keys(obj));
     return realSet(obj);
   };
-  return () => writes.flat().filter((k) => k.startsWith('startpage_'));
+  return () => writes.flat().filter((k) => k === 'lithium_data');
 }
 
 async function setup() {
@@ -271,7 +271,7 @@ describe('in-flight snapshot while a conflict is pending (§7.3)', () => {
     await expect(fb.fbResolveSyncConflict('cloud')).resolves.toEqual({ ok: true });
 
     expect(globalThis.render).toHaveBeenCalled();
-    expect(landingKeys()).toContain('startpage_items');
+    expect(landingKeys()).toContain('lithium_data');
     expect(fb.fbGetSyncConflict()).toBeNull();
     expect(inflight(fb)).toBeNull();
   });

@@ -55,7 +55,12 @@ let tempClocks = [];
 let toastTimer = null;
 
 // Data persistence goes through LithiumStore only (D1: the store is the single
-// writer of the synced fields and the wallpaper prefs).
+// writer of the synced fields and the wallpaper prefs). The data globals below
+// (items, customEngines, selectedEngineId, clocks, mainGridColumns) are a
+// read-only mirror of the store snapshot (D9): only applySnapshot() assigns
+// them, from the store's events. Write entries submit a LithiumMutations
+// mutator through runCommit(); what the page then shows comes back as a `data`
+// event.
 
 // Set after the first blocked write so the read-only toast is shown only once
 // per page session; repeated edits must not spam the user.
@@ -69,25 +74,64 @@ async function markSyncedDataChanged(options = {}) {
   await globalThis.markLocalCloudDataChanged(options);
 }
 
-// Writes the given synced fields through the store. Marks a sync change only
-// when the store accepted the write; otherwise tells the user (read-only: once
-// per page, write failure: every time). Resolves true when persisted.
-async function persistFields(partial) {
-  const result = await LithiumStore.saveFields(partial);
-  if (result === 'ok') {
-    await markSyncedDataChanged();
-    return true;
+// Commits `mutator` (LithiumMutations) through the store. On 'ok' the sync
+// layer is told about the local change (ruling F10; stage 2 Task 13 moves dirty
+// tracking to cids and removes this call); every other result is reported.
+// Resolves the CommitResult.
+async function runCommit(mutator, opts) {
+  const result = await LithiumStore.commit(mutator, opts);
+  if (result.status === 'ok') await markSyncedDataChanged();
+  else reportCommitResult(result);
+  return result;
+}
+
+// Aborts the user caused by acting on something another page changed (spec §4.4).
+const TARGET_MISSING_REASONS = Object.freeze(['target-missing', 'parent-missing']);
+
+// Tells the user about a non-ok write result (ruling F22) and puts the page
+// back on what the store holds: write entries may have touched the mirror
+// before committing (the transitional whole-items commits), and a write that
+// did not land must not stay on screen. Accepts a status string (prefs.set) or
+// a result object.
+function reportCommitResult(result) {
+  const r = typeof result === 'string' ? { status: result } : (result || { status: 'write-failed' });
+  if (r.status === 'ok') return;
+  resyncFromStore({ force: true });
+  switch (r.status) {
+    case 'stale':
+    case 'unchanged':
+      return;
+    case 'lock-timeout':
+    case 'lock-lost':
+      showToast(t('store.toast.busy'), 'error');
+      return;
+    case 'read-only':
+    case 'lock-unavailable':
+      // During the first load there is no reason yet: the write was just too early.
+      if (r.status === 'read-only' && !LithiumStore.status().readOnlyReason) {
+        console.warn('[Lithium] Write skipped: the store has not finished loading.');
+        return;
+      }
+      console.warn('[Lithium] Storage write skipped: the store is read-only, not overwriting stored data.');
+      if (!_storageReadOnlyToastShown) {
+        _storageReadOnlyToastShown = true;
+        showToast(t('toast.syncStorageReadOnly'), 'error');
+      }
+      return;
+    case 'aborted':
+      if (TARGET_MISSING_REASONS.includes(r.reason)) {
+        showToast(t('store.toast.targetMissing'), 'error');
+        return;
+      }
+      break;
+    case 'write-failed':
+      showToast(t('store.toast.writeFailed'), 'error');
+      return;
+    default:
+      break;
   }
-  if (result === 'read-only') {
-    console.warn('[Lithium] Storage write skipped: the store is read-only, not overwriting stored data.');
-    if (!_storageReadOnlyToastShown) {
-      _storageReadOnlyToastShown = true;
-      showToast(t('toast.syncStorageReadOnly'), 'error');
-    }
-  } else {
-    showToast(t('store.toast.writeFailed'), 'error');
-  }
-  return false;
+  console.warn('[Lithium] Write not saved:', r.status, r.reason || '');
+  showToast(t('store.toast.writeFailed'), 'error');
 }
 
 const $ = (sel) => document.querySelector(sel);
@@ -203,39 +247,36 @@ function getMainGridMaxWidth(columns = mainGridColumns) {
   return columns * MAIN_GRID_TRACK_SIZE + (columns - 1) * MAIN_GRID_GAP;
 }
 
-function updateGridColumnsControls() {
+function updateGridColumnsControls(columns = mainGridColumns) {
   const slider = $('#grid-columns-range');
   const value = $('#grid-columns-value');
-  if (slider) slider.value = String(mainGridColumns);
-  if (value) value.textContent = `${mainGridColumns}`;
+  if (slider) slider.value = String(columns);
+  if (value) value.textContent = `${columns}`;
 }
 
-function applyMainGridColumns() {
+// `columns`: a preview value while the slider is dragged; the stored value otherwise.
+function applyMainGridColumns(columns = mainGridColumns) {
   const root = document.documentElement;
-  const gridWidth = getMainGridMaxWidth();
+  const gridWidth = getMainGridMaxWidth(columns);
   // The configured column count is treated as an upper bound: it caps the
   // grid container's max-width while auto-fill in CSS picks the actual track
   // count based on available width (see .grid-area > div in style.css).
   root.style.setProperty('--rt-main-grid-max-width', `${gridWidth}px`);
   root.style.setProperty('--rt-main-content-max-width', `${gridWidth + MAIN_CONTENT_SIDE_PADDING}px`);
-  updateGridColumnsControls();
+  updateGridColumnsControls(columns);
 }
 
-async function saveMainGridColumns() {
-  await persistFields({ grid_columns: mainGridColumns });
-}
-
+// persist false: the slider is still moving, only the preview changes (the
+// mirror keeps the stored value). persist true: commits the value; the page
+// follows the store's data event (an unchanged value re-renders from the store).
 function setMainGridColumns(value, persist = false) {
   const nextValue = clampMainGridColumns(value);
-  if (nextValue === mainGridColumns) {
-    updateGridColumnsControls();
-    if (persist) saveMainGridColumns();
-    return;
+  if (!persist) {
+    applyMainGridColumns(nextValue);
+    updateGridItemSizes();
+    return Promise.resolve(null);
   }
-  mainGridColumns = nextValue;
-  applyMainGridColumns();
-  updateGridItemSizes();
-  if (persist) saveMainGridColumns();
+  return runCommit(LithiumMutations.setGridColumns(nextValue));
 }
 
 const SIZES = LithiumNormalize.SIZES;
@@ -246,16 +287,6 @@ function getItemSize(item) {
 
 function normalizeFolderChildItemSizes(list, insideFolder = false) {
   return LithiumNormalize.normalizeFolderChildItemSizes(list, insideFolder);
-}
-
-// Items-field wrapper over LithiumNormalize.normalize. firebase.js no longer
-// uses it (it calls LithiumNormalize directly since stage 1 Task 5); stage 2
-// removes it with saveFields. Returns { items, changed }; `changed` also
-// covers dropped entries (unknown types, invalid weather, ...), which no longer
-// get coerced into links (§9 stage 1). Pure: never mutates the input, persists nothing.
-function sanitizeItemsShape(list) {
-  const result = LithiumNormalize.normalize({ items: list }, 'local');
-  return { items: result.fields.items, changed: result.changed };
 }
 
 // Slot layout for folder preview on large-size cards.
@@ -291,23 +322,70 @@ function clearDataGlobals() {
   mainGridColumns = DEFAULT_MAIN_GRID_COLUMNS;
 }
 
-// Maps the store's frozen snapshot onto the mutable globals. The snapshot is
-// deep-frozen but this file mutates items/engines/clocks in place (non-strict
-// mode would silently ignore writes to frozen objects, `push`/`splice` throw),
-// so everything is deep-cloned (review I4). A failed read leaves the globals
-// empty: no default fallback (spec 9 stage 1), the page is read-only (D11).
-async function loadAll() {
-  await LithiumStore.load();
-  const fields = LithiumStore.snapshot().fields;
+// The snapshot the mirror was last assigned from (identity), so a status event
+// that changed nothing is not re-rendered.
+let _appliedSnapshot = null;
+
+// Maps the store's frozen snapshot onto the mirror globals (the only place they
+// are assigned). The snapshot is deep-frozen but this file mutates
+// items/engines/clocks in place (non-strict mode would silently ignore writes
+// to frozen objects, `push`/`splice` throw), so everything is deep-cloned
+// (review I4). No data (read-only after a failed read) empties the globals: no
+// default fallback (spec §9 stage 1), the page is read-only (D11).
+function applySnapshot(snapshot) {
+  const fields = snapshot ? snapshot.fields : null;
   if (fields === null) {
     clearDataGlobals();
-    return;
+  } else {
+    items = deepClone(fields.items);
+    customEngines = deepClone(fields.engines);
+    selectedEngineId = fields.selected_engine;
+    clocks = deepClone(fields.clocks);
+    mainGridColumns = clampMainGridColumns(fields.grid_columns);
   }
-  items = deepClone(fields.items);
-  customEngines = deepClone(fields.engines);
-  selectedEngineId = fields.selected_engine;
-  clocks = deepClone(fields.clocks);
-  mainGridColumns = clampMainGridColumns(fields.grid_columns);
+  _appliedSnapshot = snapshot;
+}
+
+async function loadAll() {
+  await LithiumStore.load();
+  applySnapshot(LithiumStore.snapshot());
+}
+
+// Everything on the page that shows the synced fields (D9: the values the store read).
+function renderDataViews() {
+  applyMainGridColumns();
+  render();
+  const engineName = $('#engine-name');
+  if (engineName) engineName.textContent = getSelectedEngine().name;
+  if (!$('#engine-dropdown')?.classList.contains('hidden')) renderEngineDropdown();
+  updateClock();
+}
+
+// Re-assigns the mirror from the store's current snapshot and re-renders. Page-
+// side fail-closed (spec §17 row 28): a mapping that throws turns the store
+// read-only (page-failed) and the page empty, so nothing is written or synced
+// from globals that do not hold the real data. `force`: also when the snapshot
+// is the one already applied (the mirror may have been edited in place).
+function resyncFromStore({ force = false } = {}) {
+  const snapshot = LithiumStore.snapshot();
+  if (!force && snapshot === _appliedSnapshot) return;
+  try {
+    applySnapshot(snapshot);
+  } catch (err) {
+    console.error('[Lithium] Failed to apply the stored data, page is read-only:', err);
+    LithiumStore.failClosed();
+    clearDataGlobals();
+  }
+  renderDataViews();
+}
+
+// Store events (spec §4.4 "通知"): `data` from any source and `status` (a
+// recovery load or a read-only transition may change the snapshot without a
+// data event) re-sync the page; `prefs` re-reads the wallpaper (cross-page).
+function handleStoreEvent(event) {
+  if (event.type === 'data' || event.type === 'status') resyncFromStore();
+  if (event.type === 'status') syncReadFailedNotice();
+  if (event.type === 'prefs') refreshPrefsFromStore();
 }
 
 // Wallpaper and its blur/dim effects are preferences, independent of the data
@@ -319,12 +397,22 @@ async function loadPrefs() {
   wallpaperDim = prefs.dim;
 }
 
-async function saveItems() {
-  await persistFields({ items });
+// Transitional (stage 2 Task 11; Task 12 replaces it with per-item mutators):
+// the item entries edit the mirror in place and commit the whole list.
+function saveItems() {
+  return runCommit(LithiumMutations.setWholeField('items', items));
 }
 
-async function saveEngines() {
-  await persistFields({ engines: customEngines, selected_engine: selectedEngineId });
+// A wallpaper changed by another page (or by this one) is applied without a
+// reload (review m14). A failed read keeps what the page shows.
+async function refreshPrefsFromStore() {
+  const prefs = await LithiumStore.prefs.get();
+  if (prefs.readFailed) return;
+  wallpaper = prefs.wallpaper;
+  wallpaperBlur = prefs.blur;
+  wallpaperDim = prefs.dim;
+  applyWallpaper();
+  applyWallpaperEffects();
 }
 
 async function saveWallpaper() {
@@ -357,10 +445,6 @@ function applyWallpaperEffects() {
   if (dimRange) dimRange.value = String(wallpaperDim);
   if (blurVal) blurVal.textContent = String(wallpaperBlur);
   if (dimVal) dimVal.textContent = `${wallpaperDim}%`;
-}
-
-async function saveClocks() {
-  await persistFields({ clocks });
 }
 
 function bindCityToItem(item, location) {
@@ -417,7 +501,6 @@ async function fetchWeatherForAllCities() {
 
 globalThis.fetchWeatherForAllCities = fetchWeatherForAllCities;
 globalThis.pruneWeatherCache = pruneWeatherCache;
-globalThis.sanitizeItemsShape = sanitizeItemsShape;
 globalThis.clampMainGridColumns = clampMainGridColumns;
 
 function getAllEngines() {
@@ -429,10 +512,8 @@ function getSelectedEngine() {
 }
 
 function selectEngine(id) {
-  selectedEngineId = id;
-  $('#engine-name').textContent = getAllEngines().find(e => e.id === id)?.name || 'Google';
-  saveEngines();
   hideEngineDropdown();
+  return runCommit(LithiumMutations.selectEngine(id));
 }
 
 function isValidUrl(url) {
@@ -470,14 +551,9 @@ function hideEngineDropdown() {
   $('#engine-dropdown').classList.add('hidden');
 }
 
+// Deleting the selected engine falls back to the first one (in the mutator).
 function deleteEngine(id) {
-  customEngines = customEngines.filter(e => e.id !== id);
-  if (selectedEngineId === id) {
-    selectedEngineId = getAllEngines()[0]?.id || 'google';
-    $('#engine-name').textContent = getSelectedEngine().name;
-  }
-  saveEngines();
-  renderEngineDropdown();
+  return runCommit(LithiumMutations.deleteEngine(id));
 }
 
 function addEngine() {
@@ -505,12 +581,11 @@ function addEngine() {
     return;
   }
 
-  customEngines.push({ id: generateId(), name, url });
-  saveEngines();
-  renderEngineDropdown();
+  const pending = runCommit(LithiumMutations.addEngine({ id: generateId(), name, url }));
   nameInput.value = '';
   urlInput.value = '';
   $('#add-engine-form').classList.add('hidden');
+  return pending;
 }
 
 // Q14: an empty stored list is a real state the store keeps as-is; only the
@@ -1866,10 +1941,10 @@ function saveClockSettings() {
       key: opt.dataset.key || getCityKeyForTz(sel.value) || null,
     });
   });
-  clocks = newClocks;
-  saveClocks();
   hideClockSettings();
-  updateClock();
+  // The panel's starting point is not compared yet (stage 2 Task 11b adds the
+  // expectedPrev check and the overwrite / discard question, Q5).
+  return runCommit(LithiumMutations.setWholeField('clocks', newClocks));
 }
 
 const SVG_EXTERNAL_LINK = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>';
@@ -2370,9 +2445,13 @@ function setupEventListeners() {
 // Persistent read-failed notice at the sync hint's position (stage-1 temporary
 // UI, overview P9). Not a toast: a toast fades while the page stays empty and
 // read-only (review m11).
+// Only for a failed read of the data (read-failed) or a page that could not
+// adopt it (page-failed); a pending initialization, lock-unavailable and
+// unsupported-schema are not "could not read" (addendum A, third round I4).
 function syncReadFailedNotice() {
-  const { load } = LithiumStore.status();
-  $('#store-read-failed-hint')?.classList.toggle('hidden', load === 'ok' || load === 'fresh');
+  const { readOnlyReason } = LithiumStore.status();
+  const failed = readOnlyReason === 'read-failed' || readOnlyReason === 'page-failed';
+  $('#store-read-failed-hint')?.classList.toggle('hidden', !failed);
 }
 
 async function init() {
@@ -2380,13 +2459,15 @@ async function init() {
     await loadAll();
   } catch (err) {
     // The store never rejects, so this is the page failing to adopt the data.
-    // Fail closed (review I1): the store goes read-failed, so nothing is
+    // Fail closed (review I1): the store goes page-failed, so nothing is
     // written, fbInit skips its pull and the notice below explains the empty
     // page. No default fallback (spec 9 stage 1).
     console.error('[Lithium] Failed to load data:', err);
     LithiumStore.failClosed();
     clearDataGlobals();
   }
+  // From here on the page follows the store's events (D9).
+  LithiumStore.subscribe(handleStoreEvent);
   try {
     await loadPrefs();
   } catch (err) {

@@ -211,6 +211,25 @@ describe('normalize: items', () => {
     },
   );
 
+  // Ported from the tests of app.js's former items-shape wrapper (removed in stage 2 Task 11,
+  // addendum B): the shape repair of a mixed list, as one case.
+  it('normalize: a mixed list drops non-objects, generates a missing id and keeps the rest of the entry', () => {
+    const input = [null, 'x', { name: 'no-id' }, { id: 'a', type: 'weather', name: 'W', city: { name: 'X', lat: 1, lon: 2, tz: 'auto' } }];
+    const r = items(input);
+    expect(r.fields.items).toHaveLength(2);
+    const [noId, weather] = r.fields.items;
+    expect(typeof noId.id).toBe('string');
+    expect(noId.id).not.toBe('');
+    expect(noId).toMatchObject({ type: 'link', name: 'no-id' });
+    expect(weather).toMatchObject({ id: 'a', type: 'weather' });
+    expect('children' in weather).toBe(false);
+    expect(r.changed).toBe(true);
+    expect(r.lossy).toBe(true);
+    expect(r.droppedCount).toBe(2);
+    expect(input).toHaveLength(4);
+    expect('id' in input[2]).toBe(false);
+  });
+
   it('normalize: items[*] missing type is changed (treated as link), not lossy', () => {
     const { type, ...noType } = link();
     const r = items([noType]);

@@ -29,7 +29,7 @@ describe('session chain (current behavior)', () => {
     expect(after._fb_edit_rev).toBe(3);
     expect(after._fb_synced_rev).toBe(3);
     // The data itself is untouched by signing out.
-    expect(after.startpage_items).toEqual(S.LOCAL_ITEMS);
+    expect(S.storedFields(after).items).toEqual(S.LOCAL_ITEMS);
     expect(page.run('fbIsSignedIn()')).toBe(false);
     expect(S.requestsOf(world.cloud, 'PATCH')).toHaveLength(0);
     expect(page.errors).toEqual([]);
@@ -55,7 +55,7 @@ describe('session chain (current behavior)', () => {
       const get = S.requestsOf(world.cloud, 'GET')[0];
       expect(get.url).toContain('/users/uid-b/data/settings');
       const stored = world.storage.dump();
-      expect(stored.startpage_items).toEqual(S.CLOUD_ITEMS);
+      expect(S.storedFields(stored).items).toEqual(S.CLOUD_ITEMS);
       expect(S.gridNames(page)).toEqual(['CloudBeta', 'CloudGamma']);
       expect(stored._fb_uid).toBe('uid-b');
       expect(stored._fb_sync_baseline_uid).toBe('uid-b');
@@ -75,7 +75,7 @@ describe('session chain (current behavior)', () => {
 
       await S.signInThroughForm(world, page, 'b@example.com');
 
-      expect(world.storage.dump().startpage_items).toEqual(S.CLOUD_ITEMS);
+      expect(S.storedFields(world.storage.dump()).items).toEqual(S.CLOUD_ITEMS);
       expect(S.gridNames(page)).toEqual(['CloudBeta', 'CloudGamma']);
       expect(page.run('fbGetSyncConflict()')).toBeNull();
     });
@@ -92,7 +92,7 @@ describe('session chain (current behavior)', () => {
 
       expect(page.run('fbGetSyncConflict()')).not.toBeNull();
       expect(page.document.getElementById('sync-conflict-overlay').classList.contains('hidden')).toBe(false);
-      expect(world.storage.dump().startpage_items).toEqual(S.LOCAL_ITEMS);
+      expect(S.storedFields(world.storage.dump()).items).toEqual(S.LOCAL_ITEMS);
       expect(S.requestsOf(world.cloud, 'PATCH')).toHaveLength(0);
       expect(world.cloud.getDoc('uid-b').fields.items).toEqual(S.CLOUD_ITEMS);
     });
@@ -120,7 +120,7 @@ describe('session chain (current behavior)', () => {
     // no PATCH, and the auth keys are not written back.
     pageB.run('setMainGridColumns(10, true)');
     await world.clock.advance(S.DEBOUNCE_MS * 3);
-    expect(world.storage.dump().startpage_grid_columns).toBe(10);
+    expect(S.storedFields(world.storage.dump()).grid_columns).toBe(10);
     expect(S.requestsOf(world.cloud, 'PATCH')).toHaveLength(0);
     expect(world.storage.dump()).not.toHaveProperty('_fb_refresh');
     expect(pageB.run('fbIsSignedIn()')).toBe(true);

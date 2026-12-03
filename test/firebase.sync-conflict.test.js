@@ -5,6 +5,7 @@ import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { installUiMocks } from './helpers/uiMocks.js';
 import { TEST_UID, setupSignedInFirebase as setupSignedInFirebaseBase, firestoreGetRoute, firestorePatchRoute, preconditionOf } from './helpers/setupSignedInFirebase.js';
 import { canonLink } from './helpers/canonicalItems.js';
+import { installGlobalsStore } from './helpers/globalsStore.js';
 
 // Canonical fixtures (canonLink items, grid 8 on both sides): since stage 1 Task 5 firebase.js
 // compares and lands through LithiumNormalize (spec §4.6, D12) instead of an identity fallback
@@ -57,7 +58,6 @@ afterEach(() => {
   delete globalThis.applyMainGridColumns;
   delete globalThis.render;
   delete globalThis.getSelectedEngine;
-  delete globalThis.sanitizeItemsShape;
   delete globalThis.normalizeFolderChildItemSizes;
   delete globalThis.clampMainGridColumns;
   delete globalThis.onSyncConflict;
@@ -366,6 +366,7 @@ describe('syncFromCloud conflict detection', () => {
       globalThis.render = () => {};
       globalThis.getSelectedEngine = () => ({ name: 'Google' });
       document.body.innerHTML = '<div id="engine-name"></div>';
+      installGlobalsStore();
 
       await fb.fbSignIn('x@example.com', 'pw');
       await fb.markLocalCloudDataChanged();

@@ -557,7 +557,7 @@ describe('app.js drag/dom-heavy layer', () => {
       expect(e.stopPropagation).toHaveBeenCalledTimes(1);
       await flushAsync();
       // storage untouched: still the original two items in original order.
-      expect(cs._data.startpage_items.map((i) => i.id)).toEqual(['x1', 'x2']);
+      await vi.waitFor(() => expect(cs._data.lithium_data.fields.items.map((i) => i.id)).toEqual(['x1', 'x2']));
     });
 
     it('case 2: dragging onto itself (activeId === resolvedTargetId) clears dragState and leaves items unchanged', async () => {
@@ -574,7 +574,7 @@ describe('app.js drag/dom-heavy layer', () => {
       expect(e.preventDefault).toHaveBeenCalledTimes(1);
       expect(e.stopPropagation).toHaveBeenCalledTimes(1);
       await flushAsync();
-      expect(cs._data.startpage_items.map((i) => i.id)).toEqual(['x1', 'x2']);
+      await vi.waitFor(() => expect(cs._data.lithium_data.fields.items.map((i) => i.id)).toEqual(['x1', 'x2']));
     });
 
     it('case 3: real drop — x1 dragged after x2 (action="after") reorders items to [x2, x1] in storage and in the rendered DOM', async () => {
@@ -593,7 +593,7 @@ describe('app.js drag/dom-heavy layer', () => {
       await flushAsync();
 
       // storage persisted the new order.
-      expect(cs._data.startpage_items.map((i) => i.id)).toEqual(['x2', 'x1']);
+      await vi.waitFor(() => expect(cs._data.lithium_data.fields.items.map((i) => i.id)).toEqual(['x2', 'x1']));
       // The rendered DOM reflects the same order (add-wrap has no data-id,
       // so it is naturally excluded by the [data-id] selector).
       const container = document.getElementById('grid-container');
@@ -618,7 +618,7 @@ describe('app.js drag/dom-heavy layer', () => {
       await flushAsync();
       // removeItem returned null → handleDrop did `render(); return;` before
       // touching items or saveItems.
-      expect(cs._data.startpage_items.map((i) => i.id)).toEqual(['x1', 'x2']);
+      await vi.waitFor(() => expect(cs._data.lithium_data.fields.items.map((i) => i.id)).toEqual(['x1', 'x2']));
     });
   });
 

@@ -4,8 +4,18 @@ import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { createRoutedFetch, jsonResponse } from './helpers/mockFetch.js';
 import { TEST_UID, setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute } from './helpers/setupSignedInFirebase.js';
 import { canonLink } from './helpers/canonicalItems.js';
+import { bootRealStore } from './helpers/firebaseRealStore.js';
+import { installGlobalsStore } from './helpers/globalsStore.js';
+import { unloadStoreModule } from './helpers/loadStoreModule.js';
+
+// Since stage 2 Task 11 the landing goes through LithiumStore.replace. The landing tests below run
+// against the real store (bootRealStore: a seeded lithium_data record, the snapshot mirrored onto
+// the app globals like app.js does); the others use setupSignedInFirebase's store double.
+const CLOCK = (id) => ({ id, tz: 'Asia/Shanghai', key: 'beijing' });
 
 afterEach(() => {
+  unloadStoreModule();
+  delete globalThis.LithiumStore;
   delete globalThis.chrome;
   delete globalThis.fetch;
   delete globalThis.items;
@@ -18,7 +28,6 @@ afterEach(() => {
   delete globalThis.render;
   delete globalThis.getSelectedEngine;
   delete globalThis.normalizeFolderChildItemSizes;
-  delete globalThis.sanitizeItemsShape;
   delete globalThis.clampMainGridColumns;
   delete globalThis.onSyncConflict;
   document.body.innerHTML = '';
@@ -234,8 +243,8 @@ describe('syncFromCloud', () => {
     }
   });
 
-  // Stage 1 Task 5 (spec §4.6): the cloud fields go through LithiumNormalize instead of the
-  // host's sanitizeItemsShape / clampMainGridColumns hooks, which are no longer consulted.
+  // Stage 1 Task 5 (spec §4.6): the cloud fields go through LithiumNormalize, not through hooks
+  // of the host page.
   it('sanitizes cloud items and clamps out-of-range grid columns before applying', async () => {
     // Normalization reports changed=true → the applied snapshot is re-queued
     // for upload (2s timer). Fake timers keep that pending timer from firing
@@ -244,19 +253,21 @@ describe('syncFromCloud', () => {
     vi.useFakeTimers();
     const fb = loadFirebaseModule();
     try {
-      await setupSignedInFirebase(fb, {
+      const { storage } = await setupSignedInFirebase(fb, {
+        store: false,
         extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, firestoreDoc(fb, {
           items: [{ id: 'weird' }], engines: [], selectedEngine: 'google', clocks: [], gridColumns: 999,
           updateTime: '2024-06-02T00:00:00.000000000Z',
         })))],
       });
-      globalThis.mainGridColumns = 8;
+      await bootRealStore(storage, { grid_columns: 8 });
+      const timersBefore = vi.getTimerCount();
 
       await fb.syncFromCloud({ mode: 'forced' });
 
       expect(globalThis.items).toEqual([canonLink('weird')]);
       expect(globalThis.mainGridColumns).toBe(12);
-      expect(vi.getTimerCount()).toBe(1); // the canonical form is re-uploaded
+      expect(vi.getTimerCount() - timersBefore).toBe(1); // the canonical form is re-uploaded
     } finally {
       vi.clearAllTimers();
       vi.useRealTimers();
@@ -275,15 +286,22 @@ describe('syncFromCloud', () => {
   it('records the signed-in uid as the sync baseline after applying cloud data', async () => {
     const fb = loadFirebaseModule();
     const { storage, uid } = await setupSignedInFirebase(fb, {
+      store: false,
       extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, firestoreDoc(fb, {
         items: [{ id: 'cloud' }], engines: [], selectedEngine: 'google', clocks: [], gridColumns: 4,
         updateTime: '2024-06-02T00:00:00.000000000Z',
       })))],
     });
+    await bootRealStore(storage);
 
     await fb.syncFromCloud({ mode: 'forced' });
 
     expect(storage._data._fb_sync_baseline_uid).toBe(uid);
+    // The sync view written with the landing, in the same set (D10).
+    expect(storage._data._fb_cloud_update_time).toBe('2024-06-02T00:00:00.000000000Z');
+    // The cloud item is reshaped by normalize, so the landed record is a dirty descendant of the
+    // cloud version (syntheticCloud): its syncedCid is the record's synthetic parent.
+    expect(storage._data.lithium_data.anc).toContain(storage._data.lithium_sync_transit.syncedCid);
   });
 
   // §9 stage 1 / D11 (stage 1 Task 5): a read-only page never pulls, so a landing has no
@@ -293,12 +311,14 @@ describe('syncFromCloud', () => {
     const recovered = vi.fn();
     globalThis.markStorageLoadRecovered = recovered;
     try {
-      await setupSignedInFirebase(fb, {
+      const { storage } = await setupSignedInFirebase(fb, {
+        store: false,
         extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, firestoreDoc(fb, {
           items: [{ id: 'cloud' }], engines: [], selectedEngine: 'google', clocks: [], gridColumns: 4,
           updateTime: '2024-06-02T00:00:00.000000000Z',
         })))],
       });
+      await bootRealStore(storage);
 
       const result = await fb.syncFromCloud({ mode: 'forced' });
 
@@ -312,6 +332,7 @@ describe('syncFromCloud', () => {
   it('propagates an empty cloud clocks list to the local state and storage', async () => {
     const fb = loadFirebaseModule();
     const { storage } = await setupSignedInFirebase(fb, {
+      store: false,
       extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, firestoreDoc(fb, {
         items: [], engines: [], selectedEngine: 'google', clocks: [], gridColumns: 4,
         updateTime: '2024-06-02T00:00:00.000000000Z',
@@ -319,19 +340,20 @@ describe('syncFromCloud', () => {
     });
     // Another device deleted every clock: that empty list is a real cloud
     // state, not "no opinion", so it must replace the stale local clocks.
-    globalThis.clocks = [{ id: 'stale-clock-a' }, { id: 'stale-clock-b' }];
+    await bootRealStore(storage, { clocks: [CLOCK('stale-clock-a'), CLOCK('stale-clock-b')] });
 
     const result = await fb.syncFromCloud({ mode: 'forced' });
 
     expect(result).toBe(true);
     expect(globalThis.clocks).toEqual([]);
-    expect(storage._data.startpage_clocks).toEqual([]);
+    expect(storage._data.lithium_data.fields.clocks).toEqual([]);
   });
 
   it('keeps the local clocks when the cloud document has no clocks field', async () => {
     const fb = loadFirebaseModule();
-    const localClocks = [{ id: 'local-clock' }];
+    const localClocks = [CLOCK('local-clock')];
     const { storage } = await setupSignedInFirebase(fb, {
+      store: false,
       extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, {
         updateTime: '2024-06-02T00:00:00.000000000Z',
         fields: {
@@ -342,19 +364,20 @@ describe('syncFromCloud', () => {
         },
       }))],
     });
-    globalThis.clocks = localClocks;
+    await bootRealStore(storage, { clocks: localClocks });
 
     const result = await fb.syncFromCloud({ mode: 'forced' });
 
     expect(result).toBe(true);
-    expect(globalThis.clocks).toBe(localClocks);
-    expect(storage._data.startpage_clocks).toBe(localClocks);
+    expect(globalThis.clocks).toEqual(localClocks);
+    expect(storage._data.lithium_data.fields.clocks).toEqual(localClocks);
   });
 
   it('keeps the local clocks when the cloud clocks field is not an array', async () => {
     const fb = loadFirebaseModule();
-    const localClocks = [{ id: 'local-clock' }];
+    const localClocks = [CLOCK('local-clock')];
     const { storage } = await setupSignedInFirebase(fb, {
+      store: false,
       extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, {
         updateTime: '2024-06-02T00:00:00.000000000Z',
         fields: {
@@ -367,13 +390,13 @@ describe('syncFromCloud', () => {
         },
       }))],
     });
-    globalThis.clocks = localClocks;
+    await bootRealStore(storage, { clocks: localClocks });
 
     const result = await fb.syncFromCloud({ mode: 'forced' });
 
     expect(result).toBe(true);
-    expect(globalThis.clocks).toBe(localClocks);
-    expect(storage._data.startpage_clocks).toBe(localClocks);
+    expect(globalThis.clocks).toEqual(localClocks);
+    expect(storage._data.lithium_data.fields.clocks).toEqual(localClocks);
   });
 });
 
@@ -466,6 +489,7 @@ describe('_pullAfterSignIn', () => {
       globalThis.render = () => {};
       globalThis.getSelectedEngine = () => ({ name: 'Google' });
       document.body.innerHTML = '<div id="engine-name"></div>';
+      installGlobalsStore();
 
       await fb._loadAuth();
       await fb._loadCloudBaseline();   // ms key only: pre-1.0.5 migration state
@@ -635,5 +659,64 @@ describe('_pullAfterSignIn', () => {
       delete globalThis.onSyncConflict;
       vi.useRealTimers();
     }
+  });
+});
+
+// Addendum A row 1 (ruling F21): the lossy landing's backup, quarantine record and data go in ONE
+// set through LithiumStore.replace; when that set fails nothing is written and the baseline is not
+// adopted, so a later upload fails its precondition and re-pulls.
+describe('cloud lossy landing through replace', () => {
+  it('cloud lossy landing set failure writes nothing and does not adopt the baseline', async () => {
+    const fb = loadFirebaseModule();
+    const { storage } = await setupSignedInFirebase(fb, {
+      store: false,
+      extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, firestoreDoc(fb, {
+        items: [canonLink('cloud'), { id: 'x', type: 'mystery', name: 'Future' }],
+        engines: [], selectedEngine: 'google', clocks: [], gridColumns: 8,
+        updateTime: '2024-06-02T00:00:00.000000000Z',
+      })))],
+    });
+    const store = await bootRealStore(storage, { items: [canonLink('local')] });
+    const before = JSON.parse(JSON.stringify(storage._data));
+    const realSet = storage.storage.local.set;
+    storage.storage.local.set = async (values) => {
+      if ('lithium_data' in values) throw new Error('quota');
+      return realSet(values);
+    };
+
+    await expect(fb.syncFromCloud({ mode: 'forced' })).rejects.toMatchObject({ code: 'storage-unavailable' });
+
+    // Only the auth token refresh of the GET wrote anything.
+    const withoutAuth = ({ _fb_refresh: _token, ...rest }) => rest;
+    expect(withoutAuth(storage._data)).toEqual(withoutAuth(before));
+    expect(Object.keys(storage._data).filter((k) => k.startsWith('lithium_backup_'))).toEqual([]);
+    expect(globalThis.items).toEqual([canonLink('local')]);
+    expect(store.status().quarantined).toBe(false);
+    expect(fb._getCloudBaseline().lastCloudTs).toBe(Date.parse('2024-01-01T00:00:00Z'));
+  });
+
+  it('a lossy landing writes backup, quarantine record and data in one set', async () => {
+    const fb = loadFirebaseModule();
+    const { storage } = await setupSignedInFirebase(fb, {
+      store: false,
+      extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, firestoreDoc(fb, {
+        items: [canonLink('cloud'), { id: 'x', type: 'mystery', name: 'Future' }],
+        engines: [], selectedEngine: 'google', clocks: [], gridColumns: 8,
+        updateTime: '2024-06-02T00:00:00.000000000Z',
+      })))],
+    });
+    const store = await bootRealStore(storage);
+    const sets = [];
+    const realSet = storage.storage.local.set;
+    storage.storage.local.set = async (values) => { sets.push(Object.keys(values)); return realSet(values); };
+
+    await expect(fb.syncFromCloud({ mode: 'forced' })).resolves.toBe(true);
+
+    const landing = sets.find((keys) => keys.includes('lithium_data'));
+    expect(landing).toEqual(expect.arrayContaining(['lithium_data', 'lithium_quarantine']));
+    expect(landing.some((k) => k.startsWith('lithium_backup_'))).toBe(true);
+    expect(sets.filter((keys) => keys.includes('lithium_data'))).toHaveLength(1);
+    expect(globalThis.items).toEqual([canonLink('cloud')]);
+    expect(store.status().quarantined).toBe(true);
   });
 });

@@ -84,7 +84,7 @@ export function bootV2(initial = {}, { failures = {}, lockClient, waitTimeout, o
     return realAcquire(lock, opts);
   };
   const storage = hub ? { local: { ...area, onChanged: hub.localEvent }, onChanged: hub.event } : { local: area };
-  const store = loadStoreModule({ storage, lockClient: client, loader: 'v2' });
+  const store = loadStoreModule({ storage, lockClient: client });
   const events = [];
   store.subscribe((e) => events.push(e));
   return {

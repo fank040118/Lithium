@@ -7,15 +7,13 @@ import { installUiMocks } from './helpers/uiMocks.js';
 import { cleanupFbInitIntercepts, installFbInitEventTracking } from './helpers/fbInitIntercepts.js';
 import { setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute } from './helpers/setupSignedInFirebase.js';
 import { createInProcessLockClient } from './helpers/inProcessLockClient.js';
-
-const REAL_SET_TIMEOUT = globalThis.setTimeout;
-const REAL_CLEAR_TIMEOUT = globalThis.clearTimeout;
+import { seedStoreRecords } from './helpers/seedStoreRecords.js';
 
 // Stage 1 Task 5: firebase.js respects the store (spec §9 stage 1, §6.7, D11, D12, S-L6).
 //   - a read-only page never syncs: no startup pull, every queued task skips with storage-read-only;
 //   - a quarantined page pauses auto upload / auto pull ('quarantined'); a manual upload re-asks;
-//   - lossy cloud data is quarantined (cloud raw backed up first) instead of pruned and re-uploaded,
-//     never compares equal and never matches the in-flight snapshot.
+//   - lossy cloud data is quarantined (cloud raw backed up in the landing's one set, stage 2 Task 11)
+//     instead of pruned and re-uploaded, never compares equal and never matches the in-flight snapshot.
 
 const CLOUD_TIME = '2024-06-02T00:00:00.000000000Z';
 const link = (id, over = {}) => ({ id, type: 'link', name: id.toUpperCase(), url: `https://${id}.test`, icon: '', size: '1x1', ...over });
@@ -35,9 +33,11 @@ function firestoreDoc(fb, { items, engines = [], selectedEngine = 'google', cloc
   };
 }
 
-// A LithiumStore stand-in for the paths that only read status() / quarantine.get().
+// A LithiumStore stand-in for the paths that only read status() / quarantine.get(), over the
+// globals double setupSignedInFirebase installed (its snapshot / replace serve the landing).
 function stubStore({ readOnly = false, quarantined = false, record = null } = {}) {
   globalThis.LithiumStore = {
+    ...globalThis.LithiumStore,
     status: () => ({
       load: readOnly ? 'read-failed' : 'ok',
       readOnly,
@@ -46,7 +46,6 @@ function stubStore({ readOnly = false, quarantined = false, record = null } = {}
     }),
     quarantine: {
       get: () => record,
-      recordCloudLossy: vi.fn(async () => 'ok'),
       backupCloudRaw: vi.fn(async () => ({ status: 'ok', backupKey: 'lithium_backup_stub' })),
       resolve: vi.fn(async () => 'ok'),
     },
@@ -60,8 +59,8 @@ let cloudDoc;
 let counts;
 let writes; // keys of every storage.local.set, in order
 
-// Signed in, clean local state holding `localItems` (globals and startpage_* agree).
-async function boot({ localItems = [link('a')], patch } = {}) {
+// Signed in, clean local state holding `localItems` (globals and the seeded lithium_data agree).
+async function boot({ localItems = [link('a')], gridColumns = 8, patch } = {}) {
   fb = loadFirebaseModule();
   counts = { get: 0, patch: 0 };
   cloudDoc = null;
@@ -78,15 +77,11 @@ async function boot({ localItems = [link('a')], patch } = {}) {
       }),
     ],
   }));
-  Object.assign(storage._data, {
-    startpage_items: localItems,
-    startpage_engines: [],
-    startpage_selected_engine: 'google',
-    startpage_clocks: [],
-    startpage_grid_columns: 8,
-  });
+  Object.assign(storage._data, seedStoreRecords({
+    items: localItems, engines: [], selected_engine: 'google', clocks: [], grid_columns: gridColumns,
+  }));
   globalThis.items = localItems;
-  globalThis.mainGridColumns = 8;
+  globalThis.mainGridColumns = gridColumns;
   writes = [];
   const local = storage.storage.local;
   const origSet = local.set;
@@ -96,24 +91,34 @@ async function boot({ localItems = [link('a')], patch } = {}) {
   };
 }
 
-// The real store over the same chrome.storage, loaded (status ok, nothing quarantined). Its write
-// entry points hold the data lock (stage 2 Task 8); the lock double runs on real timers so a pull
-// awaited under vi's fake timers still gets its grant.
+// The real store over the same chrome.storage, loaded from the seeded record (status ok, nothing
+// quarantined), its snapshot mirrored onto the globals on every data event like app.js does. Its
+// write entry points hold the data lock; the in-process lock double runs on vi's fake timers, so a
+// call that takes the lock is driven with settled().
 async function realStore() {
-  const lockClient = createInProcessLockClient({ setTimeout: REAL_SET_TIMEOUT, clearTimeout: REAL_CLEAR_TIMEOUT });
-  const store = loadStoreModule({ storage: storage.storage, lockClient });
+  const store = loadStoreModule({ storage: storage.storage, lockClient: createInProcessLockClient() });
   await store.load();
+  store.subscribe((event) => {
+    if (event.type !== 'data') return;
+    const f = store.snapshot().fields;
+    globalThis.items = JSON.parse(JSON.stringify(f.items));
+    globalThis.selectedEngineId = f.selected_engine;
+    globalThis.mainGridColumns = f.grid_columns;
+  });
   writes.length = 0;
   return store;
 }
 
+// Advances the fake clock in 1 ms steps until `promise` settles (the lock grants take a macrotask).
+async function settled(promise) {
+  let done = false;
+  promise.then(() => { done = true; }, () => { done = true; });
+  for (let i = 0; i < 500 && !done; i += 1) await vi.advanceTimersByTimeAsync(1);
+  return promise;
+}
+
 beforeEach(() => {
   vi.useFakeTimers();
-  // app.js's items wrapper as on the page (stage 1 Task 4): firebase.js must not depend on it.
-  globalThis.sanitizeItemsShape = (list) => {
-    const r = globalThis.LithiumNormalize.normalize({ items: list }, 'local');
-    return { items: r.fields.items, changed: r.changed };
-  };
   vi.spyOn(console, 'warn').mockImplementation(() => {});
 });
 
@@ -124,7 +129,7 @@ afterEach(() => {
   unloadStoreModule();
   cleanupFbInitIntercepts();
   for (const name of ['fetch', 'items', 'customEngines', 'selectedEngineId', 'clocks', 'mainGridColumns',
-    'applyWallpaper', 'applyMainGridColumns', 'render', 'getSelectedEngine', 'sanitizeItemsShape',
+    'applyWallpaper', 'applyMainGridColumns', 'render', 'getSelectedEngine',
     'onSyncConflict', 'showQuarantinePrompt', 't', 'showToast', '_updateSyncUI', '_pullAfterSignIn',
     '_showDeleteAccountConfirm', 'LithiumStore']) {
     delete globalThis[name];
@@ -148,7 +153,7 @@ describe('read-only page (D11, S-L6)', () => {
     expect(counts).toEqual({ get: 0, patch: 0 });
     expect(fb.fbGetSyncConflict()).toBeNull();
     expect(writes).toEqual([]);
-    expect(storage._data.startpage_items).toEqual([]);
+    expect(storage._data.lithium_data.fields.items).toEqual([]);
     expect(globalThis.items).toEqual([]);
   });
 
@@ -279,7 +284,7 @@ describe('lossy cloud data (D12, §6.7)', () => {
     const cloudItems = [link('a'), link('b'), mystery()];
     cloudDoc = firestoreDoc(fb, { items: cloudItems });
 
-    const pull = await fb._runPullTask({ mode: 'forced' });
+    const pull = await settled(fb._runPullTask({ mode: 'forced' }));
 
     expect(pull).toEqual({ applied: true, outcome: 'applied' });
     const q = store.quarantine.get();
@@ -287,14 +292,13 @@ describe('lossy cloud data (D12, §6.7)', () => {
     expect(store.status().quarantined).toBe(true);
     // The cloud raw (with the entry that could not be represented) is backed up.
     expect(storage._data[q.backupKey].items).toEqual(cloudItems);
-    // The backup is on disk before any landing write.
-    const backupAt = writes.findIndex((keys) => keys.includes(q.backupKey));
-    const landingAt = writes.findIndex((keys) => keys.includes('startpage_items'));
-    expect(backupAt).toBeGreaterThanOrEqual(0);
-    expect(landingAt).toBeGreaterThan(backupAt);
+    // Backup, quarantine record and landing in ONE set (addendum A row 1).
+    const landing = writes.filter((keys) => keys.includes('lithium_data'));
+    expect(landing).toHaveLength(1);
+    expect(landing[0]).toEqual(expect.arrayContaining([q.backupKey, 'lithium_quarantine', 'lithium_data']));
     // The usable part lands.
     expect(globalThis.items).toEqual(normItems([link('a'), link('b')]));
-    expect(storage._data.startpage_items).toEqual(normItems([link('a'), link('b')]));
+    expect(storage._data.lithium_data.fields.items).toEqual(normItems([link('a'), link('b')]));
     // Not re-uploaded: clean, and no upload fires.
     expect(fb._isDirty()).toBe(false);
     await vi.advanceTimersByTimeAsync(5000);
@@ -306,11 +310,11 @@ describe('lossy cloud data (D12, §6.7)', () => {
     const store = await realStore();
     cloudDoc = firestoreDoc(fb, { items: { not: 'an array' } });
 
-    const pull = await fb._runPullTask({ mode: 'forced' });
+    const pull = await settled(fb._runPullTask({ mode: 'forced' }));
 
     expect(pull).toEqual({ applied: true, outcome: 'applied' });
     expect(globalThis.items).toEqual([link('a')]);
-    expect(storage._data.startpage_items).toEqual([link('a')]);
+    expect(storage._data.lithium_data.fields.items).toEqual([link('a')]);
     expect(store.quarantine.get()).toMatchObject({ origin: 'cloud', droppedCount: 1, consent: null });
     expect(fb._isDirty()).toBe(false);
     await vi.advanceTimersByTimeAsync(5000);
@@ -355,8 +359,8 @@ describe('lossy cloud data (D12, §6.7)', () => {
     expect(fb.fbGetSyncConflict()).toMatchObject({ cloudLossy: true, cloudState: 'doc' });
     expect(hook).toHaveBeenCalledWith(expect.objectContaining({ cloudLossy: true }));
     expect(globalThis.items).toEqual([link('a')]);
-    expect(writes.some((keys) => keys.includes('startpage_items'))).toBe(false);
-    expect(store.quarantine.recordCloudLossy).not.toHaveBeenCalled();
+    expect(writes.some((keys) => keys.includes('lithium_data') || keys.includes('lithium_quarantine'))).toBe(false);
+    expect(store.calls.replace).toHaveLength(0);
   });
 
   it('an ordinary conflict is not flagged cloudLossy', async () => {
@@ -370,20 +374,30 @@ describe('lossy cloud data (D12, §6.7)', () => {
     expect(fb.fbGetSyncConflict()).toMatchObject({ cloudLossy: false });
   });
 
+  // The backup and the landing are one set (stage 2 Task 11): it failing writes neither, and the
+  // page, a mirror of the store, keeps showing what is stored (no memory to put back, review m8).
   it('a failed cloud backup lands nothing', async () => {
     await boot({ localItems: [link('a')] });
-    const store = stubStore();
-    store.quarantine.recordCloudLossy = vi.fn(async () => 'write-failed');
-    const localItems = globalThis.items;
+    const store = await realStore();
+    const local = storage.storage.local;
+    const realSet = local.set;
+    local.set = async (obj) => {
+      if ('lithium_data' in obj) {
+        writes.push(Object.keys(obj));
+        throw new Error('quota');
+      }
+      return realSet(obj);
+    };
     cloudDoc = firestoreDoc(fb, { items: [link('a'), link('b'), mystery()], gridColumns: 10, selectedEngine: 'bing' });
     writes.length = 0;
 
-    await expect(fb._runPullTask({ mode: 'forced' })).rejects.toMatchObject({ code: 'storage-unavailable' });
+    await expect(settled(fb._runPullTask({ mode: 'forced' }))).rejects.toMatchObject({ code: 'storage-unavailable' });
 
-    expect(writes.some((keys) => keys.includes('startpage_items'))).toBe(false);
-    expect(storage._data.startpage_items).toEqual([link('a')]);
-    // Memory is put back too, so a later edit cannot persist the unbacked landing (review M-1).
-    expect(globalThis.items).toBe(localItems);
+    expect(storage._data.lithium_data.fields.items).toEqual([link('a')]);
+    expect(Object.keys(storage._data).some((k) => k.startsWith('lithium_backup_'))).toBe(false);
+    expect(storage._data).not.toHaveProperty('lithium_quarantine');
+    expect(store.status().quarantined).toBe(false);
+    expect(globalThis.items).toEqual([link('a')]);
     expect(globalThis.mainGridColumns).toBe(8);
     expect(globalThis.selectedEngineId).toBe('google');
     expect(fb._isDirty()).toBe(false);
@@ -401,7 +415,7 @@ describe('lossy cloud data (D12, §6.7)', () => {
     let backupAtHook = null;
     globalThis.onSyncConflict = (info) => { backupAtHook = storage._data[info.cloudBackupKey]; };
 
-    expect(await fb._runPullTask({ mode: 'forced' })).toEqual({ applied: false, outcome: 'conflict' });
+    expect(await settled(fb._runPullTask({ mode: 'forced' }))).toEqual({ applied: false, outcome: 'conflict' });
 
     const pending = fb.fbGetSyncConflict();
     expect(pending).toMatchObject({ cloudLossy: true });
@@ -411,17 +425,17 @@ describe('lossy cloud data (D12, §6.7)', () => {
     // Only the backup among the data writes: no landing, no quarantine record.
     const isBackup = (keys) => keys.some((k) => k.startsWith('lithium_backup_'));
     expect(writes.filter(isBackup)).toEqual([[pending.cloudBackupKey]]);
-    expect(writes.some((keys) => keys.some((k) => k.startsWith('startpage_') || k === 'lithium_quarantine'))).toBe(false);
+    expect(writes.some((keys) => keys.some((k) => k === 'lithium_data' || k === 'lithium_quarantine'))).toBe(false);
     expect(store.status().quarantined).toBe(false);
     expect(globalThis.items).toEqual([link('a')]);
 
     // Another pull of the same cloud version keeps that backup instead of writing a new one.
-    await fb._runPullTask();
+    await settled(fb._runPullTask());
     expect(fb.fbGetSyncConflict().cloudBackupKey).toBe(pending.cloudBackupKey);
     expect(writes.filter(isBackup)).toEqual([[pending.cloudBackupKey]]);
 
     // Choose-local may now upload over it: the raw is on disk.
-    expect(await fb.fbResolveSyncConflict('local')).toEqual({ ok: true });
+    expect(await settled(fb.fbResolveSyncConflict('local'))).toEqual({ ok: true });
     expect(counts.patch).toBe(1);
     expect(fb.fbGetSyncConflict()).toBeNull();
   });
@@ -457,19 +471,18 @@ describe('lossy cloud data (D12, §6.7)', () => {
     const cloudItems = [link('c'), mystery()];
     cloudDoc = firestoreDoc(fb, { items: cloudItems });
     await fb.markLocalCloudDataChanged();
-    await fb._runPullTask({ mode: 'forced' });
+    await settled(fb._runPullTask({ mode: 'forced' }));
     expect(fb.fbGetSyncConflict()).toMatchObject({ cloudLossy: true });
     writes.length = 0;
 
-    expect(await fb.fbResolveSyncConflict('cloud')).toEqual({ ok: true });
+    expect(await settled(fb.fbResolveSyncConflict('cloud'))).toEqual({ ok: true });
 
     const q = store.quarantine.get();
     expect(q).toMatchObject({ origin: 'cloud', droppedCount: 1, consent: null });
     expect(storage._data[q.backupKey].items).toEqual(cloudItems);
-    const backupAt = writes.findIndex((keys) => keys.includes(q.backupKey));
-    const landingAt = writes.findIndex((keys) => keys.includes('startpage_items'));
-    expect(backupAt).toBeGreaterThanOrEqual(0);
-    expect(landingAt).toBeGreaterThan(backupAt);
+    const landing = writes.filter((keys) => keys.includes('lithium_data'));
+    expect(landing).toHaveLength(1);
+    expect(landing[0]).toEqual(expect.arrayContaining([q.backupKey, 'lithium_quarantine', 'lithium_data']));
     expect(globalThis.items).toEqual(normItems([link('c')]));
     expect(fb.fbGetSyncConflict()).toBeNull();
     expect(fb._isDirty()).toBe(false);
@@ -499,18 +512,16 @@ describe('cloud grid_columns as a numeric string (review m1)', () => {
   });
 
   it('a dirty local grid change over a differing cloud string is a conflict, not overwritten', async () => {
-    await boot({ localItems: [link('a')] });
+    await boot({ localItems: [link('a')], gridColumns: 10 });
     await realStore();
-    globalThis.mainGridColumns = 10;
-    storage._data.startpage_grid_columns = 10;
     await fb.markLocalCloudDataChanged();
     cloudDoc = gridDoc('9');
 
-    const pull = await fb._runPullTask({ mode: 'forced' });
+    const pull = await settled(fb._runPullTask({ mode: 'forced' }));
 
     expect(pull).toEqual({ applied: false, outcome: 'conflict' });
     expect(globalThis.mainGridColumns).toBe(10);
-    expect(storage._data.startpage_grid_columns).toBe(10);
+    expect(storage._data.lithium_data.fields.grid_columns).toBe(10);
     expect(fb._isDirty()).toBe(true);
   });
 
@@ -519,10 +530,10 @@ describe('cloud grid_columns as a numeric string (review m1)', () => {
     await realStore();
     cloudDoc = gridDoc('9');
 
-    const pull = await fb._runPullTask({ mode: 'forced' });
+    const pull = await settled(fb._runPullTask({ mode: 'forced' }));
 
     expect(pull).toEqual({ applied: true, outcome: 'applied' });
     expect(globalThis.mainGridColumns).toBe(9);
-    expect(storage._data.startpage_grid_columns).toBe(9);
+    expect(storage._data.lithium_data.fields.grid_columns).toBe(9);
   });
 });

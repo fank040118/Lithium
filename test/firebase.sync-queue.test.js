@@ -449,14 +449,15 @@ describe('serial sync queue', () => {
     });
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes });
 
-    // Park the landing inside its first storage write, and log when its last
-    // bookkeeping write (the baseline uid) completes.
+    // Park the landing in its first bookkeeping write after the data write (an
+    // upload cannot interleave with the data write itself: both hold the data
+    // lock), and log when its last bookkeeping write (the baseline uid) completes.
     const realSet = storage.storage.local.set;
     const reached = deferred();
     const gate = deferred();
     let held = false;
     storage.storage.local.set = async (values) => {
-      if (!held && 'startpage_items' in values) {
+      if (!held && '_fb_cloud_update_time' in values) {
         held = true;
         reached.resolve();
         await gate.promise;

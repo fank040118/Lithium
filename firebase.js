@@ -906,15 +906,6 @@ function _cloudRawOf(cloudSnap) {
   return raw;
 }
 
-// §6.7 cloud-lossy row, landing: backs up the cloud raw (and quarantines)
-// before any landing write. Resolves true when the backup is on disk (or there
-// is no store to hold one, see _storeStatus).
-async function _backupLossyCloud(cloudSnap, droppedCount) {
-  const quarantine = globalThis.LithiumStore?.quarantine;
-  if (!quarantine || typeof quarantine.recordCloudLossy !== 'function') return true;
-  return (await quarantine.recordCloudLossy({ droppedCount, raw: _cloudRawOf(cloudSnap) })) === 'ok';
-}
-
 // §6.7 cloud-lossy row, conflict: the lossy cloud is not landed but is still
 // backed up, so choose-local never overwrites entries this version cannot read
 // without a copy on disk. A pending conflict on the same cloud version keeps
@@ -1191,9 +1182,12 @@ async function fbResolveSyncConflict(choice) {
       run: (ctx) => _resolveLocalTask(ctx, captured).catch(_markSyncErrorAndThrow),
     });
   } else {
+    // D10: the landing replaces the local state the user saw when choosing,
+    // not a later edit (that one makes the landing local-changed).
+    const expectedLocal = globalThis.LithiumStore.snapshot();
     task = _enqueueSync({
       kind: 'resolve-cloud', auto: false,
-      run: (ctx) => _resolveCloudTask(ctx).catch(_markSyncErrorAndThrow),
+      run: (ctx) => _resolveCloudTask(ctx, expectedLocal).catch(_markSyncErrorAndThrow),
     });
   }
 
@@ -1262,11 +1256,11 @@ function _resolveLocalAfterPull(pull) {
 // this same hold.
 // Resolves { resolved: true, code? } | { resolved: false, reason }; a failed
 // GET or import rejects.
-async function _resolveCloudTask(ctx) {
+async function _resolveCloudTask(ctx, expectedLocal = null) {
   _syncState = 'downloading';
   _lastSyncError = null;
   _updateSyncUI();
-  const pull = await _pullCore(ctx, { mode: 'resolve-cloud', trigger: 'resolve-cloud' });
+  const pull = await _pullCore(ctx, { mode: 'resolve-cloud', trigger: 'resolve-cloud', expectedLocal });
   if (pull.outcome === 'cloud-empty') return _resolveCloudImport(ctx);
   if (!pull.applied) return { resolved: false, reason: pull.outcome };
   return { resolved: true };
@@ -1774,7 +1768,14 @@ function syncToCloud(options = {}) {
 // reuseStorageRead: an internal pull of an upload task, which has just done
 // the full §8 re-read (ctx.storageRead); a standalone pull re-reads storage
 // after its GET instead.
-async function _pullCore(ctx, { mode, trigger, compareWhenClean = false, reuseStorageRead = false }) {
+// expectedLocal: choose-cloud's store snapshot captured at click time (D10);
+// otherwise the pull takes the current one. relanded: this is the one re-pull
+// after a local-changed landing (_afterLocalChanged).
+// The landing goes through LithiumStore.replace (stage 2 Task 11), so a store
+// is required; the page re-renders from the store's data event.
+async function _pullCore(ctx, {
+  mode, trigger, compareWhenClean = false, reuseStorageRead = false, expectedLocal = null, relanded = false,
+}) {
   const sessionChanged = () => {
     _syncState = 'idle';
     _updateSyncUI();
@@ -1894,37 +1895,52 @@ async function _pullCore(ctx, { mode, trigger, compareWhenClean = false, reuseSt
   const f = doc.fields;
   const cloudSnap = _cloudSnapshotFromFields(f);
   const cloudNorm = _normalizeCloudSnapshot(cloudSnap);
+  // Captured before any await below: the sync view written with the landing
+  // names the account this pull ran for.
+  const uid = _uid;
+  const syncedView = (view) => ({ ...view, baseline: { kind: 'known', raw: cloudBaseline.raw }, baseUid: uid });
+
+  // Records (or updates) the pending conflict for this cloud document and
+  // pauses automatic uploads until the user resolves it. §6.7: a lossy cloud is
+  // backed up before the conflict is recorded and shown; a failed backup still
+  // records the conflict (nothing was written locally) and choose-local then
+  // refuses to upload over it.
+  const recordDifferent = async () => {
+    let cloudBackupKey = null;
+    if (cloudNorm.lossy) {
+      cloudBackupKey = await _backupLossyCloudRaw(cloudSnap, cloudUpdateTime);
+      if (!ctx.alive()) return sessionChanged();
+    }
+    _recordConflict(ctx, {
+      cloudCounts: _countSyncItems(cloudSnap.items),
+      cloudUpdateTime: cloudTsMs,
+      cloudRaw: cloudUpdateTime,
+      cloudState: 'doc',
+      cloudLossy: cloudNorm.lossy,
+      cloudBackupKey,
+      trigger,
+    });
+    return { applied: false, outcome: 'conflict' };
+  };
+
+  // The local state this pull judges and lands over (review I2, D10): its cid
+  // is the landing's expectedCid, and the fields the cloud has no opinion on
+  // keep its values. Taken in the same synchronous block as the dirty /
+  // compare decision below and the landing's rev capture. Choose-cloud passes
+  // the snapshot captured when the user clicked (expectedLocal).
+  const store = globalThis.LithiumStore;
+  const local = expectedLocal || store.snapshot();
+  if (local.fields === null) return _landingNotWritten('read-only', sessionChanged);
 
   // Conflict detection: when the local state is dirty (or compareWhenClean is
   // set, or a conflict is pending) and differs from the cloud snapshot, do not
-  // silently pick a winner — record (or update) the conflict and pause
-  // automatic uploads until the user resolves it. A pending conflict is
-  // compared even over a clean local state: only choose-cloud may land a
-  // different cloud. resolve-cloud skips detection entirely (it applies the
-  // cloud side by explicit user choice).
+  // silently pick a winner. A pending conflict is compared even over a clean
+  // local state: only choose-cloud may land a different cloud. resolve-cloud
+  // skips detection entirely (it applies the cloud side by explicit user choice).
   let skippedFields = [];
   if (mode !== 'resolve-cloud' && (pendingRules || _isDirty() || compareWhenClean)) {
-    const { equal, skippedFields: skipped } = _compareSnapshots(_buildSyncSnapshot(), cloudSnap);
-    if (!equal) {
-      // §6.7: back up a lossy cloud before the conflict is recorded and shown.
-      // A failed backup still records the conflict (nothing was written
-      // locally); choose-local then refuses to upload over it.
-      let cloudBackupKey = null;
-      if (cloudNorm.lossy) {
-        cloudBackupKey = await _backupLossyCloudRaw(cloudSnap, cloudUpdateTime);
-        if (!ctx.alive()) return sessionChanged();
-      }
-      _recordConflict(ctx, {
-        cloudCounts: _countSyncItems(cloudSnap.items),
-        cloudUpdateTime: cloudTsMs,
-        cloudRaw: cloudUpdateTime,
-        cloudState: 'doc',
-        cloudLossy: cloudNorm.lossy,
-        cloudBackupKey,
-        trigger,
-      });
-      return { applied: false, outcome: 'conflict' };
-    }
+    const { equal, skippedFields: skipped } = _compareSnapshots(local.fields, cloudSnap);
+    if (!equal) return recordDifferent();
     // Same content: land it as usual, which clears the pending conflict and
     // closes the dialog with the revAtApply rule below (spec §6.5).
     skippedFields = skipped;
@@ -1939,54 +1955,44 @@ async function _pullCore(ctx, { mode, trigger, compareWhenClean = false, reuseSt
   // and keeps the local value. An empty clocks array is a real cloud state
   // (every clock was deleted on another device), so it lands as-is.
   const landed = cloudNorm.fields;
-  const previous = { items, customEngines, selectedEngineId, clocks, mainGridColumns };
-  if (landed.items !== undefined) items = landed.items;
-  if (landed.engines !== undefined) customEngines = landed.engines;
-  if (landed.selected_engine !== undefined) selectedEngineId = landed.selected_engine;
-  if (landed.clocks !== undefined) clocks = landed.clocks;
-  if (landed.grid_columns !== undefined) mainGridColumns = landed.grid_columns;
+  const fields = {};
+  for (const name of LithiumNormalize.SYNC_FIELDS) {
+    fields[name] = landed[name] !== undefined ? landed[name] : local.fields[name];
+  }
   // A lossless reshape (repaired shape, clamped columns, ...) is re-uploaded so
-  // other devices converge on the canonical form. A lossy result is not: it is
-  // never uploaded before the user consents (D12, §6.7).
-  let shouldResyncCloud = cloudNorm.changed && !cloudNorm.lossy;
-  // Capture the edit rev in the same synchronous block as the in-memory
-  // assignment above: an edit made during the awaits below is newer than the
-  // applied snapshot and must stay dirty (spec §6.5).
+  // other devices converge on the canonical form; so is a local value kept for
+  // a field the cloud skipped (I8). A lossy result is not: it is never uploaded
+  // before the user consents (D12, §6.7). The landed record is then a dirty
+  // descendant of the cloud version (syntheticCloud, D5a).
+  const shouldResyncCloud = (cloudNorm.changed && !cloudNorm.lossy) || skippedFields.length > 0;
+  // Captured in the same synchronous block as `local`: an edit made during the
+  // awaits below is newer than the landed snapshot and must stay dirty (§6.5).
   const revAtApply = _editRev;
 
-  // §6.7 cloud-lossy row: the cloud raw is backed up (and quarantined) before
-  // any landing write, so nothing dropped here is lost. Without that backup
-  // nothing is written; the baseline is not adopted either, so a later upload
-  // fails its precondition and re-pulls.
-  if (cloudNorm.lossy) {
-    const backedUp = await _backupLossyCloud(cloudSnap, cloudNorm.droppedCount);
-    if (!ctx.alive()) return sessionChanged();
-    if (!backedUp) {
-      // Put the previous state back so a later edit cannot persist the
-      // unbacked landing. An edit made during the backup await was made on top
-      // of the landed state; that memory is kept (the baseline is not adopted,
-      // so its upload fails the precondition and re-pulls into a conflict).
-      if (_editRev === revAtApply) {
-        ({ items, customEngines, selectedEngineId, clocks, mainGridColumns } = previous);
-      }
-      throw new CloudSyncError('storage-unavailable', 0, new Error('Failed to back up lossy cloud data'));
-    }
-  }
-
-  const s = _fbStore();
-  if (s) {
-    await s.set({
-      startpage_items: items,
-      startpage_engines: customEngines,
-      startpage_selected_engine: selectedEngineId,
-      startpage_clocks: clocks,
-      startpage_grid_columns: mainGridColumns,
+  // The landing (D10, spec §17 row 23): lithium_data, the sync view and, for a
+  // lossy cloud, its backup and quarantine record in ONE set, only while the
+  // stored cid is still the one judged above. The page re-renders from the
+  // store's data event.
+  const result = await store.replace(fields, {
+    expectedCid: local.cid,
+    sync: syncedView,
+    syntheticCloud: shouldResyncCloud,
+    quarantine: cloudNorm.lossy ? { droppedCount: cloudNorm.droppedCount, raw: _cloudRawOf(cloudSnap) } : null,
+  });
+  if (!ctx.alive()) return sessionChanged();
+  if (result.status === 'local-changed') {
+    return _afterLocalChanged(ctx, {
+      store, cloudSnap, cloudBaseline, cloudTsMs, syncedView, recordDifferent, sessionChanged,
+      repull: () => (relanded
+        ? null
+        : _pullCore(ctx, { mode, trigger, compareWhenClean, relanded: true })),
     });
-    if (!ctx.alive()) return sessionChanged();
   }
+  if (result.status !== 'ok') return _landingNotWritten(result.status, sessionChanged);
 
-  // The applied cloud snapshot is now the synced baseline. Only edits up to
-  // revAtApply are covered by it; later edits keep the local state dirty.
+  // Transitional (stage 2 Task 11; Tasks 13/14 remove it): the legacy rev
+  // bookkeeping. The baseline keys it writes are the ones replace() just wrote
+  // through the sync view; _syncedRev covers only edits up to revAtApply.
   if (!(await _adoptCloudVersion(ctx, cloudBaseline, { syncedRev: revAtApply }))) {
     return sessionChanged();
   }
@@ -1995,22 +2001,12 @@ async function _pullCore(ctx, { mode, trigger, compareWhenClean = false, reuseSt
   // unknown outcome no longer describes anything to recognise.
   _inflightUpload = null;
 
-  applyWallpaper();
-  applyMainGridColumns();
-  render();
-  document.getElementById('engine-name').textContent = getSelectedEngine().name;
   _syncState = 'idle';
   _updateSyncUI(cloudTsMs);
-  // A cloud snapshot that skipped a field (the cloud has no opinion on it)
-  // left the local value in place; re-upload it so other devices converge on
-  // the local value (I8). Reuse the resync mechanism so a normalization
-  // triggered resync is not double-counted. (Never with a lossy cloud: it
-  // never compares equal, so skippedFields stays empty.)
-  if (skippedFields.length > 0) shouldResyncCloud = true;
   if (shouldResyncCloud) {
-    // Cloud data was normalized on apply; bump the edit rev (from revAtApply)
-    // so the canonical form is re-uploaded for other devices. An edit made
-    // during landing already makes the state dirty, so no extra bump.
+    // Bump the edit rev (from revAtApply) so the canonical form is re-uploaded
+    // for other devices. An edit made during landing already makes the state
+    // dirty, so no extra bump.
     if (_editRev === revAtApply) _editRev = revAtApply + 1;
     await _saveRevState();
     if (!ctx.alive()) return sessionChanged();
@@ -2020,6 +2016,13 @@ async function _pullCore(ctx, { mode, trigger, compareWhenClean = false, reuseSt
     // suppressed (e.g. a conflict was still pending), so re-queue the upload.
     scheduleSyncToCloud();
   }
+  _afterCloudDataChanged();
+  return { applied: true, outcome: 'applied' };
+}
+
+// Caches keyed by the synced items follow a landing (the page's mirror was
+// updated by the store's data event before replace() resolved).
+function _afterCloudDataChanged() {
   if (typeof globalThis.scheduleIconCacheRefresh === 'function') {
     globalThis.scheduleIconCacheRefresh();
   }
@@ -2029,7 +2032,74 @@ async function _pullCore(ctx, { mode, trigger, compareWhenClean = false, reuseSt
   if (typeof globalThis.fetchWeatherForAllCities === 'function') {
     globalThis.fetchWeatherForAllCities();
   }
-  return { applied: true, outcome: 'applied' };
+}
+
+// A landing write that did not happen (addendum A row 1): nothing was written
+// and the baseline is not adopted. Read-only pages end quietly; every other
+// failure (write-failed, lock-timeout, lock-lost, aborted) ends as
+// storage-unavailable. write-unknown too: the next pull re-judges by cid.
+function _landingNotWritten(status, sessionChanged) {
+  if (status === 'session-changed') return sessionChanged();
+  _syncState = 'idle';
+  _updateSyncUI();
+  if (status === 'read-only' || status === 'lock-unavailable') {
+    return { applied: false, outcome: 'storage-read-only' };
+  }
+  throw new CloudSyncError('storage-unavailable', 0, new Error(`Cloud landing not written: ${status}`));
+}
+
+// Another page changed lithium_data between this pull's snapshot and its
+// landing (replace -> local-changed, D10). Re-judged on the snapshot now on
+// display (review #2 m8, #3 m6):
+//  - the same content as the cloud: only the baseline is adopted (two pages
+//    landing the same cloud content raise no conflict);
+//  - a clean local state: pull again in this task, at most once (`repull`
+//    returns null the second time, and the task then skips as local-changed);
+//  - dirty and different: a conflict (the other page's edit survives).
+// Clean (ruling R-T11c) is the legacy _isDirty() until Task 13; since this
+// page's rev counters cannot see another page's edit, the record on display
+// must also be the one the sync view marks as synced (syncedCid).
+async function _afterLocalChanged(ctx, {
+  store, cloudSnap, cloudBaseline, cloudTsMs, syncedView, recordDifferent, sessionChanged, repull,
+}) {
+  // The page may not have heard of the other page's write yet: re-read it first.
+  await store.refresh();
+  let syncedCid = null;
+  try {
+    syncedCid = (await store.readSyncView()).view.syncedCid;
+  } catch { /* unknown: judged dirty */ }
+  if (!ctx.alive()) return sessionChanged();
+  const now = store.snapshot();
+  const revNow = _editRev;
+  if (now.fields === null) return _landingNotWritten('read-only', sessionChanged);
+  const { equal, skippedFields } = _compareSnapshots(now.fields, cloudSnap);
+  if (equal) {
+    const exact = skippedFields.length === 0;
+    const u = await store.updateSync((view) => ({ ...syncedView(view), ...(exact ? { syncedCid: now.cid } : {}) }));
+    if (!ctx.alive()) return sessionChanged();
+    if (u.status !== 'ok') return _landingNotWritten(u.status, sessionChanged);
+    // Transitional legacy bookkeeping, as for a landing (Tasks 13/14 remove it).
+    if (!(await _adoptCloudVersion(ctx, cloudBaseline, { syncedRev: revNow }))) return sessionChanged();
+    if (!exact) {
+      // Local values for fields the cloud skipped are re-uploaded (I8), as after a landing.
+      if (_editRev === revNow) _editRev = revNow + 1;
+      await _saveRevState();
+      if (!ctx.alive()) return sessionChanged();
+    }
+    _clearConflictPending();
+    _inflightUpload = null;
+    _syncState = 'idle';
+    _updateSyncUI(cloudTsMs);
+    if (_isDirty()) scheduleSyncToCloud();
+    return { applied: true, outcome: 'adopted' };
+  }
+  const clean = !_isDirty() && syncedCid !== null && syncedCid === now.cid;
+  if (!clean) return recordDifferent();
+  const again = repull();
+  if (again) return again;
+  _syncState = 'idle';
+  _updateSyncUI();
+  return { applied: false, outcome: 'local-changed' };
 }
 
 // Returns true if cloud data was found and applied.

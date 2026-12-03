@@ -204,7 +204,9 @@ describe('pulls while a conflict is pending (§7.3)', () => {
     const realSet = storage.storage.local.set;
     let edited = false;
     storage.storage.local.set = async (obj) => {
-      if (!edited && 'startpage_items' in obj) {
+      // The landing's bookkeeping after its data write (an edit cannot interleave with the
+      // data write itself since stage 2 Task 11: both hold the data lock).
+      if (!edited && '_fb_cloud_update_time' in obj) {
         edited = true;
         await fb.markLocalCloudDataChanged();
       }
@@ -507,6 +509,7 @@ describe('choose-cloud as an executor task', () => {
     const { net } = await setupConflict(fb);
     net.get = get404;
     globalThis.LithiumStore = {
+      ...globalThis.LithiumStore,
       status: () => ({ load: 'ok', readOnly: false, readOnlyReason: null, quarantined: true }),
     };
 
@@ -524,6 +527,7 @@ describe('choose-cloud as an executor task', () => {
     const fb = loadFirebaseModule();
     const { net } = await setupConflict(fb);
     globalThis.LithiumStore = {
+      ...globalThis.LithiumStore,
       status: () => ({ load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false }),
     };
     globalThis.markStorageLoadRecovered = vi.fn();

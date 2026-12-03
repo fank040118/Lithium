@@ -5,6 +5,18 @@ import { fileURLToPath } from 'node:url';
 import { loadAppModule } from './helpers/loadAppModule.js';
 import { installAppDomFixture } from './helpers/appDomFixture.js';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
+import { seedStoreRecords } from './helpers/seedStoreRecords.js';
+
+// Stage 2 Task 11: the write entries commit through the store and the page follows the store's
+// data event (D9). bootApp() seeds a lithium_data record, loads, and subscribes the page like init().
+async function bootApp(fields = {}) {
+  const cs = createMockChromeStorage(seedStoreRecords(fields));
+  globalThis.chrome = { storage: { local: cs.storage.local } };
+  const loaded = loadAppModule();
+  await loaded.loadAll();
+  globalThis.LithiumStore.subscribe(loaded.handleStoreEvent);
+  return { cs, app: loaded, stored: () => cs._data.lithium_data.fields };
+}
 
 // Batch 3, Task 2: engine dropdown + wallpaper apply + toast/signin notice —
 // 9 functions layered on top of Task 1's fixture/setup. Functions that write
@@ -34,7 +46,10 @@ describe('app.js render/dom-light layer', () => {
     app = loadAppModule();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    // Entries that commit fire-and-forget (the item entries' saveItems) take a few macrotasks
+    // under the data lock (stage 2 Task 11); let them land before this test's storage and DOM go.
+    await new Promise((resolve) => { setTimeout(resolve, 20); });
     document.body.innerHTML = '';
     delete globalThis.t;
     delete globalThis.chrome;
@@ -368,73 +383,70 @@ describe('app.js render/dom-light layer', () => {
   });
 
   describe('selectEngine', () => {
-    let cs;
+    let booted;
 
     beforeEach(async () => {
-      cs = createMockChromeStorage({});
-      globalThis.chrome = { storage: { local: cs.storage.local } };
-      app = loadAppModule(); // re-load AFTER mock is attached (Global Constraint 7)
-      await app.loadAll(); // the store accepts writes only after a load (stage 1 Task 4)
+      booted = await bootApp();
+      app = booted.app;
     });
 
     afterEach(() => {
       delete globalThis.chrome;
     });
 
-    it('sets #engine-name to the matched engine name, persists via saveEngines, and hides the dropdown', () => {
+    it('commits the selection, hides the dropdown, and #engine-name follows the store', async () => {
       const dd = document.getElementById('engine-dropdown');
       dd.classList.remove('hidden'); // simulate an already-open dropdown, to observe hideEngineDropdown's effect
 
-      app.selectEngine('bing');
+      const pending = app.selectEngine('bing');
+      expect(dd.classList.contains('hidden')).toBe(true);
+      expect((await pending).status).toBe('ok');
 
       expect(document.getElementById('engine-name').textContent).toBe('Bing');
-      expect(cs._data.startpage_selected_engine).toBe('bing');
-      expect(dd.classList.contains('hidden')).toBe(true);
+      expect(booted.stored().selected_engine).toBe('bing');
     });
 
-    it('falls back to "Google" for an id that matches no known engine', () => {
-      app.selectEngine('does-not-exist');
+    it('an id that matches no known engine (deleted on another page) is not saved and says so', async () => {
+      const toastSpy = vi.spyOn(globalThis, 'showToast').mockImplementation(() => {});
+
+      expect(await app.selectEngine('does-not-exist')).toMatchObject({ status: 'aborted', reason: 'target-missing' });
 
       expect(document.getElementById('engine-name').textContent).toBe('Google');
-      expect(cs._data.startpage_selected_engine).toBe('does-not-exist');
+      expect(booted.stored().selected_engine).toBe('google');
+      expect(toastSpy).toHaveBeenCalledWith(globalThis.t('store.toast.targetMissing'), 'error');
     });
   });
 
   describe('deleteEngine', () => {
-    it('removes the engine from customEngines, persists via saveEngines, and re-renders the list without its delete button', async () => {
-      const cs = createMockChromeStorage({
-        startpage_engines: [
+    it('commits the removal and re-renders the open list without its delete button', async () => {
+      const { app: localApp, stored } = await bootApp({
+        engines: [
           { id: 'x', name: 'X', url: 'https://x.example/?q=%s' },
           { id: 'y', name: 'Y', url: 'https://y.example/?q=%s' },
         ],
-        startpage_selected_engine: 'y',
+        selected_engine: 'y',
       });
-      globalThis.chrome = { storage: { local: cs.storage.local } };
-      const localApp = loadAppModule();
-      await localApp.loadAll();
+      document.getElementById('engine-dropdown').classList.remove('hidden'); // the list is open
 
-      localApp.deleteEngine('x');
+      await localApp.deleteEngine('x');
 
-      expect(cs._data.startpage_engines).toEqual([{ id: 'y', name: 'Y', url: 'https://y.example/?q=%s' }]);
+      expect(stored().engines).toEqual([{ id: 'y', name: 'Y', url: 'https://y.example/?q=%s' }]);
       const list = document.getElementById('engine-list');
       expect(list.querySelector('[data-engine-id="x"]')).toBeNull();
       expect(list.querySelector('[data-action="delete-engine"][data-engine-id="y"]')).not.toBeNull();
     });
 
     it('falls back the selection to the first engine and updates #engine-name when the deleted engine was selected', async () => {
-      const cs = createMockChromeStorage({
-        startpage_engines: [{ id: 'x', name: 'X', url: 'https://x.example/?q=%s' }],
-        startpage_selected_engine: 'x',
+      const { app: localApp, stored } = await bootApp({
+        engines: [{ id: 'x', name: 'X', url: 'https://x.example/?q=%s' }],
+        selected_engine: 'x',
       });
-      globalThis.chrome = { storage: { local: cs.storage.local } };
-      const localApp = loadAppModule();
-      await localApp.loadAll();
 
-      localApp.deleteEngine('x');
+      await localApp.deleteEngine('x');
 
-      // getAllEngines() = [...DEFAULT_ENGINES, ...customEngines] -> defaults always precede
-      // customs, so once the last custom engine is gone the fallback is DEFAULT_ENGINES[0].
-      expect(cs._data.startpage_selected_engine).toBe('google');
+      // [...DEFAULT_ENGINES, ...engines] -> defaults always precede customs, so once the last
+      // custom engine is gone the fallback is DEFAULT_ENGINES[0] (LithiumMutations.deleteEngine).
+      expect(stored().selected_engine).toBe('google');
       expect(document.getElementById('engine-name').textContent).toBe('Google');
     });
   });
@@ -444,11 +456,10 @@ describe('app.js render/dom-light layer', () => {
     let nameInput;
     let urlInput;
 
+    let stored;
+
     beforeEach(async () => {
-      cs = createMockChromeStorage({});
-      globalThis.chrome = { storage: { local: cs.storage.local } };
-      app = loadAppModule(); // re-load AFTER mock is attached (Global Constraint 7)
-      await app.loadAll(); // the store accepts writes only after a load (stage 1 Task 4)
+      ({ cs, app, stored } = await bootApp());
       nameInput = document.getElementById('new-engine-name');
       urlInput = document.getElementById('new-engine-url');
     });
@@ -466,7 +477,7 @@ describe('app.js render/dom-light layer', () => {
       expect(nameInput.classList.contains('is-invalid')).toBe(true);
       expect(nameInput.style.borderColor).toBe('');
       expect(document.activeElement).toBe(nameInput);
-      expect(cs._data.startpage_engines).toBeUndefined();
+      expect(stored().engines).toEqual([]);
     });
 
     it('rejects an empty url: red border + focus on the url input, nothing persisted', () => {
@@ -478,7 +489,7 @@ describe('app.js render/dom-light layer', () => {
       expect(urlInput.classList.contains('is-invalid')).toBe(true);
       expect(urlInput.style.borderColor).toBe('');
       expect(document.activeElement).toBe(urlInput);
-      expect(cs._data.startpage_engines).toBeUndefined();
+      expect(stored().engines).toEqual([]);
     });
 
     it('rejects a url without "%s": red border + focus on the url input, nothing persisted', () => {
@@ -490,10 +501,10 @@ describe('app.js render/dom-light layer', () => {
       expect(urlInput.classList.contains('is-invalid')).toBe(true);
       expect(urlInput.style.borderColor).toBe('');
       expect(document.activeElement).toBe(urlInput);
-      expect(cs._data.startpage_engines).toBeUndefined();
+      expect(stored().engines).toEqual([]);
     });
 
-    it('marks only the offending input, and a later attempt clears the previous marks (class, not inline style)', () => {
+    it('marks only the offending input, and a later attempt clears the previous marks (class, not inline style)', async () => {
       nameInput.value = '';
       urlInput.value = 'https://x.example/?q=%s';
       app.addEngine();
@@ -507,23 +518,24 @@ describe('app.js render/dom-light layer', () => {
       expect(urlInput.classList.contains('is-invalid')).toBe(true);
 
       urlInput.value = 'https://x.example/?q=%s';
-      app.addEngine();
+      await app.addEngine(); // valid: its commit is awaited so it cannot land in the next test's storage
       expect(nameInput.classList.contains('is-invalid')).toBe(false);
       expect(urlInput.classList.contains('is-invalid')).toBe(false);
       expect(nameInput.style.borderColor).toBe('');
       expect(urlInput.style.borderColor).toBe('');
     });
 
-    it('adds a valid engine: persists, re-renders the list, clears the inputs, and hides the form', () => {
+    it('adds a valid engine: commits, re-renders the open list, clears the inputs, and hides the form', async () => {
       const form = document.getElementById('add-engine-form');
       form.classList.remove('hidden'); // simulate the form being open
+      document.getElementById('engine-dropdown').classList.remove('hidden'); // the list is open
       nameInput.value = 'My Engine';
       urlInput.value = 'https://x.example/?q=%s';
 
-      app.addEngine();
+      expect((await app.addEngine()).status).toBe('ok');
 
-      expect(cs._data.startpage_engines).toHaveLength(1);
-      expect(cs._data.startpage_engines[0]).toMatchObject({ name: 'My Engine', url: 'https://x.example/?q=%s' });
+      expect(stored().engines).toHaveLength(1);
+      expect(stored().engines[0]).toMatchObject({ name: 'My Engine', url: 'https://x.example/?q=%s' });
       const list = document.getElementById('engine-list');
       expect(list.textContent).toContain('My Engine');
       expect(nameInput.value).toBe('');
@@ -687,8 +699,8 @@ describe('app.js render/dom-light layer', () => {
   });
 
   // Batch 3, Task 3: clock settings + edit modal type toggle — 9 functions.
-  // updateClock/saveClockSettings write through chrome.storage (via
-  // saveClocks/loadAll), so per Global Constraint 8 those describes attach
+  // updateClock/saveClockSettings read and commit through the store (over
+  // chrome.storage), so per Global Constraint 8 those describes attach
   // createMockChromeStorage to globalThis.chrome BEFORE loadAppModule()
   // re-evaluates app.js, then re-load a local `app` inside their own
   // beforeEach/tests (mirroring the selectEngine/addEngine pattern above).
@@ -841,11 +853,8 @@ describe('app.js render/dom-light layer', () => {
   });
 
   describe('saveClockSettings', () => {
-    it('rebuilds clocks from #clock-list selects, persists via saveClocks, hides the overlay, and refreshes #clocks-wrap', async () => {
-      const cs = createMockChromeStorage({});
-      globalThis.chrome = { storage: { local: cs.storage.local } };
-      const localApp = loadAppModule();
-      await localApp.loadAll();
+    it('rebuilds clocks from #clock-list selects, commits them, hides the overlay, and refreshes #clocks-wrap', async () => {
+      const { app: localApp, stored } = await bootApp();
       localApp.showClockSettings();
 
       // renderClockSettings' real <select> (grouped optgroups) is complex to
@@ -854,9 +863,9 @@ describe('app.js render/dom-light layer', () => {
       const list = document.getElementById('clock-list');
       list.innerHTML = '<select class="clock-tz-select"><option value="Asia/Tokyo" data-key="tokyo" selected></option></select>';
 
-      localApp.saveClockSettings();
+      await localApp.saveClockSettings();
 
-      expect(cs._data.startpage_clocks).toEqual([
+      expect(stored().clocks).toEqual([
         { id: expect.any(String), tz: 'Asia/Tokyo', key: 'tokyo' },
       ]);
       expect(document.getElementById('clock-overlay').classList.contains('hidden')).toBe(true);
@@ -1389,7 +1398,7 @@ describe('app.js render/dom-light layer', () => {
 
       localApp.confirmDelete();
 
-      expect(cs._data.startpage_items).toEqual([]);
+      await vi.waitFor(() => expect(cs._data.lithium_data.fields.items).toEqual([]));
       expect(overlay.classList.contains('hidden')).toBe(true); // real hideDeleteConfirm() call
       // real render() call: the deleted item's grid-item-wrap is gone
       expect(document.getElementById('grid-container').querySelector('[data-id="a"]')).toBeNull();
@@ -1458,8 +1467,8 @@ describe('app.js render/dom-light layer', () => {
       localApp.handleSaveItem(e);
 
       expect(e.preventDefault).toHaveBeenCalledTimes(1);
-      expect(cs._data.startpage_items).toHaveLength(1);
-      expect(cs._data.startpage_items[0]).toMatchObject({ type: 'link', name: 'X', url: 'https://x.com', icon: '', size: '1x1' });
+      await vi.waitFor(() => expect(cs._data.lithium_data.fields.items).toHaveLength(1));
+      await vi.waitFor(() => expect(cs._data.lithium_data.fields.items[0]).toMatchObject({ type: 'link', name: 'X', url: 'https://x.com', icon: '', size: '1x1' }));
       expect(document.getElementById('edit-overlay').classList.contains('hidden')).toBe(true); // real hideEditModal() call
       const gridContainer = document.getElementById('grid-container');
       const nonAddWraps = Array.from(gridContainer.querySelectorAll('.grid-item-wrap')).filter((el) => !el.classList.contains('add-wrap'));
@@ -1509,10 +1518,10 @@ describe('app.js render/dom-light layer', () => {
 
       localApp.handleSaveItem(e);
 
-      expect(cs._data.startpage_items).toHaveLength(1); // no new item added
-      expect(cs._data.startpage_items[0]).toMatchObject({
+      await vi.waitFor(() => expect(cs._data.lithium_data.fields.items[0]).toMatchObject({
         id: 'e1', name: 'New', url: 'https://new.com', icon: 'data:existing',
-      });
+      }));
+      expect(cs._data.lithium_data.fields.items).toHaveLength(1); // no new item added
     });
 
     it('fetches the favicon via window.iconCache.ensureIconForUrl for a new icon-less link, then fire-and-forget re-renders a second time once it resolves', async () => {
@@ -1736,7 +1745,7 @@ describe('app.js render/dom-light layer', () => {
 
       localApp.handleContextAction('size-2x2');
 
-      expect(cs._data.startpage_items[0]).toMatchObject({ id: 'ct1', size: '2x2' });
+      await vi.waitFor(() => expect(cs._data.lithium_data.fields.items[0]).toMatchObject({ id: 'ct1', size: '2x2' }));
       expect(globalThis.captureGridPositions).toHaveBeenCalledTimes(1);
       expect(globalThis.animateGridFlip).toHaveBeenCalledTimes(1);
       expect(globalThis.animateGridFlip).toHaveBeenCalledWith([]);
@@ -1767,7 +1776,7 @@ describe('app.js render/dom-light layer', () => {
 
       localApp.handleContextAction('size-bogus');
 
-      expect(cs._data.startpage_items[0].size).toBe('1x1'); // unchanged: saveItems() never reached
+      await vi.waitFor(() => expect(cs._data.lithium_data.fields.items[0].size).toBe('1x1')); // unchanged: saveItems() never reached
       expect(globalThis.captureGridPositions).not.toHaveBeenCalled();
     });
 

@@ -1,6 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { loadAppModule } from './helpers/loadAppModule.js';
+import { loadStoreModule } from './helpers/loadStoreModule.js';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
+import { seedStoreRecords } from './helpers/seedStoreRecords.js';
+import { installAppDomFixture } from './helpers/appDomFixture.js';
 
 // Batch 2, Task 1: storage/state — markSyncedDataChanged, loadAll, save*.
 //
@@ -11,6 +14,9 @@ import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 // reads chrome.storage lazily), then `await app.loadAll()` to drive state, and
 // observe via save* probes or the batch-1 no-arg probe getMainGridMaxWidth().
 // Stage 1 Task 4: app.js persists through LithiumStore only (spec §9 stage 1).
+// Stage 2 Task 11: the store loads lithium_data (seeded with seedStoreRecords; legacy startpage_*
+// keys are migrated once and then only read, D20), the data globals are a read-only mirror of the
+// snapshot, and the write entries commit LithiumMutations mutators (runCommit).
 
 describe('app.js storage/state (batch 2, task 1)', () => {
   let app;
@@ -21,6 +27,8 @@ describe('app.js storage/state (batch 2, task 1)', () => {
     globalThis.t = vi.fn((key) => key);
     cs = createMockChromeStorage({});
     globalThis.chrome = { storage: { local: cs.storage.local } };
+    // A non-ok write re-renders the page from the store (reportCommitResult), so the page DOM exists.
+    installAppDomFixture();
     app = loadAppModule();
   });
 
@@ -77,38 +85,37 @@ describe('app.js storage/state (batch 2, task 1)', () => {
   // when absent, never overwrite, weather-cities key, removal after a successful write, no-op without extension
   // storage) are covered in test/store.load.test.js ("sp_ localStorage migration (§8.1)").
 
+  const seed = (fields) => Object.assign(cs._data, seedStoreRecords(fields));
+  const stored = () => cs._data.lithium_data.fields;
+
   describe('loadAll', () => {
-    it('empty storage -> defaults: 3 default engines, selectedEngineId="google", mainGridColumns=8, no storage.set', async () => {
+    it('empty storage -> defaults: 3 default engines, selectedEngineId="google", mainGridColumns=8, one fresh record write', async () => {
       const setSpy = vi.spyOn(cs.storage.local, 'set');
 
       await app.loadAll();
 
-      // items normalized from getDefaultData(); changed=false so no set.
-      expect(setSpy).not.toHaveBeenCalled();
-      // Engines: 3 defaults, no custom.
+      // The fresh row writes its record (and lithium_migration) once, under the data lock.
+      expect(setSpy).toHaveBeenCalledTimes(1);
+      expect(Object.keys(setSpy.mock.calls[0][0])).toEqual(expect.arrayContaining(['lithium_data', 'lithium_migration']));
       expect(app.getAllEngines()).toHaveLength(3);
       expect(app.getSelectedEngine().id).toBe('google');
       // mainGridColumns=8 -> 8*80 + 7*16 = 752.
       expect(app.getMainGridMaxWidth()).toBe(752);
     });
 
-    it('normalizes an invalid item size to 1x1 and persists via storage.set', async () => {
+    it('a legacy item with an invalid size is migrated as 1x1', async () => {
       cs._data.startpage_items = [{ id: '1', type: 'link', size: '9x9' }];
-      const setSpy = vi.spyOn(cs.storage.local, 'set');
 
       await app.loadAll();
 
-      // The shape sanitizer also fills a string `name` here (renderIcon reads
-      // name.charAt(0), so a missing name must not survive a load).
-      expect(setSpy).toHaveBeenCalledWith({
-        startpage_items: [{ id: '1', type: 'link', name: '', size: '1x1' }],
-      });
-      expect(cs._data.startpage_items[0].size).toBe('1x1');
+      // The shape normalization also fills a string `name` (renderIcon reads name.charAt(0)).
+      expect(stored().items).toEqual([{ id: '1', type: 'link', name: '', size: '1x1' }]);
+      // The legacy key is only read (D20).
+      expect(cs._data.startpage_items).toEqual([{ id: '1', type: 'link', size: '9x9' }]);
     });
 
-    it('loads custom engines + selectedEngineId from storage', async () => {
-      cs._data.startpage_engines = [{ id: 'ddg', name: 'DuckDuckGo', url: 'u' }];
-      cs._data.startpage_selected_engine = 'ddg';
+    it('loads custom engines + selectedEngineId from the record', async () => {
+      seed({ engines: [{ id: 'ddg', name: 'DuckDuckGo', url: 'u' }], selected_engine: 'ddg' });
 
       await app.loadAll();
 
@@ -148,18 +155,17 @@ describe('app.js storage/state (batch 2, task 1)', () => {
     });
 
     // The store's normalization (overview P1: legacy `{ tz, city }` is a shape-only change, a missing id is
-    // generated) now produces the persisted shape, so the clock carries an id.
-    it('migrates legacy clock entries (strips city, infers key, adds an id) and saveClocks persists migrated shape', async () => {
+    // generated) produces the migrated shape, so the clock carries an id.
+    it('migrates legacy clock entries (strips city, infers key, adds an id)', async () => {
       cs._data.startpage_clocks = [{ tz: 'Asia/Shanghai', city: '上海' }];
 
       await app.loadAll();
-      await app.saveClocks();
 
-      expect(cs._data.startpage_clocks).toEqual([{ id: expect.any(String), tz: 'Asia/Shanghai', key: 'beijing' }]);
+      expect(stored().clocks).toEqual([{ id: expect.any(String), tz: 'Asia/Shanghai', key: 'beijing' }]);
     });
 
     it('mainGridColumns=10 -> getMainGridMaxWidth===944', async () => {
-      cs._data.startpage_grid_columns = 10;
+      seed({ grid_columns: 10 });
 
       await app.loadAll();
 
@@ -174,83 +180,110 @@ describe('app.js storage/state (batch 2, task 1)', () => {
       expect(app.getMainGridMaxWidth()).toBe(1136);
     });
 
-    it('migrates legacy weather cities into items and removes the legacy key', async () => {
+    it('migrates legacy weather cities into items (the legacy key is left alone, D20)', async () => {
       cs._data.startpage_weather_cities = [
         { name: '北京', lat: 39.9, lon: 116.4, tz: 'Asia/Shanghai', country: 'CN', admin1: 'Beijing' },
       ];
-      const setSpy = vi.spyOn(cs.storage.local, 'set');
-      const removeSpy = vi.spyOn(cs.storage.local, 'remove');
 
       await app.loadAll();
 
-      // A weather item was pushed onto items and persisted.
-      expect(setSpy).toHaveBeenCalledWith(expect.objectContaining({ startpage_items: expect.any(Array) }));
-      const items = cs._data.startpage_items;
-      expect(items.some(i => i.type === 'weather' && i.city.lat === 39.9 && i.city.lon === 116.4)).toBe(true);
-      // Legacy key removed.
-      expect(removeSpy).toHaveBeenCalledWith(['startpage_weather_cities']);
-      expect('startpage_weather_cities' in cs._data).toBe(false);
+      expect(stored().items.some(i => i.type === 'weather' && i.city.lat === 39.9 && i.city.lon === 116.4)).toBe(true);
+      expect(cs._data.startpage_weather_cities).toHaveLength(1);
     });
 
-    it('does not re-push a weather city whose coords already exist in items, but still removes the legacy key', async () => {
+    it('does not re-push a weather city whose coords already exist in items', async () => {
       cs._data.startpage_items = [
-        // Fully-shaped weather item (name included): the sanitizer must have
-        // nothing to repair, so this test observes only the dedupe path.
         { id: 'w1', type: 'weather', name: '北京', size: '1x2', city: { name: '北京', lat: 39.9, lon: 116.4, tz: 'Asia/Shanghai', country: 'CN', admin1: 'Beijing' } },
       ];
       cs._data.startpage_weather_cities = [
         { name: '北京', lat: 39.9, lon: 116.4, tz: 'Asia/Shanghai', country: 'CN', admin1: 'Beijing' },
       ];
-      const setSpy = vi.spyOn(cs.storage.local, 'set');
-      const removeSpy = vi.spyOn(cs.storage.local, 'remove');
 
       await app.loadAll();
 
-      // No new weather item pushed -> no storage.set with items.
-      expect(setSpy).not.toHaveBeenCalled();
-      // Legacy key still removed regardless.
-      expect(removeSpy).toHaveBeenCalledWith(['startpage_weather_cities']);
-      expect('startpage_weather_cities' in cs._data).toBe(false);
-      // Items unchanged: still exactly one weather item.
-      expect(cs._data.startpage_items.filter(i => i.type === 'weather')).toHaveLength(1);
+      expect(stored().items.filter(i => i.type === 'weather')).toHaveLength(1);
     });
   });
 
-  // ---- Batch 2, Task 2: save* persistence + engine getters ----
-  // Closure state is populated via loadAll() (see file header note). We
-  // assert on cs._data (real storage writes through the mock) and on a
-  // globalThis.markLocalCloudDataChanged vi.fn to verify markSyncedDataChanged
-  // is/isn't invoked. saveWallpaper and saveWallpaperEffects deliberately do
-  // NOT call markSyncedDataChanged (per app.js source).
+  // ---- save* persistence (stage 2 Task 11: commits through runCommit) ----
+  // Closure state is populated via loadAll() (see file header note). saveWallpaper and
+  // saveWallpaperEffects deliberately do NOT call markSyncedDataChanged.
 
   describe('saveItems', () => {
-    it('persists current items to storage and calls markSyncedDataChanged once', async () => {
-      cs._data.startpage_items = [{ id: '1', type: 'link', size: '1x1' }];
+    it('an unchanged mirror commits nothing and marks nothing (D3)', async () => {
+      seed({ items: [{ id: '1', type: 'link', name: '', size: '1x1' }] });
       const markMock = vi.fn().mockResolvedValue();
       globalThis.markLocalCloudDataChanged = markMock;
-
       await app.loadAll();
-      const before = cs._data.startpage_items;
-      await app.saveItems();
+      const setSpy = vi.spyOn(cs.storage.local, 'set');
 
-      expect(cs._data.startpage_items).toEqual(before);
-      expect(markMock).toHaveBeenCalledTimes(1);
+      expect((await app.saveItems()).status).toBe('unchanged');
+
+      expect(setSpy).not.toHaveBeenCalled();
+      expect(markMock).not.toHaveBeenCalled();
     });
   });
 
-  describe('saveEngines', () => {
-    it('persists customEngines and selectedEngineId, calls markSyncedDataChanged once', async () => {
-      cs._data.startpage_engines = [{ id: 'x', name: 'X', url: 'u' }];
-      cs._data.startpage_selected_engine = 'x';
+  describe('runCommit', () => {
+    it('commits a mutator and marks the sync change once on ok (ruling F10)', async () => {
+      seed({ engines: [{ id: 'x', name: 'X', url: 'u' }] });
       const markMock = vi.fn().mockResolvedValue();
       globalThis.markLocalCloudDataChanged = markMock;
-
       await app.loadAll();
-      await app.saveEngines();
 
-      expect(cs._data.startpage_engines).toEqual([{ id: 'x', name: 'X', url: 'u' }]);
-      expect(cs._data.startpage_selected_engine).toBe('x');
+      expect((await app.runCommit(globalThis.LithiumMutations.selectEngine('x'))).status).toBe('ok');
+
+      expect(stored().selected_engine).toBe('x');
+      expect(stored().engines).toEqual([{ id: 'x', name: 'X', url: 'u' }]);
       expect(markMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('a mutator aborted with target-missing toasts store.toast.targetMissing and marks nothing', async () => {
+      seed({});
+      const markMock = vi.fn().mockResolvedValue();
+      globalThis.markLocalCloudDataChanged = markMock;
+      const toastSpy = vi.spyOn(globalThis, 'showToast').mockImplementation(() => {});
+      await app.loadAll();
+
+      const result = await app.runCommit(globalThis.LithiumMutations.deleteEngine('gone'));
+
+      expect(result).toMatchObject({ status: 'aborted', reason: 'target-missing' });
+      expect(toastSpy).toHaveBeenCalledWith('store.toast.targetMissing', 'error');
+      expect(markMock).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('reportCommitResult (ruling F22)', () => {
+    let toastSpy;
+    beforeEach(async () => {
+      seed({});
+      await app.loadAll();
+      toastSpy = vi.spyOn(globalThis, 'showToast').mockImplementation(() => {});
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+    });
+
+    it.each([
+      ['stale', null], ['unchanged', null],
+      ['lock-timeout', 'store.toast.busy'], ['lock-lost', 'store.toast.busy'],
+      ['write-failed', 'store.toast.writeFailed'], ['write-unknown', 'store.toast.writeFailed'],
+      ['quarantined-lossy', 'store.toast.writeFailed'],
+    ])('%s -> %s', (status, key) => {
+      app.reportCommitResult({ status });
+      if (key) expect(toastSpy).toHaveBeenCalledWith(key, 'error');
+      else expect(toastSpy).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['target-missing', 'store.toast.targetMissing'], ['parent-missing', 'store.toast.targetMissing'],
+      ['precondition-failed', 'store.toast.writeFailed'], ['mutator-threw', 'store.toast.writeFailed'],
+    ])('aborted %s -> %s', (reason, key) => {
+      app.reportCommitResult({ status: 'aborted', reason });
+      expect(toastSpy).toHaveBeenCalledWith(key, 'error');
+    });
+
+    it('accepts a bare status string (prefs.set)', () => {
+      app.reportCommitResult('lock-timeout');
+      expect(toastSpy).toHaveBeenCalledWith('store.toast.busy', 'error');
     });
   });
 
@@ -285,10 +318,7 @@ describe('app.js storage/state (batch 2, task 1)', () => {
 
   describe('saveWallpaperEffects', () => {
     // Known limitation: wallpaperBlur/wallpaperDim are closure-private with no
-    // public setter, so only the default {0, 0} state is testable here. Non-
-    // default blur/dim values cannot be driven through loadAll() either (it
-    // does not read startpage_wallpaper_blur/dim into the closure). Hence we
-    // assert only the default-0 write path.
+    // public setter, so only the default {0, 0} state is testable here.
     it('persists default blur=0 and dim=0, does NOT call markSyncedDataChanged', async () => {
       const markMock = vi.fn().mockResolvedValue();
       globalThis.markLocalCloudDataChanged = markMock;
@@ -299,35 +329,6 @@ describe('app.js storage/state (batch 2, task 1)', () => {
       expect(cs._data.startpage_wallpaper_blur).toBe(0);
       expect(cs._data.startpage_wallpaper_dim).toBe(0);
       expect(markMock).not.toHaveBeenCalled();
-    });
-  });
-
-  describe('saveClocks', () => {
-    it('persists current clocks and calls markSyncedDataChanged once', async () => {
-      cs._data.startpage_clocks = [{ tz: 'Asia/Tokyo', key: 'tokyo' }];
-      const markMock = vi.fn().mockResolvedValue();
-      globalThis.markLocalCloudDataChanged = markMock;
-
-      await app.loadAll();
-      await app.saveClocks();
-
-      // The store adds the id the legacy shape lacked (overview P1).
-      expect(cs._data.startpage_clocks).toEqual([{ id: expect.any(String), tz: 'Asia/Tokyo', key: 'tokyo' }]);
-      expect(markMock).toHaveBeenCalledTimes(1);
-    });
-  });
-
-  describe('saveMainGridColumns', () => {
-    it('persists current mainGridColumns and calls markSyncedDataChanged once', async () => {
-      cs._data.startpage_grid_columns = 10;
-      const markMock = vi.fn().mockResolvedValue();
-      globalThis.markLocalCloudDataChanged = markMock;
-
-      await app.loadAll();
-      await app.saveMainGridColumns();
-
-      expect(cs._data.startpage_grid_columns).toBe(10);
-      expect(markMock).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -344,7 +345,7 @@ describe('app.js storage/state (batch 2, task 1)', () => {
     });
 
     it('with custom engines -> defaults + custom appended', async () => {
-      cs._data.startpage_engines = [{ id: 'x', name: 'X', url: 'u' }];
+      seed({ engines: [{ id: 'x', name: 'X', url: 'u' }] });
 
       await app.loadAll();
 
@@ -362,8 +363,7 @@ describe('app.js storage/state (batch 2, task 1)', () => {
     });
 
     it('selected custom engine -> returns that engine', async () => {
-      cs._data.startpage_engines = [{ id: 'x', name: 'X', url: 'u' }];
-      cs._data.startpage_selected_engine = 'x';
+      seed({ engines: [{ id: 'x', name: 'X', url: 'u' }], selected_engine: 'x' });
 
       await app.loadAll();
 
@@ -382,13 +382,12 @@ describe('app.js storage/state (batch 2, task 1)', () => {
   // ---- Batch 2, Task 3: weather cross-module + grid-columns coordinator ----
   // pruneWeatherCache / fetchWeatherForAllCities reach out to a free var
   // `LithiumWeather` (resolved against globalThis). updateGridColumnsControls
-  // touches light-DOM controls. setMainGridColumns coordinates four downstream
-  // helpers (applyMainGridColumns / updateGridItemSizes / updateGridColumnsControls
-  // / saveMainGridColumns); because app.js is loaded via sloppy indirect eval,
-  // those function declarations attach to globalThis, so reassigning
-  // globalThis.<name> = vi.fn() AFTER loadAppModule intercepts the internal
-  // calls. Closure mainGridColumns is observed via the no-arg probe
-  // getMainGridMaxWidth() (8->752, 10->944, 12->1136).
+  // touches light-DOM controls. setMainGridColumns previews through
+  // applyMainGridColumns / updateGridItemSizes or commits; because app.js is
+  // loaded via sloppy indirect eval, those function declarations attach to
+  // globalThis, so reassigning globalThis.<name> = vi.fn() AFTER loadAppModule
+  // intercepts the internal calls. Closure mainGridColumns is observed via the
+  // no-arg probe getMainGridMaxWidth() (8->752, 10->944, 12->1136).
 
   describe('pruneWeatherCache', () => {
     it('no-op (no throw) when LithiumWeather is undefined and items empty', async () => {
@@ -507,73 +506,54 @@ describe('app.js storage/state (batch 2, task 1)', () => {
   });
 
   describe('setMainGridColumns', () => {
-    // Intercept the four downstream helpers. Installed AFTER loadAppModule()
-    // so the reassignment targets the global binding the closure resolves
-    // (sloppy indirect eval puts function declarations on globalThis, so a
-    // bare-identifier call inside setMainGridColumns hits the overridden vi.fn).
-    // loadAll() does not call any of these four, so the ordering relative to
-    // loadAll is not load-bearing — only relative to loadAppModule matters.
-    // Cleanup deletes the overrides so the shared afterEach's
-    // vi.restoreAllMocks() + next beforeEach's loadAppModule() see clean state.
-    let applyMainGridColumns, updateGridItemSizes, updateGridColumnsControls, saveMainGridColumns;
+    // Stage 2 Task 11: persist=false only previews (the mirror keeps the stored value, spec §4.4
+    // "continuous controls commit when the operation ends"); persist=true commits the value and the
+    // page follows the store's data event.
+    let applyMainGridColumns, updateGridItemSizes;
 
     beforeEach(async () => {
-      await app.loadAll(); // empty storage -> mainGridColumns = 8 (default)
+      seed({ grid_columns: 8 });
+      await app.loadAll();
       applyMainGridColumns = vi.fn();
       updateGridItemSizes = vi.fn();
-      updateGridColumnsControls = vi.fn();
-      saveMainGridColumns = vi.fn();
       globalThis.applyMainGridColumns = applyMainGridColumns;
       globalThis.updateGridItemSizes = updateGridItemSizes;
-      globalThis.updateGridColumnsControls = updateGridColumnsControls;
-      globalThis.saveMainGridColumns = saveMainGridColumns;
     });
 
     afterEach(() => {
       delete globalThis.applyMainGridColumns;
       delete globalThis.updateGridItemSizes;
-      delete globalThis.updateGridColumnsControls;
-      delete globalThis.saveMainGridColumns;
     });
 
-    it('value=10, persist=false: non-equal branch -> applyMainGridColumns + updateGridItemSizes called; updateGridColumnsControls + saveMainGridColumns NOT; closure now 10', () => {
-      app.setMainGridColumns(10, false);
+    it('value=10, persist=false: previews 10, commits nothing, the mirror keeps 8', async () => {
+      const setSpy = vi.spyOn(cs.storage.local, 'set');
+      await app.setMainGridColumns(10, false);
 
-      expect(applyMainGridColumns).toHaveBeenCalledTimes(1);
+      expect(applyMainGridColumns).toHaveBeenCalledWith(10);
       expect(updateGridItemSizes).toHaveBeenCalledTimes(1);
-      expect(updateGridColumnsControls).not.toHaveBeenCalled();
-      expect(saveMainGridColumns).not.toHaveBeenCalled();
-      expect(app.getMainGridMaxWidth()).toBe(944);
-    });
-
-    it('value=8 (=default), persist=false: equal branch -> updateGridColumnsControls called; applyMainGridColumns + updateGridItemSizes NOT; closure unchanged (752)', () => {
-      app.setMainGridColumns(8, false);
-
-      expect(updateGridColumnsControls).toHaveBeenCalledTimes(1);
-      expect(applyMainGridColumns).not.toHaveBeenCalled();
-      expect(updateGridItemSizes).not.toHaveBeenCalled();
-      expect(saveMainGridColumns).not.toHaveBeenCalled();
+      expect(setSpy).not.toHaveBeenCalled();
       expect(app.getMainGridMaxWidth()).toBe(752);
     });
 
-    it('value=10, persist=true: non-equal branch -> saveMainGridColumns called once; applyMainGridColumns called', () => {
-      app.setMainGridColumns(10, true);
-
-      expect(saveMainGridColumns).toHaveBeenCalledTimes(1);
-      expect(applyMainGridColumns).toHaveBeenCalledTimes(1);
+    it("value='15', persist=false: the preview is clamped to 12", async () => {
+      await app.setMainGridColumns('15', false);
+      expect(applyMainGridColumns).toHaveBeenCalledWith(12);
     });
 
-    it("value='15' -> clamped to 12 -> closure 12 (getMainGridMaxWidth===1136)", () => {
-      app.setMainGridColumns('15', false);
+    it('value=10, persist=true: commits grid_columns 10 and marks the sync change', async () => {
+      const markMock = vi.fn().mockResolvedValue();
+      globalThis.markLocalCloudDataChanged = markMock;
 
-      expect(app.getMainGridMaxWidth()).toBe(1136);
+      expect((await app.setMainGridColumns(10, true)).status).toBe('ok');
+
+      expect(stored().grid_columns).toBe(10);
+      expect(markMock).toHaveBeenCalledTimes(1);
     });
 
-    it("value='abc' -> clamped to 8 (=default) -> equal branch: applyMainGridColumns NOT called, updateGridColumnsControls called", () => {
-      app.setMainGridColumns('abc', false);
-
-      expect(applyMainGridColumns).not.toHaveBeenCalled();
-      expect(updateGridColumnsControls).toHaveBeenCalledTimes(1);
+    it("value='abc', persist=true: clamped to the default 8, an unchanged commit writes nothing", async () => {
+      const setSpy = vi.spyOn(cs.storage.local, 'set');
+      expect((await app.setMainGridColumns('abc', true)).status).toBe('unchanged');
+      expect(setSpy).not.toHaveBeenCalled();
     });
   });
 
@@ -609,7 +589,7 @@ describe('app.js storage/state (batch 2, task 1)', () => {
       await app.loadAll();
 
       await app.saveItems();
-      await app.saveClocks();
+      await app.setMainGridColumns(10, true);
       await app.markSyncedDataChanged({ reason: 'edit' });
 
       expect(setSpy).not.toHaveBeenCalled();
@@ -617,6 +597,7 @@ describe('app.js storage/state (batch 2, task 1)', () => {
     });
 
     it('a later loadAll() whose read succeeds makes the store writable again', async () => {
+      seed({ grid_columns: 8 });
       vi.spyOn(cs.storage.local, 'get').mockRejectedValueOnce(new Error('read failed'));
       const setSpy = vi.spyOn(cs.storage.local, 'set');
       const markMock = vi.fn().mockResolvedValue();
@@ -627,17 +608,17 @@ describe('app.js storage/state (batch 2, task 1)', () => {
       await app.loadAll();
 
       // Still blocked right after the failed load.
-      await app.saveItems();
+      await app.setMainGridColumns(10, true);
       expect(setSpy).not.toHaveBeenCalled();
       expect(markMock).not.toHaveBeenCalled();
 
       // The once-mock is consumed; this load falls through to the real mock implementation.
       await expect(app.loadAll()).resolves.toBeUndefined();
-      await app.saveItems();
+      await app.setMainGridColumns(10, true);
 
       expect(setSpy).toHaveBeenCalledTimes(1);
       expect(markMock).toHaveBeenCalledTimes(1);
-      expect(cs._data.startpage_items).toBeDefined();
+      expect(stored().grid_columns).toBe(10);
     });
 
     it('reports the firewall state, warns, and toasts read-only once across repeated blocked writes', async () => {
@@ -683,14 +664,16 @@ describe('app.js storage/state (batch 2, task 1)', () => {
     });
 
     it('a rejected write toasts store.toast.writeFailed and does not mark a sync change', async () => {
+      seed({ grid_columns: 8 });
       const markMock = vi.fn().mockResolvedValue();
       globalThis.markLocalCloudDataChanged = markMock;
       vi.spyOn(console, 'warn').mockImplementation(() => {});
+      vi.spyOn(console, 'error').mockImplementation(() => {});
       const toastSpy = vi.spyOn(globalThis, 'showToast').mockImplementation(() => {});
       await app.loadAll();
       vi.spyOn(cs.storage.local, 'set').mockRejectedValue(new Error('quota'));
 
-      await app.saveItems();
+      await app.setMainGridColumns(10, true);
 
       expect(toastSpy).toHaveBeenCalledWith('store.toast.writeFailed', 'error');
       expect(markMock).not.toHaveBeenCalled();
@@ -723,22 +706,29 @@ describe('app.js storage/state (batch 2, task 1)', () => {
         expect(setItemSpy).not.toHaveBeenCalled();
       });
 
-      // A write that fails must surface as write-failed instead of throwing out of saveItems().
-      it('a localStorage write failure toasts write-failed and marks nothing', async () => {
+      // Stage 2 (Task 7 hand-off): a page outside the extension (e.g. opened as file://) has no
+      // lock broker, so the store is lock-unavailable: data is shown, nothing is ever written.
+      it('without the extension the page is read-only (lock-unavailable) and writes nothing', async () => {
+        // The production lock client (no test double): without a runtime there is no broker.
+        loadStoreModule({ storage: undefined, lockClient: null });
+        delete globalThis.chrome;
+        appNoChrome = loadAppModule({ keepStore: true });
         const markMock = vi.fn().mockResolvedValue();
         globalThis.markLocalCloudDataChanged = markMock;
         vi.spyOn(console, 'warn').mockImplementation(() => {});
+        vi.spyOn(console, 'debug').mockImplementation(() => {});
         const toastSpy = vi.spyOn(globalThis, 'showToast').mockImplementation(() => {});
+        const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+
         await appNoChrome.loadAll();
-        // jsdom's localStorage is a Proxy: spying on the instance does not
-        // intercept, so target the shared Storage prototype instead.
-        vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
-          throw new Error('quota');
-        });
+        expect(globalThis.LithiumStore.status()).toMatchObject({ readOnly: true, readOnlyReason: 'lock-unavailable' });
+        expect(appNoChrome.getAllEngines()).toHaveLength(3); // the defaults are shown
 
-        await appNoChrome.saveItems();
+        await appNoChrome.setMainGridColumns(10, true);
 
-        expect(toastSpy).toHaveBeenCalledWith('store.toast.writeFailed', 'error');
+        expect(setItemSpy).not.toHaveBeenCalled();
+        // The reason-specific copy (store.toast.lockUnavailable) comes with stage 2 Task 11b.
+        expect(toastSpy).toHaveBeenCalledWith(globalThis.t('toast.syncStorageReadOnly'), 'error');
         expect(markMock).not.toHaveBeenCalled();
       });
     });

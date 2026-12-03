@@ -676,7 +676,7 @@ describe('two pages against the real broker (stage-0 world)', () => {
   });
 
   async function openStorePage() {
-    const scripts = STORE_SCRIPTS.flatMap((f) => (f === 'store.js' ? ['test/fixtures/store-loader-v2.js', f] : [f]));
+    const scripts = [...STORE_SCRIPTS];
     const page = await world.openPage({ scripts });
     page.run("I18N.setLang('zh-CN');");
     return page;

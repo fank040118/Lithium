@@ -15,14 +15,13 @@ export const STORE_SCRIPTS = Object.freeze([
 // Loads the real classic scripts the store needs into the current global
 // (indirect eval, like the page) with `storage` as chrome.storage, and returns
 // LithiumStore. Each call re-evaluates store.js, so state starts fresh.
-// Options (spec 10.4, ruling F2):
-//  - lockClient: the store's lock client; default an in-process double (createInProcessLockClient);
-//  - loader: 'v1' (default until Task 11) or 'v2' (load() runs the lithium_data loader).
-export function loadStoreModule({ storage, lockClient = createInProcessLockClient(), loader } = {}) {
+// Options (spec 10.4):
+//  - lockClient: the store's lock client; default an in-process double (createInProcessLockClient).
+export function loadStoreModule({ storage, lockClient = createInProcessLockClient() } = {}) {
   delete globalThis.browser;
   globalThis.chrome = { storage };
   for (const file of STORE_SCRIPTS) {
-    if (file === 'store.js') globalThis.LithiumStoreBootConfig = { lockClient, loader };
+    if (file === 'store.js') globalThis.LithiumStoreBootConfig = { lockClient };
     (0, eval)(read(file));
   }
   globalThis.I18N.setLang('zh-CN');

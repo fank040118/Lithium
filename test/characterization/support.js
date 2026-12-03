@@ -1,6 +1,10 @@
 import { createWorld } from '../helpers/world.js';
 import { createCloudDouble } from '../helpers/cloudDouble.js';
 
+// Since stage 2 Task 11 the page loads and writes lithium_data (the startpage_* seeds below are
+// migrated on load and then only read, D20): the synced fields a storage dump holds.
+export { storedFields } from '../helpers/seedStoreRecords.js';
+
 // Shared fixtures for the stage-0 characterization tests (spec §10.2): a multi-page world on the real
 // newtab scripts, one cloud double on the world's clock, and a "signed-in device" storage seed.
 

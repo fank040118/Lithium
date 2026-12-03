@@ -3,9 +3,10 @@ import { loadAppModule } from './helpers/loadAppModule.js';
 import { installAppDomFixture } from './helpers/appDomFixture.js';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 
-// P0 data-boundary hardening, Task 2: sanitizeItemsShape (single shape entry
-// point for loadAll/syncFromCloud), renderIcon tolerance for items without a
-// children array, and selector-value escaping for drag visuals.
+// P0 data-boundary hardening, Task 2: renderIcon tolerance for items without a
+// children array, and selector-value escaping for drag visuals. (The items-shape
+// wrapper and its group were removed in stage 2 Task 11; the shape-repair cases
+// live in test/store.normalize.test.js.)
 //
 // Tests that need chrome.storage attach createMockChromeStorage to
 // globalThis.chrome BEFORE loadAppModule() re-evaluates app.js, because the
@@ -27,65 +28,6 @@ describe('app.js data-hardening layer', () => {
     delete globalThis.chrome;
     delete globalThis.requestAnimationFrame;
     vi.restoreAllMocks();
-  });
-
-  describe('sanitizeItemsShape', () => {
-    it('sanitizeItemsShape drops non-object entries and repairs missing fields', () => {
-      const input = [
-        null,
-        'x',
-        { name: 'no-id' },
-        { id: 'a', type: 'weather', name: 'W', city: { name: 'X', lat: 1, lon: 2, tz: 'auto' } },
-      ];
-
-      const result = app.sanitizeItemsShape(input);
-
-      expect(result.items).toHaveLength(2);
-      const noId = result.items[0];
-      const weather = result.items[1];
-      expect(typeof noId.id).toBe('string');
-      expect(noId.id).not.toBe('');
-      expect(noId.name).toBe('no-id');
-      expect(typeof weather.id).toBe('string');
-      expect(weather.type).toBe('weather');
-      expect('children' in weather).toBe(false);
-      expect(result.changed).toBe(true);
-      // The sanitizer must not mutate the caller's list or its entries.
-      expect(input).toHaveLength(4);
-      expect('id' in input[2]).toBe(false);
-    });
-
-    // §9 stage 1: unknown types are no longer coerced into links; the entry is
-    // dropped and the loss is reported (lossy) so the caller can quarantine.
-    it('sanitizeItemsShape drops unknown types (lossy) instead of coercing them to link', () => {
-      const raw = [{ id: 'a', type: 'banana', children: [{ id: 'b' }] }];
-      const result = app.sanitizeItemsShape(raw);
-
-      expect(result.items).toEqual([]);
-      expect(result.changed).toBe(true);
-
-      const detail = globalThis.LithiumNormalize.normalize({ items: raw }, 'local');
-      expect(detail.lossy).toBe(true);
-      expect(detail.droppedCount).toBe(1);
-      expect(detail.notes).toContain('items.unknown-type');
-    });
-
-    it('sanitizeItemsShape strips stray children from links', () => {
-      const result = app.sanitizeItemsShape([
-        { id: 'a', type: 'link', name: 'A', children: [{ id: 'b' }] },
-      ]);
-
-      expect(result.items[0].type).toBe('link');
-      expect('children' in result.items[0]).toBe(false);
-      expect(result.changed).toBe(true);
-    });
-
-    it('sanitizeItemsShape ensures folders keep a children array', () => {
-      const result = app.sanitizeItemsShape([{ id: 'f', type: 'folder', name: 'F' }]);
-
-      expect(result.items[0].children).toEqual([]);
-      expect(result.changed).toBe(true);
-    });
   });
 
   describe('render tolerance', () => {

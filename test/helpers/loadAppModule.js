@@ -38,9 +38,8 @@ const EXPORTED_NAMES = [
   // Batch 2: storage/state functions (15). Task 1 tests the first 3
   // (markSyncedDataChanged, migrateLegacyLocalStorage, loadAll); Task 2/3
   // use the rest — listed up front so neither task needs to modify this helper.
-  'markSyncedDataChanged', 'loadAll', 'loadPrefs', 'persistFields', 'getDisplayClocks',
-  'saveItems', 'saveEngines', 'saveWallpaper', 'saveWallpaperEffects',
-  'saveClocks', 'saveMainGridColumns', 'pruneWeatherCache',
+  'markSyncedDataChanged', 'loadAll', 'loadPrefs', 'getDisplayClocks',
+  'saveItems', 'saveWallpaper', 'saveWallpaperEffects', 'pruneWeatherCache',
   'fetchWeatherForAllCities', 'getAllEngines', 'getSelectedEngine',
   'updateGridColumnsControls', 'setMainGridColumns',
   // Batch 3: render/dom-light functions (41 total across Tasks 1-5), added
@@ -83,14 +82,17 @@ const EXPORTED_NAMES = [
   // this helper.
   'processWallpaper', 'processIconFile', 'openIconCropper',
   'handleWallpaperUpload',
-  // Batch 6: data-hardening layer (2). Task 2 tests the item-shape sanitizer
-  // and the drag-selector escaper — added up front per the same convention.
-  'sanitizeItemsShape', 'escapeSelectorValue',
+  // Batch 6: data-hardening layer. The drag-selector escaper (the item-shape
+  // sanitizer was removed in stage 2 Task 11; normalization is the store's).
+  'escapeSelectorValue',
   // Stage 1 Task 3: temporary quarantine prompt (store.quarantine.* events).
   'showQuarantinePrompt', 'hideQuarantinePrompt', 'syncQuarantineUi', 'setupQuarantineUi',
   'handleQuarantineChoice',
   // Stage 1 Task 4: read-failed notice.
   'syncReadFailedNotice',
+  // Stage 2 Task 11: the store mirror and the commit entry.
+  'applySnapshot', 'resyncFromStore', 'handleStoreEvent', 'renderDataViews', 'refreshPrefsFromStore',
+  'runCommit', 'reportCommitResult',
 ];
 
 // app.js is a classic (non-module) script: its top-level `function`
@@ -106,7 +108,8 @@ const EXPORTED_NAMES = [
 //
 // The store is re-evaluated too (fresh state per call) unless the test already
 // booted one on its own storage double: pass { keepStore: true } to reuse it.
-export function loadAppModule({ keepStore = false } = {}) {
+// lockClient: the store's lock double (default: a fresh in-process one).
+export function loadAppModule({ keepStore = false, lockClient = null } = {}) {
   (0, eval)(LOCK_PARAMS_SRC);
   (0, eval)(NORMALIZE_SRC);
   (0, eval)(RECORDS_SRC);
@@ -115,7 +118,7 @@ export function loadAppModule({ keepStore = false } = {}) {
   if (!keepStore) {
     // The store's write entry points hold the data lock (stage 2 Task 8); app tests have no
     // background, so the store gets the in-process lock double (like loadStoreModule).
-    globalThis.LithiumStoreBootConfig = { lockClient: createInProcessLockClient() };
+    globalThis.LithiumStoreBootConfig = { lockClient: lockClient || createInProcessLockClient() };
     try {
       (0, eval)(STORE_SRC);
     } finally {

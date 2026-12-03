@@ -28,7 +28,7 @@ function boot(initial = {}, { failures = {}, lockClient } = {}) {
   // get stays late-bound so a test can patch cs.storage.local.get after boot().
   const area = { get: failures.get ?? ((keys) => local.get(keys)), set: setSpy, remove: removeSpy };
   client = lockClient ?? createInProcessLockClient();
-  store = loadStoreModule({ storage: { local: area }, lockClient: client, loader: 'v2' });
+  store = loadStoreModule({ storage: { local: area }, lockClient: client });
   events = [];
   store.subscribe((e) => events.push(e.source ? `${e.type}:${e.source}` : e.type));
   return store;
@@ -273,7 +273,7 @@ describe('load state matrix (spec §4.3)', () => {
       return out;
     }, set: setSpy, remove: removeSpy };
     unloadStoreModule();
-    store = loadStoreModule({ storage: { local: area }, lockClient: createInProcessLockClient(), loader: 'v2' });
+    store = loadStoreModule({ storage: { local: area }, lockClient: createInProcessLockClient() });
     expect((await store.load()).load).toBe('ok');
     expect(setSpy).not.toHaveBeenCalled();
     expect(store.snapshot().fields.items).toEqual([link()]);
@@ -662,7 +662,7 @@ describe('two pages against the real broker (stage-0 world)', () => {
   });
 
   async function openStorePage() {
-    const scripts = STORE_SCRIPTS.flatMap((f) => (f === 'store.js' ? ['test/fixtures/store-loader-v2.js', f] : [f]));
+    const scripts = [...STORE_SCRIPTS];
     const page = await world.openPage({ scripts });
     page.run("I18N.setLang('zh-CN');");
     return page;

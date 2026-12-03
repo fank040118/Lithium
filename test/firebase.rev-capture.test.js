@@ -39,16 +39,19 @@ function deferred() {
   return { promise, resolve };
 }
 
-// Suspend the first storage write that lands the cloud items. `reached`
-// resolves once the landing is parked inside that write; `release()` lets it
-// finish. Every other write passes straight through.
+// Suspend the landing after its data write: the first write of the baseline
+// key (the landing's bookkeeping, after replace() assigned the cloud items).
+// Since stage 2 Task 11 an edit cannot interleave with the data write itself
+// (both hold the data lock), so "an edit during the landing" is one made while
+// the landing's remaining awaits run. `reached` resolves once the landing is
+// parked there; `release()` lets it finish. Every other write passes through.
 function holdLandingWrite(storage) {
   const realSet = storage.storage.local.set;
   const reached = deferred();
   const gate = deferred();
   let held = false;
   storage.storage.local.set = async (values) => {
-    if (!held && values && 'startpage_items' in values) {
+    if (!held && values && '_fb_cloud_update_time' in values) {
       held = true;
       reached.resolve();
       await gate.promise;
@@ -88,7 +91,6 @@ afterEach(() => {
   delete globalThis.applyMainGridColumns;
   delete globalThis.render;
   delete globalThis.getSelectedEngine;
-  delete globalThis.sanitizeItemsShape;
   document.body.innerHTML = '';
 });
 
