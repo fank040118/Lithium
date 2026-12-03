@@ -647,17 +647,32 @@ async function _refreshSyncedCid() {
   return view ? view.syncedCid || null : null;
 }
 
-// Rulings R-DC1 / R-DC2: the stored sync view names, for the signed-in
-// account, the cloud version whose content is the record syncedCid — every
-// write of a Known baseline (upload success, landing, adoption) writes the
-// synced cid in the same store write. `raw`, when given, must be that very
-// version (a GET's updateTime, string-equal).
+// Rulings R-DC1 / R-DC2: the stored sync view is a Known baseline of the
+// signed-in account with a synced cid. `raw`, when given, must be that very
+// version (a GET's updateTime, string-equal). The pair is not always exact:
+// _adoptCloudVersion without a syncedCid (the auto "unchanged" path,
+// cloudEmpty) keeps the stored synced cid, and a cross-page race can store a
+// newer cid with an older baseline. Such a mismatched pair's baseline is
+// always OLDER than the cloud version, so it is caught either way: a PATCH on
+// it fails its precondition, and a pull sees GET != stored baseline and
+// compares. R-DC1 also sits after the !doc.fields branch (an empty cloud is
+// never fast-forwarded); R-DC2 additionally requires the stored baseline to
+// be newer than the cloud version its conflict saw (_storedNewerThan).
 function _viewDescribesCloud(view, raw) {
   if (!view || !view.baseline || view.baseline.kind !== 'known') return false;
   if (!_uid || view.baseUid !== _uid) return false;
   if (typeof view.syncedCid !== 'string' || !view.syncedCid) return false;
   if (!_knownBaseline(view.baseline.raw)) return false;
   return raw === undefined || view.baseline.raw === raw;
+}
+
+// R-DC2: the stored Known baseline is strictly newer (ns) than the pending
+// conflict's cloud version. An unparsable side (or a cloud-absent pending
+// without a raw) is never newer: the conflict is kept.
+function _storedNewerThan(view, cloudRaw) {
+  const stored = _parseUpdateTimeNs(view.baseline.raw);
+  const seen = typeof cloudRaw === 'string' ? _parseUpdateTimeNs(cloudRaw) : null;
+  return stored !== null && seen !== null && stored > seen;
 }
 
 // The record is the stored synced one or a descendant of it.
@@ -2571,43 +2586,58 @@ function _onStoreEvent(event) {
 }
 
 // A sync event (or, while a conflict is pending, a data event): re-read the
-// stored sync view. The synced cid follows it as before. Then, only when
-// nothing else wrote the in-memory view during the read (_syncViewSeq) and
-// the stored view names this account's cloud version (_viewDescribesCloud):
+// stored sync view. Only a read that nothing else's write of the in-memory
+// view overlapped (_syncViewSeq) is used: the synced cid follows it as
+// before. Then, when the stored view names this account's cloud version
+// (_viewDescribesCloud):
 //  - R-DC2: a pending conflict whose local record is exactly the stored
-//    synced one is stale — another page has since uploaded this very record
-//    (or landed the cloud onto it), so local == cloud. It is dropped, the view
+//    synced one, under a stored baseline strictly newer than the cloud
+//    version the conflict saw, is stale — another page has since uploaded
+//    this very record (or landed the cloud onto it), so local == cloud. A
+//    view not newer than the conflict (e.g. a cloudEmpty adoption keeping the
+//    old synced cid) proves nothing and keeps it. It is dropped, the view
 //    adopted, and auto-sync resumes; _updateSyncUI closes the dialog and the
 //    hint. Not for an account-switch conflict (the user must pick a side for
 //    the new account) nor while the store is initializing, read-only or
 //    quarantined.
-//  - R-DC1 direction 2: with no conflict pending and the local record the
-//    synced one or a descendant, the stored baseline is adopted into memory
+//  - R-DC1 direction 2: with no conflict pending, the store not quarantined
+//    (D5c; as R-DC1) and the local record the synced one or a descendant, the stored baseline is adopted into memory
 //    with the synced cid, so this page's next upload proceeds instead of a
 //    recovery pull. Without the sync lock this may race another write; the
 //    cloud side is still guarded by the PATCH precondition, and a 412 goes
 //    through the recovery pull's fast-forward (R-DC1).
 async function _afterSyncEvent() {
-  const epoch = _authEpoch;
-  const seq = _syncViewSeq;
-  const view = await _readSyncView();
-  if (!view || epoch !== _authEpoch) return;
-  const untouched = seq === _syncViewSeq;
+  // A read overlapped by another write of the in-memory view may be older
+  // than what that write put there: read once more; if it is overlapped again
+  // leave memory to those writers (each wrote from its own fresh read).
+  let epoch;
+  let view;
+  let untouched = false;
+  for (let attempt = 0; attempt < 2 && !untouched; attempt += 1) {
+    epoch = _authEpoch;
+    const seq = _syncViewSeq;
+    view = await _readSyncView();
+    if (!view || epoch !== _authEpoch) return;
+    untouched = seq === _syncViewSeq;
+  }
+  if (!untouched) return;
   _syncedCid = view.syncedCid || null;
   _syncViewSeq += 1;
-  if (!untouched || !_viewDescribesCloud(view)) return;
+  if (!_viewDescribesCloud(view)) return;
   const record = _storeSnapshot();
   if (!record || record.fields === null) return;
   if (_conflictPending) {
     if (_conflictPending.isAccountSwitch) return;
     if (_storeInitializing() || _storeReadOnly() || _storeQuarantined()) return;
     if (record.cid !== view.syncedCid) return;
+    if (!_storedNewerThan(view, _conflictPending.cloudRaw)) return;
     _adoptSyncView(view, epoch);
     _clearConflictPending();
     _updateSyncUI(_updateTimeToMs(view.baseline.raw));
     if (_isDirty()) scheduleSyncToCloud();
     return;
   }
+  if (_storeQuarantined()) return;
   if (_isOrDescends(record, view.syncedCid)) _adoptSyncView(view, epoch);
 }
 

@@ -210,6 +210,68 @@ describe('R-DC1: cross-page descendant fast-forward', () => {
     expect(conflictOf(a)).toBeNull();
     expect(storedRecord(world).fields.items.map((i) => i.name)).toEqual(['One', 'FromB']);
   });
+
+  it('auto pull in the eligible state fast-forwards (control for the gates below)', async () => {
+    const { world, a } = await eligibleState();
+    await S.runSettled(world, a, 'syncFromCloud()');
+    expect(conflictOf(a)).toBeNull();
+    expect(memBaseline(a)).toBe(world.cloud.getDoc(S.UID).updateTime);
+  });
+
+  it('no fast-forward while a conflict is pending (pending rules: the baseline does not move)', async () => {
+    const { world, a } = await eligibleState();
+    await S.runSettled(world, a, "syncFromCloud({ mode: 'forced', trigger: 'manual-pull' })");
+    expect(conflictOf(a)).not.toBeNull();
+    const before = memBaseline(a);
+    expect(before).not.toBe(world.cloud.getDoc(S.UID).updateTime);
+    await S.runSettled(world, a, 'syncFromCloud()');
+    expect(conflictOf(a)).not.toBeNull();
+    expect(memBaseline(a)).toBe(before);
+  });
+
+  it('no fast-forward while a fork is uncompared (D29)', async () => {
+    const { world, a } = await eligibleState();
+    // Stands in for the store's fork event (the counter its handler bumps).
+    a.run('_forkSeq += 1');
+    await S.runSettled(world, a, 'syncFromCloud()');
+    expect(conflictOf(a)).not.toBeNull();
+    expect(cloudNames(world)).toEqual(['One', 'FromB']);
+  });
+
+  it('stored baseUid != current uid: neither direction 2 nor the fast-forward applies', async () => {
+    const { world, pages: [a, b] } = await signedInPages(2);
+    world.storage.dropEvents(a.id, 1000);
+    await S.runSettled(world, b, editItem('l2', { name: 'FromB' }));
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    world.storage.dropEvents(a.id, 0);
+    const stale = memBaseline(a);
+    const t1 = world.cloud.getDoc(S.UID).updateTime;
+    expect(stale).not.toBe(t1);
+    // Another page's view now names another account; A gets this sync event.
+    await S.runSettled(world, b, "LithiumStore.updateSync((view) => ({ ...view, baseUid: 'other-uid' }))");
+    await world.clock.advance(200);
+    expect(memBaseline(a)).toBe(stale); // direction 2 did not adopt it
+    await S.runSettled(world, a, editItem('l1', { name: 'FromA' }));
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    expect(conflictOf(a)).not.toBeNull(); // the recovery pull compared
+    expect(cloudNames(world)).toEqual(['One', 'FromB']);
+  });
+
+  it('an account switch no other page completed still asks the user (no fast-forward)', async () => {
+    const world = S.newWorld();
+    const doc = world.cloud.setDoc(S.UID, S.docFields([{ ...L1, name: 'Remote' }, L2]));
+    // The stored view is the cloud's very version, the record a dirty descendant of its synced cid,
+    // but the baseline belongs to another account.
+    world.storage.seed({
+      ...S.signedInSeed({ items: [L1, L2], baselineTime: doc.updateTime, baselineUid: 'other-uid' }),
+      ...seedStoreRecords(S.docFields([L1, L2]), { dirty: true }),
+    });
+    const a = await world.openPage();
+    await world.openPage();
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    expect(conflictOf(a)).toMatchObject({ isAccountSwitch: true });
+    expect(cloudNames(world)).toEqual(['Remote', 'Two']);
+  });
 });
 
 describe('R-DC2: a stale pending conflict is dropped', () => {
@@ -280,5 +342,60 @@ describe('R-DC2: a stale pending conflict is dropped', () => {
     await world.clock.advance(S.DEBOUNCE_MS);
 
     expect(conflictOf(a)).toMatchObject({ isAccountSwitch: true });
+  });
+  it('through the data event: the record catches up after the sync view arrived', async () => {
+    const { world, a, b } = await bothInConflict();
+    // B's next record reaches A late; B's upload of it (choose-local) arrives first.
+    world.storage.delayEvents(a.id, 5000);
+    await S.runSettled(world, b, editItem('l2', { name: 'FromB' }));
+    world.storage.delayEvents(a.id, 0);
+    await S.runSettled(world, b, "fbResolveSyncConflict('local')");
+    await world.clock.advance(200);
+    expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
+    expect(conflictOf(a)).not.toBeNull(); // A's record is not that one yet
+    await world.clock.advance(5000);
+    expect(conflictOf(a)).toBeNull();
+    expect(dialogOpen(a)).toBe(false);
+  });
+
+  it.each([['equal to', 0], ['older than', -1]])('a stored baseline %s the conflict\'s cloud version keeps the conflict', async (_, which) => {
+    const { world, a, b } = await bothInConflict();
+    const pending = conflictOf(a);
+    const raw = which === 0 ? pending.cloudRaw : S.STALE_UPDATE_TIME;
+    // A view naming A's record as synced, but not newer than what the conflict saw.
+    await S.runSettled(world, b, `LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(raw)} }, baseUid: ${JSON.stringify(S.UID)}, syncedCid: LithiumStore.snapshot().cid }))`);
+    await world.clock.advance(200);
+    expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
+    expect(conflictOf(a)).not.toBeNull();
+    expect(dialogOpen(a)).toBe(true);
+  });
+});
+
+describe('_syncViewSeq: an overlapped sync-view read', () => {
+  it('a stale read does not overwrite a newer adoption', async () => {
+    const { world, pages: [a, b] } = await signedInPages(2);
+    const t0 = memBaseline(a);
+    // A's next sync-view read is held after it resolved (with the T0 view). LithiumStore is frozen,
+    // so the page's own wrapper (a global function binding) is swapped for this one read.
+    a.run(`(() => {
+      const orig = _readSyncView;
+      _readSyncView = function (...args) {
+        _readSyncView = orig;
+        const p = orig.apply(this, args);
+        return new Promise((resolve) => { globalThis.__releaseRead = () => resolve(p); });
+      };
+      globalThis.__heldEvent = _afterSyncEvent();
+    })()`);
+    await world.clock.advance(200);
+    // B uploads: A's own sync event reads (unheld) and adopts the newer view.
+    await S.runSettled(world, b, editItem('l2', { name: 'FromB' }));
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    const t1 = world.cloud.getDoc(S.UID).updateTime;
+    expect(t1).not.toBe(t0);
+    expect(memBaseline(a)).toBe(t1);
+    // The held, older read lands now.
+    await S.runSettled(world, a, '(__releaseRead(), __heldEvent)');
+    expect(memBaseline(a)).toBe(t1);
+    expect(json(a, '_syncedCid')).toBe(storedSync(world).syncedCid);
   });
 });
