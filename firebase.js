@@ -1033,7 +1033,8 @@ function _canonicalJson(v) {
 function _compareSnapshots(local, cloud) {
   const skippedFields = [];
   const sameJson = (a, b) => _canonicalJson(a) === _canonicalJson(b);
-  const cloudLossy = _normalizeCloudSnapshot(cloud).lossy;
+  const cloudNormalized = _normalizeCloudSnapshot(cloud);
+  const cloudLossy = cloudNormalized.lossy;
 
   // items: must be an array; both sides normalized like a landing (D12).
   let itemsEqual = true;
@@ -1070,15 +1071,16 @@ function _compareSnapshots(local, cloud) {
     clocksEqual = sameJson(local.clocks, cloud.clocks);
   }
 
-  // grid_columns: must be a finite number; compared after clamping.
+  // grid_columns: the value a landing would adopt (review m1), i.e. the cloud
+  // through normalize (a numeric string is parsed, then clamped); undefined is
+  // "no opinion". Comparing anything else could call a differing value equal
+  // and let the landing overwrite an un-uploaded local change.
   let columnsEqual = true;
-  if (typeof cloud.grid_columns !== 'number' || !Number.isFinite(cloud.grid_columns)) {
+  const cloudColumns = cloudNormalized.fields.grid_columns;
+  if (cloudColumns === undefined) {
     skippedFields.push('grid_columns');
   } else {
-    const clamp = typeof globalThis.clampMainGridColumns === 'function'
-      ? globalThis.clampMainGridColumns
-      : (v) => v;
-    columnsEqual = clamp(local.grid_columns) === clamp(cloud.grid_columns);
+    columnsEqual = LithiumNormalize.clampMainGridColumns(local.grid_columns) === cloudColumns;
   }
 
   return {

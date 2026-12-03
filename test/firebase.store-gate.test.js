@@ -470,3 +470,52 @@ describe('lossy cloud data (D12, §6.7)', () => {
     expect(counts.patch).toBe(0);
   });
 });
+
+// Review m1 (revision of the stage-1 grid_columns ruling): comparison and landing read the cloud's
+// grid_columns through the same normalize, so a numeric string is compared as the number a landing
+// would adopt. A differing parsed value is a real difference: dirty local → conflict, clean → land.
+describe('cloud grid_columns as a numeric string (review m1)', () => {
+  const gridDoc = (gridColumns) => {
+    const doc = firestoreDoc(fb, { items: [link('a')] });
+    // _fromFV JSON-parses a stringValue, so only a JSON string decodes to the string '9'.
+    doc.fields.grid_columns = { stringValue: JSON.stringify(gridColumns) };
+    return doc;
+  };
+  const snap = (gridColumns) => ({ items: [link('a')], engines: [], selected_engine: 'google', clocks: [], grid_columns: gridColumns });
+
+  it('compares the parsed value: equal when it matches, different otherwise, skipped when unparseable', async () => {
+    await boot();
+    stubStore();
+    expect(fb._compareSnapshots(snap(9), snap('9'))).toEqual({ equal: true, skippedFields: [] });
+    expect(fb._compareSnapshots(snap(10), snap('9'))).toEqual({ equal: false, skippedFields: [] });
+    expect(fb._compareSnapshots(snap(10), snap('abc'))).toEqual({ equal: true, skippedFields: ['grid_columns'] });
+  });
+
+  it('a dirty local grid change over a differing cloud string is a conflict, not overwritten', async () => {
+    await boot({ localItems: [link('a')] });
+    await realStore();
+    globalThis.mainGridColumns = 10;
+    storage._data.startpage_grid_columns = 10;
+    await fb.markLocalCloudDataChanged();
+    cloudDoc = gridDoc('9');
+
+    const pull = await fb._runPullTask({ mode: 'forced' });
+
+    expect(pull).toEqual({ applied: false, outcome: 'conflict' });
+    expect(globalThis.mainGridColumns).toBe(10);
+    expect(storage._data.startpage_grid_columns).toBe(10);
+    expect(fb._isDirty()).toBe(true);
+  });
+
+  it('a clean local lands the parsed cloud value', async () => {
+    await boot({ localItems: [link('a')] });
+    await realStore();
+    cloudDoc = gridDoc('9');
+
+    const pull = await fb._runPullTask({ mode: 'forced' });
+
+    expect(pull).toEqual({ applied: true, outcome: 'applied' });
+    expect(globalThis.mainGridColumns).toBe(9);
+    expect(storage._data.startpage_grid_columns).toBe(9);
+  });
+});
