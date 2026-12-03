@@ -358,7 +358,10 @@
     const w = await storeWriters.settleUncertain(
       await storeWriters.writeLocked([grant], () => area.set({ [KEYS.quarantine]: next })), area, { [KEYS.quarantine]: next });
     if (w !== 'ok') return { ...storeWriters.writeStatus(w), events };
-    return { status: 'ok', events: [...events, ...adoptQuarantineRead(parseQuarantine(next))] };
+    // source 'self': this page wrote the consent (firebase.js uploads what it held back only here,
+    // ruling R-T13e; other pages adopt the same record through the storage listener).
+    const consented = adoptQuarantineRead(parseQuarantine(next)).map((e) => ({ ...e, source: 'self' }));
+    return { status: 'ok', events: [...events, ...consented] };
   }
 
   function emitAll(events) {

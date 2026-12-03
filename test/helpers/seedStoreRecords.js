@@ -12,8 +12,8 @@ import vm from 'node:vm';
 // lithium_sync_transit with that syncedCid (true: the record's own cid, i.e. clean; null: none, a
 // record with no synced ancestor). Task 13 (ruling F11):
 //  - `dirty: true`: a dirty descendant of a synced parent (anc [cid, parent], syncedCid = parent),
-//    i.e. an edit made on top of the synced record not uploaded yet; it sets syncedCid itself, so
-//    passing `syncedCid` too throws;
+//    i.e. an edit made on top of the synced record not uploaded yet; it sets syncedCid and anc
+//    itself, so passing `syncedCid` or `record.anc` too throws;
 //  - `pristine`: the record's pristine flag (D7: defaults never edited);
 //  - `baseline`: the persisted cloud baseline keys (raw updateTime, 'absent'; ms key derived), plus
 //    `baseUid` for the baseline account.
@@ -50,6 +50,7 @@ let seq = 0;
 
 export function seedStoreRecords(fields = {}, { record = {}, syncedCid = null, dirty = false, pristine, baseline, baseUid } = {}) {
   if (dirty && syncedCid !== null) throw new TypeError('seedStoreRecords: `dirty` sets the syncedCid itself');
+  if (dirty && record.anc !== undefined) throw new TypeError('seedStoreRecords: `dirty` sets the anc itself');
   seq += 1;
   const cid = typeof record.cid === 'string' ? record.cid : `seed-cid-${seq}`;
   const seed = {

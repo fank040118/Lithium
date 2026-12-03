@@ -100,7 +100,7 @@ describe("resolve('continue') against the locked re-read", () => {
     expect(await store.quarantine.resolve('continue', { prompted: store.quarantine.get() })).toBe('ok');
     expect(h.cs._data.lithium_quarantine).toMatchObject({ cloudBackupKeys: ['lithium_backup_7'], consent: { at: NOW } });
     expect(store.status().quarantined).toBe(false);
-    expect(h.eventNames()).toEqual(['quarantine']);
+    expect(h.eventNames()).toEqual(['quarantine:self']); // the consenting page's own event (R-T13e)
   });
 
   it('resolve continue after another page consented writes nothing', async () => {

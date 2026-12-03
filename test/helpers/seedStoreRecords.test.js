@@ -49,6 +49,7 @@ describe('seedStoreRecords', () => {
   it('dirty refuses an explicit syncedCid, follows a record cid override, and seeds an Absent baseline', () => {
     const R = records();
     expect(() => seedStoreRecords({}, { dirty: true, syncedCid: true })).toThrow(TypeError);
+    expect(() => seedStoreRecords({}, { dirty: true, record: { anc: ['x'] } })).toThrow(TypeError);
     const seed = seedStoreRecords({}, { dirty: true, record: { cid: 'mine' }, baseline: 'absent' });
     expect(seed.lithium_data.anc).toEqual(['mine', 'mine-parent']);
     expect(R.isValidDataRecord(seed.lithium_data)).toBe(true);

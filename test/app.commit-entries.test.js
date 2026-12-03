@@ -304,6 +304,28 @@ describe('cloud landing through replace (D10, review I2)', () => {
     expect(a.run('fbGetSyncConflict()')).not.toBeNull();
   });
 
+  // Ruling R-T13e (R-T13c, review m1): consent on a cloud lossy landing uploads the normalized form
+  // once, from the page that consented; the other page sees the quarantine lift and leaves it.
+  it('consent on a cloud lossy landing uploads once, from the consenting page only', async () => {
+    const { world, pages: [a, b] } = await syncedWorld({ pages: 2 });
+    world.cloud.setDoc(S.UID, S.docFields([...S.CLOUD_ITEMS, { id: 'x', type: 'mystery', name: 'Future' }]));
+    expect(await S.runSettled(world, a, "syncFromCloud({ mode: 'forced' })")).toBe(true);
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    expect(a.run('LithiumStore.status().quarantined')).toBe(true);
+    expect(b.run('LithiumStore.status().quarantined')).toBe(true);
+    expect(S.requestsOf(world.cloud, 'PATCH')).toHaveLength(0);
+
+    const opsBefore = S.requestOps(world.cloud).length;
+    expect(await S.runSettled(world, a, "LithiumStore.quarantine.resolve('continue')")).toBe('ok');
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+
+    expect(b.run('LithiumStore.status().quarantined')).toBe(false);
+    // One PATCH and nothing else: page B neither re-lands nor uploads (no rejected PATCH, no GET).
+    expect(S.requestOps(world.cloud).slice(opsBefore).filter((op) => op === 'GET' || op === 'PATCH')).toEqual(['PATCH']);
+    expect(S.requestsOf(world.cloud, 'PATCH')).toHaveLength(1);
+    expect(world.cloud.getDoc(S.UID).fields.items).toEqual(S.CLOUD_ITEMS);
+  });
+
   it('two pages landing the same cloud content at once raise no conflict', async () => {
     const { world, pages: [a, b] } = await syncedWorld({ pages: 2 });
     world.cloud.setDoc(S.UID, S.docFields(S.CLOUD_ITEMS));

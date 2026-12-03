@@ -416,6 +416,67 @@ describe('B2 re-checked at the payload (R-T13d)', () => {
   });
 });
 
+// Ruling R-T13e: the payload re-check is unconditional, and what counts as judged is what the
+// internal pull itself judged (not a snapshot read after it returned); a fork seen after the pull's
+// snapshot is not covered by its compare.
+describe('B2 after an internal pull (R-T13e)', () => {
+  // A dirty record whose content equals the cloud except for clocks, which the cloud has no opinion
+  // on: the baseline pull (Unknown baseline) compares it equal and lands it as a dirty descendant,
+  // so the upload goes on to PATCH. `duringAdopt` runs once, right after that landing's write, while
+  // the pull's bookkeeping re-reads the sync view.
+  async function bootLanding(duringAdopt) {
+    const local = fields(LOCAL_ITEMS, { clocks: [{ id: 'c1', tz: 'Asia/Tokyo', key: 'tokyo' }] });
+    const booted = await boot({ seed: seedStoreRecords(local, { dirty: true }), baseline: null });
+    const cloudFields = fields(LOCAL_ITEMS);
+    delete cloudFields.clocks;
+    booted.net.doc = firestoreDoc(booted.fb, cloudFields, SEED_UPDATE_TIME);
+    const storageLocal = booted.storage.storage.local;
+    const realSet = storageLocal.set;
+    const realGet = storageLocal.get;
+    let armed = false;
+    let fired = false;
+    storageLocal.set = async (values) => {
+      await realSet(values);
+      if (!fired && values && 'lithium_data' in values && values.lithium_data.anc.length === 2) armed = true;
+    };
+    storageLocal.get = async (keys) => {
+      const read = await realGet(keys);
+      if (armed && Array.isArray(keys) && keys.includes('lithium_sync_transit') && !keys.includes('lithium_data')) {
+        armed = false;
+        fired = true;
+        await duringAdopt(booted);
+      }
+      return read;
+    };
+    return booted;
+  }
+
+  it('another page\'s rebuild adopted while the landing\'s bookkeeping runs is compared, not PATCHed', async () => {
+    const { fb, net, store } = await bootLanding(async ({ storage, store: s }) => {
+      // Another page rebuilt the record right after our landing (a new chain, not a fork).
+      storage._data.lithium_data = seedStoreRecords(fields(LOCAL_ITEMS, { grid_columns: 11 }), { record: { cid: 'rebuilt', anc: ['rebuilt'] } }).lithium_data;
+      await s.refresh();
+    });
+
+    await expect(fb.syncToCloud()).resolves.toEqual({ ok: true, skipped: true, reason: 'conflict' });
+
+    expect(store.snapshot().cid).toBe('rebuilt');
+    expect(net.log).toEqual(['GET', 'GET']);
+    expect(net.patches).toEqual([]);
+  });
+
+  // The first fork makes the baseline pull a compare; a second one arrives after that pull took its
+  // snapshot, so the pull does not cover it.
+  it('a fork event arriving during the internal pull makes the upload compare again first', async () => {
+    const fork = (page) => page._onStoreEvent({ type: 'fork', cid: 'c', overwrittenCid: 'o', overwrittenWriter: 'w', mine: false });
+    const { fb, net } = await bootLanding(({ fb: page }) => { fork(page); });
+    fork(fb);
+
+    await expect(fb.syncToCloud()).resolves.toMatchObject({ ok: true, skipped: false });
+    expect(net.log).toEqual(['GET', 'GET', 'PATCH']);
+  });
+});
+
 describe('D29: a fork event forces a compare', () => {
   it('fork event forces a compare before the next upload', async () => {
     vi.useFakeTimers();

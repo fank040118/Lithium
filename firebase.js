@@ -830,8 +830,11 @@ let _lastCloudTs = 0;
 // re-read it fresh (_refreshSyncedCid); this copy serves the synchronous
 // scheduling checks and follows the store's sync events.
 let _syncedCid = null;
-// Set by the store's fork event (D29): the next upload compares first.
-let _forkComparePending = false;
+// D29 fork events: _forkSeq counts those seen; _forkComparedSeq is the count as
+// of the snapshot of the last pull that compared (or found the cloud empty).
+// A fork not yet covered (_forkSeq !== _forkComparedSeq) makes uploads compare.
+let _forkSeq = 0;
+let _forkComparedSeq = 0;
 // _syncState and _lastSyncError are consumed by _updateSyncUI in Task 3.
 let _syncState = 'idle';  // 'idle' | 'uploading' | 'downloading' | 'error'
 let _lastSyncError = null;
@@ -1540,8 +1543,8 @@ async function _uploadTask(ctx, { manual }) {
   // upload after a fork event (D29). Choose-local and choose-cloud's import
   // are exempt: they are the user's decision after a comparison.
   const compareFirst = _needsCompare(record, syncedCid);
-  // The record this task has judged (R-T13d): checked here, or compared by a pull below.
-  ctx.judgedCid = record ? record.cid : null;
+  // The record an internal pull found the cloud empty for (importable, R-T13e).
+  ctx.importCid = null;
 
   // A read-only page (failed storage read) holds no real data; uploading it
   // would overwrite the real cloud document — an unrecoverable direction.
@@ -1565,8 +1568,7 @@ async function _uploadTask(ctx, { manual }) {
     const pull = await _pullCore(ctx, {
       mode: 'forced', trigger: 'baseline', compareWhenClean: manual || compareFirst, reuseStorageRead: true,
     });
-    if (compareFirst) _forkComparePending = false;
-    _noteJudged(ctx);
+    _noteJudged(ctx, pull);
     const stop = _uploadStopAfterPull(pull);
     if (stop) return stop;
   } else if (decision === 'recovery-pull') {
@@ -1576,8 +1578,7 @@ async function _uploadTask(ctx, { manual }) {
     const pull = await _pullCore(ctx, {
       mode: 'forced', trigger: 'upload-precondition', compareWhenClean: manual || compareFirst, reuseStorageRead: true,
     });
-    if (compareFirst) _forkComparePending = false;
-    _noteJudged(ctx);
+    _noteJudged(ctx, pull);
     const stop = _uploadStopAfterPull(pull);
     if (stop) return stop;
   } else if (decision !== 'proceed') {
@@ -1587,8 +1588,7 @@ async function _uploadTask(ctx, { manual }) {
     const pull = await _pullCore(ctx, {
       mode: 'forced', trigger: 'upload-compare', compareWhenClean: true, reuseStorageRead: true,
     });
-    _forkComparePending = false;
-    _noteJudged(ctx);
+    _noteJudged(ctx, pull);
     const stop = _uploadStopAfterPull(pull);
     if (stop) return stop;
   }
@@ -1601,8 +1601,7 @@ async function _uploadTask(ctx, { manual }) {
   if (ctx.budget.recoveryGet <= 0) return { uploaded: false, reason: 'retry-exhausted' };
   ctx.budget.recoveryGet -= 1;
   const pull = await _pullCore(ctx, { mode: 'forced', trigger: 'upload-compare', compareWhenClean: true });
-  _forkComparePending = false;
-  _noteJudged(ctx);
+  _noteJudged(ctx, pull);
   const stop = _uploadStopAfterPull(pull);
   if (stop) return stop;
   const retry = await _pushWithRecovery(ctx, { compareWhenClean: manual, requireDescent: true });
@@ -1612,16 +1611,31 @@ async function _uploadTask(ctx, { manual }) {
 
 // D7 / review B2: a dirty record that does not descend from the synced one, or
 // any upload after a fork event (D29), is compared with the cloud before a PATCH.
-// After an upload task's internal pull (which compared or landed the record on
-// display): that record counts as judged for the payload re-check.
-function _noteJudged(ctx) {
-  const snap = _storeSnapshot();
-  ctx.judgedCid = snap ? snap.cid : null;
+// After an upload task's internal pull: the record the pull itself judged
+// (ctx.judgedCid, set by _pullCore, never a snapshot read afterwards, R-T13e). Only
+// a cloud-empty result makes that record importable as it is: there is nothing
+// in the cloud a non-descendant could overwrite. Every other judged record is a
+// landed one, which descends from the synced cid by construction.
+function _noteJudged(ctx, pull) {
+  ctx.importCid = pull && pull.outcome === 'cloud-empty' ? ctx.judgedCid : null;
+}
+
+// A pull compared a snapshot taken when _forkSeq was `seq`: forks up to then are covered.
+function _noteForkCompared(seq) {
+  if (seq > _forkComparedSeq) _forkComparedSeq = seq;
+}
+
+function _forkUncompared() {
+  return _forkSeq !== _forkComparedSeq;
+}
+
+// A dirty record that does not descend from the synced one.
+function _nonDescendant(record, syncedCid) {
+  return _isDirtyAgainst(record, syncedCid) && !LithiumRecords.descends(record.anc, syncedCid);
 }
 
 function _needsCompare(record, syncedCid) {
-  if (_forkComparePending) return true;
-  return _isDirtyAgainst(record, syncedCid) && !LithiumRecords.descends(record.anc, syncedCid);
+  return _forkUncompared() || _nonDescendant(record, syncedCid);
 }
 
 // What an upload does after one of its internal pulls (baseline or recovery).
@@ -1697,7 +1711,7 @@ async function _pushWithRecovery(ctx, {
     const pull = await _pullCore(ctx, {
       mode: 'forced', trigger: 'upload-precondition', compareWhenClean,
     });
-    _noteJudged(ctx);
+    _noteJudged(ctx, pull);
     const next = afterRecoveryPull(pull);
     if (next.stop) return next.stop;
     pre = next.precondition;
@@ -1712,10 +1726,11 @@ async function _pushWithRecovery(ctx, {
 // that re-read and the token await.
 // precondition: explicit { updateTime } | { exists: false }; defaults to the
 // in-memory baseline at send time.
-// requireDescent (ruling R-T13d): the B2 / fork condition is judged again on the
-// record the payload is taken from, in the I4 block. A record other than the
-// one the task judged (ctx.judgedCid) that needs a compare, or a fork event
-// since, is never PATCHed: the result is { uploaded: false, reason: 'compare-needed' }.
+// requireDescent (rulings R-T13d, R-T13e): the B2 / fork condition is judged
+// again, unconditionally, on the record the payload is taken from, in the I4
+// block. A dirty non-descendant (unless an internal pull of this task found the
+// cloud empty for exactly that record: the import) or a fork event no compare
+// has covered is never PATCHed: { uploaded: false, reason: 'compare-needed' }.
 async function _pushCore(ctx, { precondition, requireDescent = false } = {}) {
   const token = await _getToken();
 
@@ -1745,8 +1760,8 @@ async function _pushCore(ctx, { precondition, requireDescent = false } = {}) {
     _updateSyncUI();
     return { uploaded: false, reason: 'storage-read-only' };
   }
-  if (requireDescent && (_forkComparePending
-      || (record.cid !== ctx.judgedCid && _needsCompare(record, _syncedCid)))) {
+  if (requireDescent && (_forkUncompared()
+      || (_nonDescendant(record, _syncedCid) && record.cid !== ctx.importCid))) {
     _syncState = 'idle';
     _updateSyncUI();
     return { uploaded: false, reason: 'compare-needed' };
@@ -1866,6 +1881,10 @@ function syncToCloud(options = {}) {
 async function _pullCore(ctx, {
   mode, trigger, compareWhenClean = false, reuseStorageRead = false, expectedLocal = null, relanded = false,
 }) {
+  // ctx.judgedCid (ruling R-T13e): set by this pull to the record it compared
+  // and landed / adopted, or saw an empty cloud for; null otherwise. Read by the
+  // calling upload task (_noteJudged), never derived from a later snapshot.
+  ctx.judgedCid = null;
   const sessionChanged = () => {
     _syncState = 'idle';
     _updateSyncUI();
@@ -1910,11 +1929,18 @@ async function _pullCore(ctx, {
   // baseline, so subsequent automatic uploads are allowed again. A 404
   // (Absent) and an existing document without fields (Known) are distinct
   // baselines (I2).
+  // judgedCid: the record on display when the empty cloud was seen (an upload
+  // task may import exactly that one); a fork seen by then is covered too, as
+  // there is nothing in the cloud to overwrite (ruling R-T13e).
   const cloudEmpty = async (baseline, cloud) => {
+    const judged = _storeSnapshot();
+    const forkSeq = _forkSeq;
     _syncState = 'idle';
     _updateSyncUI();
     if (!(await _adoptCloudVersion(ctx, baseline))) return sessionChanged();
     _clearConflictPending();
+    _noteForkCompared(forkSeq);
+    ctx.judgedCid = judged && typeof judged.cid === 'string' ? judged.cid : null;
     return { applied: false, outcome: 'cloud-empty', cloud };
   };
 
@@ -1981,6 +2007,8 @@ async function _pullCore(ctx, {
   const syncedCidNow = expectedLocal ? null : await _refreshSyncedCid();
   if (!ctx.alive()) return sessionChanged();
   const local = expectedLocal || store.snapshot();
+  // A fork seen after this snapshot is not covered by the compare below (R-T13e).
+  const forkSeqAtSnapshot = _forkSeq;
   const dirty = !expectedLocal && _isDirtyAgainst(local, syncedCidNow);
   // D7 / review B2: a dirty record that does not descend from the synced one
   // (shell rebuild, untrusted migration, partial write) is compared first.
@@ -2050,6 +2078,7 @@ async function _pullCore(ctx, {
   let skippedFields = [];
   if (mode !== 'resolve-cloud' && (pendingRules || dirty || compareWhenClean)) {
     const { equal, skippedFields: skipped } = _compareSnapshots(local.fields, cloudSnap);
+    _noteForkCompared(forkSeqAtSnapshot);
     if (!equal) return recordDifferent();
     // Same content: land it as usual, which clears the pending conflict and
     // closes the dialog; the landed record is the synced one (spec §6.5).
@@ -2110,6 +2139,7 @@ async function _pullCore(ctx, {
   // been suppressed (e.g. a conflict was still pending), so re-queue here.
   if (_isDirty()) scheduleSyncToCloud();
   _afterCloudDataChanged();
+  ctx.judgedCid = result.cid;
   return { applied: true, outcome: 'applied' };
 }
 
@@ -2160,7 +2190,9 @@ async function _afterLocalChanged(ctx, {
   if (!ctx.alive()) return sessionChanged();
   const now = store.snapshot();
   if (now.fields === null) return _landingNotWritten('read-only', sessionChanged);
+  const forkSeq = _forkSeq;
   const { equal, skippedFields } = _compareSnapshots(now.fields, cloudSnap);
+  _noteForkCompared(forkSeq);
   if (equal) {
     // Exact: every field compared and the cloud already in canonical form: the record on display
     // is marked synced with this cloud version. Otherwise the local form must be re-uploaded (a
@@ -2184,6 +2216,7 @@ async function _afterLocalChanged(ctx, {
     _syncState = 'idle';
     _updateSyncUI(cloudTsMs);
     if (_isDirty()) scheduleSyncToCloud();
+    ctx.judgedCid = exact ? now.cid : r.cid;
     return { applied: true, outcome: 'adopted' };
   }
   if (_isDirtyAgainst(now, syncedCid)) return recordDifferent();
@@ -2267,8 +2300,9 @@ function scheduleSyncToCloud() {
 //    landing schedules its own re-upload (_pullCore); another page's edit is
 //    that page's to upload, so it schedules nothing here in stage 2;
 //  - sync: another page uploaded or landed: re-read the synced cid;
-//  - quarantine: consent lifted the pause (a quarantined -> not quarantined
-//    transition): the upload it was holding back (_afterQuarantineLifted);
+//  - quarantine: this page's consent lifted the pause (a quarantined -> not
+//    quarantined transition, source 'self'): the upload it was holding back
+//    (_afterQuarantineLifted); other pages leave it to that page;
 //  - fork: the next upload compares first (D29).
 function _onStoreEvent(event) {
   switch (event && event.type) {
@@ -2284,11 +2318,12 @@ function _onStoreEvent(event) {
       const quarantined = _storeQuarantined();
       const lifted = _wasQuarantined && !quarantined;
       _wasQuarantined = quarantined;
-      if (lifted) _afterQuarantineLifted();
+      // Ruling R-T13e: only the page that wrote the consent (its own event) uploads.
+      if (lifted && event.source === 'self') _afterQuarantineLifted();
       break;
     }
     case 'fork':
-      _forkComparePending = true;
+      _forkSeq += 1;
       break;
     default:
       break;
@@ -2312,8 +2347,8 @@ function _subscribeStore() {
 // was landed as the synced one (no resync before consent, spec §17 row 27), so
 // it reads clean: ruling R-T13c re-lands it as a dirty descendant of that cloud
 // version (syntheticCloud), which uploads the normalized form and so removes
-// the unreadable entries from the cloud, as the consent prompt says. Every page
-// that saw the transition may try; the replace's expectedCid lets one win.
+// the unreadable entries from the cloud, as the consent prompt says. Only the
+// consenting page runs this (R-T13e); the replace's expectedCid still guards it.
 async function _afterQuarantineLifted() {
   const store = globalThis.LithiumStore;
   const record = store.quarantine && typeof store.quarantine.get === 'function' ? store.quarantine.get() : null;
