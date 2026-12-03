@@ -582,7 +582,8 @@ describe('app.js storage/state (batch 2, task 1)', () => {
   // to in-memory defaults. Stage 1 removes both the flag and the fallback: LithiumStore.load() never
   // rejects, a failed read leaves the store read-only (§4.3 read-failed), loadAll() resolves with the
   // globals left empty (no default shortcuts), and every save is refused with a once-per-page toast.
-  // A read-only page is never lifted by firebase.js (D11), so markStorageLoadRecovered is a no-op.
+  // A read-only page is never lifted by firebase.js (D11); stage 1 Task 5 removed the
+  // isStorageLoadFailed / markStorageLoadRecovered hooks, firebase.js reads LithiumStore.status().
 
   describe('storage failure firewall (stage 1: read-failed)', () => {
     it('loadAll resolves with empty globals and no defaults after a failed read', async () => {
@@ -647,8 +648,8 @@ describe('app.js storage/state (batch 2, task 1)', () => {
 
       await app.loadAll();
 
-      // Cross-module hook firebase.js reads to gate cloud uploads (Task 5 removes it).
-      expect(globalThis.isStorageLoadFailed()).toBe(true);
+      // The state firebase.js reads to gate every sync task (stage 1 Task 5: status().readOnly).
+      expect(globalThis.LithiumStore.status().readOnly).toBe(true);
 
       await app.saveItems();
       await app.saveItems();
@@ -662,18 +663,20 @@ describe('app.js storage/state (batch 2, task 1)', () => {
       expect(toastSpy).toHaveBeenCalledWith('toast.syncStorageReadOnly', 'error');
     });
 
-    // D11: the old hook lifted the firewall after a cloud landing; a read-only page never lands, so it is a no-op.
-    it('markStorageLoadRecovered no longer lifts the firewall', async () => {
+    // D11: the old hook lifted the firewall after a cloud landing. A read-only page never lands, and
+    // stage 1 Task 5 removed both hooks: nothing outside a reload lifts read-only.
+    it('the firewall hooks are gone and nothing lifts read-only', async () => {
       vi.spyOn(cs.storage.local, 'get').mockRejectedValue(new Error('read failed'));
       vi.spyOn(console, 'warn').mockImplementation(() => {});
       vi.spyOn(globalThis, 'showToast').mockImplementation(() => {});
 
       await app.loadAll();
-      expect(globalThis.isStorageLoadFailed()).toBe(true);
+      expect(globalThis.LithiumStore.status().readOnly).toBe(true);
 
-      globalThis.markStorageLoadRecovered();
+      expect(globalThis.markStorageLoadRecovered).toBeUndefined();
+      expect(globalThis.isStorageLoadFailed).toBeUndefined();
 
-      expect(globalThis.isStorageLoadFailed()).toBe(true);
+      expect(globalThis.LithiumStore.status().readOnly).toBe(true);
       const setSpy = vi.spyOn(cs.storage.local, 'set');
       await app.saveItems();
       expect(setSpy).not.toHaveBeenCalled();

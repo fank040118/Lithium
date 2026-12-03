@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
 import { jsonResponse } from './helpers/mockFetch.js';
-import { setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute } from './helpers/setupSignedInFirebase.js';
+import { setupSignedInFirebase as setupSignedInFirebaseBase, firestoreGetRoute, firestorePatchRoute } from './helpers/setupSignedInFirebase.js';
+import { canonLink } from './helpers/canonicalItems.js';
 
 // Spec §6.5: syncFromCloud must capture revAtApply in the same synchronous
 // block that assigns the in-memory state. An edit made while the landing is
@@ -11,6 +12,14 @@ import { setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute } from '.
 const CLOUD_TS = '2024-06-02T00:00:00.000000000Z';
 const PATCH_TS = '2024-06-03T00:00:00.000000000Z';
 
+// Canonical fixtures (canonLink items, grid 8 on both sides): since stage 1 Task 5 firebase.js
+// lands through LithiumNormalize (spec §4.6), so a reshaped value would be re-uploaded.
+async function setupSignedInFirebase(fb, options) {
+  const result = await setupSignedInFirebaseBase(fb, options);
+  globalThis.mainGridColumns = 8;
+  return result;
+}
+
 function cloudDoc(fb, items, updateTime = CLOUD_TS) {
   return {
     updateTime,
@@ -19,7 +28,7 @@ function cloudDoc(fb, items, updateTime = CLOUD_TS) {
       engines: fb._toFV(JSON.stringify([])),
       selected_engine: fb._toFV('google'),
       clocks: fb._toFV(JSON.stringify([])),
-      grid_columns: fb._toFV(4),
+      grid_columns: fb._toFV(8),
     },
   };
 }
@@ -90,7 +99,7 @@ describe('syncFromCloud revAtApply capture', () => {
     const { patches, route } = patchRecorder();
     const { storage } = await setupSignedInFirebase(fb, {
       extraRoutes: [
-        firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, [{ id: 'cloud' }]))),
+        firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, [canonLink('cloud')]))),
         route,
       ],
     });
@@ -104,7 +113,7 @@ describe('syncFromCloud revAtApply capture', () => {
 
     await vi.advanceTimersByTimeAsync(2000);
     expect(patches).toHaveLength(1);
-    expect(patches[0].items).toEqual([{ id: 'cloud' }, { id: 'edit-during-landing' }]);
+    expect(patches[0].items).toEqual([canonLink('cloud'), { id: 'edit-during-landing' }]);
     expect(fb._isDirty()).toBe(false);
   });
 
@@ -114,7 +123,7 @@ describe('syncFromCloud revAtApply capture', () => {
     const { patches, route } = patchRecorder();
     const { storage } = await setupSignedInFirebase(fb, {
       extraRoutes: [
-        firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, [{ id: 'cloud' }]))),
+        firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, [canonLink('cloud')]))),
         route,
       ],
     });
@@ -137,16 +146,12 @@ describe('syncFromCloud revAtApply capture', () => {
     // schedule was suppressed; the landing must re-queue the upload.
     await vi.advanceTimersByTimeAsync(2000);
     expect(patches).toHaveLength(1);
-    expect(patches[0].items).toEqual([{ id: 'cloud' }, { id: 'edit-during-landing' }]);
+    expect(patches[0].items).toEqual([canonLink('cloud'), { id: 'edit-during-landing' }]);
   });
 
+  // The cloud item is sparse on purpose: LithiumNormalize reshapes it (changed, not lossy),
+  // which triggers the canonical re-upload (stage 1 Task 5: no injected sanitizer any more).
   describe('normalization resync bumps from revAtApply', () => {
-    function installNormalizer() {
-      globalThis.sanitizeItemsShape = (list) => ({
-        items: list.map((entry) => ({ ...entry, type: entry.type || 'link' })),
-        changed: true,
-      });
-    }
 
     it('without an edit: synced = revAtApply, edit = revAtApply + 1', async () => {
       vi.useFakeTimers();
@@ -158,7 +163,6 @@ describe('syncFromCloud revAtApply capture', () => {
           route,
         ],
       });
-      installNormalizer();
       await fb._saveRevState();
       const revAtApply = storage._data._fb_edit_rev;
 
@@ -168,7 +172,7 @@ describe('syncFromCloud revAtApply capture', () => {
       expect(storage._data._fb_edit_rev).toBe(revAtApply + 1);
       await vi.advanceTimersByTimeAsync(2000);
       expect(patches).toHaveLength(1);
-      expect(patches[0].items).toEqual([{ id: 'cloud', type: 'link' }]);
+      expect(patches[0].items).toEqual([canonLink('cloud')]);
     });
 
     it('with an edit during landing: no extra bump, exactly one PATCH', async () => {
@@ -181,7 +185,6 @@ describe('syncFromCloud revAtApply capture', () => {
           route,
         ],
       });
-      installNormalizer();
       await fb._saveRevState();
       const revAtApply = storage._data._fb_edit_rev;
       const hold = holdLandingWrite(storage);
@@ -199,7 +202,7 @@ describe('syncFromCloud revAtApply capture', () => {
       await vi.advanceTimersByTimeAsync(10000);
       expect(patches).toHaveLength(1);
       expect(patches[0].items).toEqual([
-        { id: 'cloud', type: 'link' },
+        canonLink('cloud'),
         { id: 'edit-during-landing' },
       ]);
       expect(fb._isDirty()).toBe(false);
@@ -212,7 +215,7 @@ describe('syncFromCloud revAtApply capture', () => {
     const { patches, route } = patchRecorder();
     await setupSignedInFirebase(fb, {
       extraRoutes: [
-        firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, [{ id: 'cloud' }]))),
+        firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, [canonLink('cloud')]))),
         route,
       ],
     });
@@ -242,11 +245,11 @@ describe('recovery pull (internal pull inside an upload task) revAtApply capture
     const { storage } = await setupSignedInFirebase(fb, {
       extraRoutes: [
         // Same content as the local state: the recovery pull lands it.
-        firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, [{ id: 'local' }]))),
+        firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, [canonLink('local')]))),
         patchRoute,
       ],
     });
-    globalThis.items = [{ id: 'local' }];
+    globalThis.items = [canonLink('local')];
     storage._data._fb_edit_rev = 3;
     storage._data._fb_synced_rev = 2;
     await fb._loadRevState();
@@ -259,7 +262,7 @@ describe('recovery pull (internal pull inside an upload task) revAtApply capture
     // The landing did not mark the edit clean: the retry PATCH in the same
     // hold carried it.
     expect(patches).toHaveLength(1);
-    expect(patches[0].items).toEqual([{ id: 'local' }, { id: 'edit-during-landing' }]);
+    expect(patches[0].items).toEqual([canonLink('local'), { id: 'edit-during-landing' }]);
     expect(fb._isDirty()).toBe(false);
     await vi.advanceTimersByTimeAsync(10000);
     expect(patches).toHaveLength(1);

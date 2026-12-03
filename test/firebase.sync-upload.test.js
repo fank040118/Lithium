@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
+import { canonLink } from './helpers/canonicalItems.js';
 import { jsonResponse } from './helpers/mockFetch.js';
 import { setupSignedInFirebase, firestorePatchRoute } from './helpers/setupSignedInFirebase.js';
 
@@ -140,7 +141,7 @@ describe('syncToCloud', () => {
             match: (url, options = {}) =>
               url.includes('/documents/users/') && (!options.method || options.method === 'GET'),
             respond: async () => jsonResponse(200, firestoreDoc(fb, {
-              items: [{ id: 'B-cloud-data' }], updateTime: '2024-06-02T00:00:00.000000000Z',
+              items: [canonLink('B-cloud-data')], updateTime: '2024-06-02T00:00:00.000000000Z',
             })),
           },
           {
@@ -180,7 +181,7 @@ describe('syncToCloud', () => {
 
       // resolve tail：选「用云端」落地 B 快照、baseline 跟进到 B、零 PATCH 进 B
       await fb.fbResolveSyncConflict('cloud');
-      expect(globalThis.items).toEqual([{ id: 'B-cloud-data' }]);
+      expect(globalThis.items).toEqual([canonLink('B-cloud-data')]);
       expect(storage._data._fb_sync_baseline_uid).toBe('account-b');
       expect(fb.fbGetSyncConflict()).toBeNull();
       expect(patches.length).toBe(1);   // 仍只有旧账号那一次 U1 PATCH
@@ -212,7 +213,7 @@ describe('syncToCloud', () => {
             match: (url, options = {}) =>
               url.includes('/documents/users/') && (!options.method || options.method === 'GET'),
             respond: async () => jsonResponse(200, firestoreDoc(fb, {
-              items: [{ id: 'B-cloud-data' }], updateTime: '2024-06-02T00:00:00.000000000Z',
+              items: [canonLink('B-cloud-data')], updateTime: '2024-06-02T00:00:00.000000000Z',
             })),
           },
           {
@@ -266,7 +267,7 @@ describe('syncToCloud', () => {
 
       // resolve tail：选「用云端」落地 B 快照、baseline 跟进到 B、零 PATCH 进 B
       await fb.fbResolveSyncConflict('cloud');
-      expect(globalThis.items).toEqual([{ id: 'B-cloud-data' }]);
+      expect(globalThis.items).toEqual([canonLink('B-cloud-data')]);
       expect(storage._data._fb_sync_baseline_uid).toBe('account-b');
       expect(fb.fbGetSyncConflict()).toBeNull();
       expect(patches.filter((p) => p.url.includes('account-b'))).toEqual([]);
@@ -370,16 +371,19 @@ describe('syncToCloud', () => {
         return jsonResponse(200, { updateTime: '2024-01-01T00:00:00.000000000Z' });
       })],
     });
-    // app.js host hook: the last loadAll() read failed, so the in-memory state
-    // is defaults. Uploading them would overwrite the real cloud document.
-    globalThis.isStorageLoadFailed = () => true;
+    // The store is read-only: the last load failed, so the in-memory state holds
+    // no real data. Uploading it would overwrite the real cloud document.
+    // (Stage 1 Task 5: the signal comes from LithiumStore.status(), spec §4.6.)
+    globalThis.LithiumStore = {
+      status: () => ({ load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false }),
+    };
     try {
       const result = await fb.syncToCloud({ force: true });
 
       expect(result).toEqual({ ok: true, skipped: true, reason: 'storage-read-only' });
       expect(patchCalls).toBe(0);
     } finally {
-      delete globalThis.isStorageLoadFailed;
+      delete globalThis.LithiumStore;
     }
   });
 });

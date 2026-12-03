@@ -324,13 +324,26 @@
       return 'ok';
     },
 
-    // Task 5 (cloud landing): back up the cloud's raw document, then record a
-    // cloud-origin quarantine. Two writes here; stage 2 folds this into the
-    // landing's single `set`.
+    // Cloud landing (firebase.js, before its landing writes): back up the
+    // cloud's raw document, then record a cloud-origin quarantine. Two writes
+    // here; stage 2 folds this into the landing's single `set`.
+    // A pending quarantine (consent === null) is kept as it is: its backup and
+    // the user's open choice stay authoritative, and the sync pause already
+    // holds. The cloud raw is still backed up, so the landing never drops
+    // anything that is not on disk.
     async recordCloudLossy({ droppedCount, raw } = {}) {
       if (!isWritable()) return 'read-only';
       const now = nextBackupStamp();
       const backupKey = BACKUP_PREFIX + now;
+      if (state.quarantined) {
+        try {
+          await getArea().set({ [backupKey]: raw === undefined ? null : raw });
+        } catch (err) {
+          console.warn('[Lithium] Failed to back up lossy cloud data:', err);
+          return 'write-failed';
+        }
+        return 'ok';
+      }
       const record = {
         origin: 'cloud',
         droppedCount: Number.isFinite(droppedCount) ? droppedCount : 0,

@@ -661,7 +661,7 @@ describe('real sign-out from the conflict dialog', () => {
     delete globalThis.applyMainGridColumns;
     delete globalThis.render;
     delete globalThis.getSelectedEngine;
-    delete globalThis.isStorageLoadFailed;
+    delete globalThis.LithiumStore;
     delete globalThis.t;
     delete globalThis.showToast;
   });
@@ -768,7 +768,7 @@ async function realConflict({ extraRoutes = [] } = {}) {
 
 function cleanupRealModule() {
   for (const k of ['chrome', 'fetch', 'applyWallpaper', 'applyMainGridColumns', 'render',
-    'getSelectedEngine', 'isStorageLoadFailed', '_showDeleteAccountConfirm']) {
+    'getSelectedEngine', 'LithiumStore', '_showDeleteAccountConfirm']) {
     delete globalThis[k];
   }
   delete window.showSigninNotice;

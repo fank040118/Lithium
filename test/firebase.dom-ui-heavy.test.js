@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
+import { canonLink } from './helpers/canonicalItems.js';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { createRoutedFetch, jsonResponse } from './helpers/mockFetch.js';
 import { mountAuthDom } from './helpers/authDomFixture.js';
@@ -336,7 +337,10 @@ describe('_handleSyncBtn', () => {
     });
     mountAuthDom();
     globalThis._updateSyncUI = vi.fn();
-    globalThis.isStorageLoadFailed = () => true;
+    // Stage 1 Task 5: the firewall signal is LithiumStore.status().readOnly (spec §4.6).
+    globalThis.LithiumStore = {
+      status: () => ({ load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false }),
+    };
     try {
       await fb._handleSyncBtn('upload');
 
@@ -348,7 +352,7 @@ describe('_handleSyncBtn', () => {
       expect(document.getElementById('sync-upload-btn').disabled).toBe(false);
       expect(document.getElementById('sync-download-btn').disabled).toBe(false);
     } finally {
-      delete globalThis.isStorageLoadFailed;
+      delete globalThis.LithiumStore;
     }
   });
 
@@ -1170,7 +1174,7 @@ describe('账号切换验证邮箱路径（C1 回归）', () => {
 
       const unverifiedToken = `h.${base64urlEncode({ email_verified: false })}.s`;
       const verifiedToken = `h.${base64urlEncode({ email_verified: true })}.s`;
-      const cloudItems = [{ id: 'B-cloud-data' }];
+      const cloudItems = [canonLink('B-cloud-data')];
       const patches = [];
       globalThis.fetch = createRoutedFetch([
         {

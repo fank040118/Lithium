@@ -2,11 +2,21 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
 import { jsonResponse, deferred } from './helpers/mockFetch.js';
 import {
-  setupSignedInFirebase,
+  setupSignedInFirebase as setupSignedInFirebaseBase,
   firestoreGetRoute,
   firestorePatchRoute,
   TEST_UID,
 } from './helpers/setupSignedInFirebase.js';
+import { canonLink } from './helpers/canonicalItems.js';
+
+// Canonical fixtures (canonLink items, grid 8 on both sides): since stage 1 Task 5 firebase.js
+// compares and lands through LithiumNormalize (spec §4.6) instead of an identity fallback when
+// app.js is not loaded, so a reshaped value would be re-uploaded.
+async function setupSignedInFirebase(fb, options) {
+  const result = await setupSignedInFirebaseBase(fb, options);
+  globalThis.mainGridColumns = 8;
+  return result;
+}
 
 // Spec §7.1/§7.2/§7.4: every cloud operation runs in one serial executor.
 // Tasks run strictly one at a time, auto tasks of the same kind merge while
@@ -23,7 +33,7 @@ function cloudDoc(fb, items, updateTime = CLOUD_TS) {
       engines: fb._toFV(JSON.stringify([])),
       selected_engine: fb._toFV('google'),
       clocks: fb._toFV(JSON.stringify([])),
-      grid_columns: fb._toFV(4),
+      grid_columns: fb._toFV(8),
     },
   };
 }
@@ -130,7 +140,7 @@ describe('serial sync queue', () => {
 
     // The cloud differs from the dirty local state: the decision tree records
     // a conflict, and the upload queued behind the pull is skipped by it.
-    getGate.resolve(jsonResponse(200, cloudDoc(fb, [{ id: 'cloud-item' }])));
+    getGate.resolve(jsonResponse(200, cloudDoc(fb, [canonLink('cloud-item')])));
     await startup;
     await flush();
     await vi.advanceTimersByTimeAsync(5000);
@@ -147,7 +157,7 @@ describe('serial sync queue', () => {
         getCalls += 1;
         return getCalls === 1
           ? firstGate.promise
-          : jsonResponse(200, cloudDoc(fb, [{ id: 'cloud-item' }]));
+          : jsonResponse(200, cloudDoc(fb, [canonLink('cloud-item')]));
       },
       patch: okPatch,
     });
@@ -159,7 +169,7 @@ describe('serial sync queue', () => {
     const autoB = fb.syncFromCloud();
     const forced = fb.syncFromCloud({ mode: 'forced' });
 
-    firstGate.resolve(jsonResponse(200, cloudDoc(fb, [{ id: 'cloud-item' }])));
+    firstGate.resolve(jsonResponse(200, cloudDoc(fb, [canonLink('cloud-item')])));
     const results = await Promise.all([running, autoA, autoB, forced]);
 
     // GET #1: the running forced pull. GET #2: the single merged auto pull
@@ -248,7 +258,7 @@ describe('serial sync queue', () => {
     await expect(queuedUpload).resolves.toEqual({ ok: true, skipped: true, reason: 'session-changed' });
     await expect(queuedPull).resolves.toBe(false);
 
-    getGate.resolve(jsonResponse(200, cloudDoc(fb, [{ id: 'cloud-item' }])));
+    getGate.resolve(jsonResponse(200, cloudDoc(fb, [canonLink('cloud-item')])));
     await expect(running).resolves.toBe(false);
     await flush();
     expect(log).toEqual(['GET']);
@@ -266,7 +276,7 @@ describe('serial sync queue', () => {
         get: () => {
           getCalls += 1;
           return getCalls === 1
-            ? jsonResponse(200, cloudDoc(fb, [{ id: 'cloud-item' }]))
+            ? jsonResponse(200, cloudDoc(fb, [canonLink('cloud-item')]))
             : hangGate.promise;
         },
         patch: okPatch,
@@ -286,7 +296,7 @@ describe('serial sync queue', () => {
       expect(fb.fbGetSyncConflict()).toBeNull();
       await expect(queued).resolves.toEqual({ ok: true, skipped: true, reason: 'session-changed' });
 
-      hangGate.resolve(jsonResponse(200, cloudDoc(fb, [{ id: 'cloud-item' }])));
+      hangGate.resolve(jsonResponse(200, cloudDoc(fb, [canonLink('cloud-item')])));
       await expect(running).resolves.toBe(false);
       await flush();
       expect(count(log, 'PATCH')).toBe(0);
@@ -344,7 +354,7 @@ describe('serial sync queue', () => {
     };
     let patchCalls = 0;
     const { log, routes } = recordingRoutes({
-      get: async () => jsonResponse(200, cloudDoc(fb, [{ id: 'cloud-item' }])),
+      get: async () => jsonResponse(200, cloudDoc(fb, [canonLink('cloud-item')])),
       patch: async () => { patchCalls += 1; return jsonResponse(401, { error: { status: 'UNAUTHENTICATED' } }); },
     });
     const { storage } = await setupSignedInFirebase(fb, {
@@ -378,7 +388,7 @@ describe('serial sync queue', () => {
         getCalls += 1;
         return getCalls === 1
           ? new Promise(() => {})
-          : jsonResponse(200, cloudDoc(fb, [{ id: 'cloud-item' }]));
+          : jsonResponse(200, cloudDoc(fb, [canonLink('cloud-item')]));
       },
       patch: okPatch,
     });
@@ -405,7 +415,7 @@ describe('serial sync queue', () => {
   it("conflict hook fires after the task's last write", async () => {
     const fb = loadFirebaseModule();
     const { routes } = recordingRoutes({
-      get: async () => jsonResponse(200, cloudDoc(fb, [{ id: 'cloud-item' }])),
+      get: async () => jsonResponse(200, cloudDoc(fb, [canonLink('cloud-item')])),
       patch: okPatch,
     });
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes });
@@ -431,7 +441,7 @@ describe('serial sync queue', () => {
     const fb = loadFirebaseModule();
     const patchedItems = [];
     const { log, routes } = recordingRoutes({
-      get: async () => jsonResponse(200, cloudDoc(fb, [{ id: 'cloud-item' }])),
+      get: async () => jsonResponse(200, cloudDoc(fb, [canonLink('cloud-item')])),
       patch: async (url, options) => {
         patchedItems.push(JSON.parse(JSON.parse(options.body).fields.items.stringValue));
         return jsonResponse(200, { updateTime: PATCH_TS });

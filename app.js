@@ -61,12 +61,6 @@ let toastTimer = null;
 // per page session; repeated edits must not spam the user.
 let _storageReadOnlyToastShown = false;
 
-// Task 5 removes: firebase.js still gates its upload paths on these two hooks.
-// A read-only store never lifts (D11, spec 9 stage 1): the page holds no real
-// data, so a cloud landing must not turn its empty state into an upload.
-globalThis.isStorageLoadFailed = () => LithiumStore.status().readOnly;
-globalThis.markStorageLoadRecovered = () => {};
-
 async function markSyncedDataChanged(options = {}) {
   // A read-only page (failed read) holds an empty view; marking it as a local
   // change would upload that and overwrite the real cloud data.
@@ -254,8 +248,9 @@ function normalizeFolderChildItemSizes(list, insideFolder = false) {
   return LithiumNormalize.normalizeFolderChildItemSizes(list, insideFolder);
 }
 
-// Items-field wrapper over LithiumNormalize.normalize, still used by firebase.js
-// (Task 5 moves it to the store). Returns { items, changed }; `changed` also
+// Items-field wrapper over LithiumNormalize.normalize. firebase.js no longer
+// uses it (it calls LithiumNormalize directly since stage 1 Task 5); stage 2
+// removes it with saveFields. Returns { items, changed }; `changed` also
 // covers dropped entries (unknown types, invalid weather, ...), which no longer
 // get coerced into links (§9 stage 1). Pure: never mutates the input, persists nothing.
 function sanitizeItemsShape(list) {
@@ -1473,6 +1468,9 @@ async function handleQuarantineChoice(choice) {
     return;
   }
   syncQuarantineUi();
+  // §6.7: consent lifts the sync pause; schedule the upload it was holding back
+  // (stage 2 Task 13 moves this into firebase.js, review I9).
+  if (choice === 'continue') await markSyncedDataChanged();
 }
 
 // Safe to call before the store has loaded (nothing is shown until a

@@ -293,6 +293,36 @@ describe('quarantine.recordCloudLossy', () => {
     expect(cs._data).not.toHaveProperty('lithium_quarantine');
   });
 
+  // Stage 1 Task 5: a cloud landing must not replace a pending local quarantine (its backup and
+  // the user's pending choice stay authoritative); the cloud raw is still backed up first.
+  it('keeps a pending local quarantine record and still backs up the cloud raw', async () => {
+    boot(lossyData());
+    await store.load();
+    const localRecord = cs._data.lithium_quarantine;
+    expect(localRecord).toMatchObject({ origin: 'local', consent: null });
+    calls.length = 0;
+    const raw = { items: [mystery({ id: 'y' })] };
+
+    expect(await store.quarantine.recordCloudLossy({ droppedCount: 1, raw })).toBe('ok');
+
+    expect(calls).toEqual([['set', [`lithium_backup_${NOW + 1}`]]]);
+    expect(cs._data[`lithium_backup_${NOW + 1}`]).toEqual(raw);
+    expect(cs._data.lithium_quarantine).toEqual(localRecord);
+    expect(store.quarantine.get()).toMatchObject({ origin: 'local', backupKey: BACKUP_KEY, consent: null });
+    expect(store.status().quarantined).toBe(true);
+  });
+
+  it('replaces a consented record with the new cloud quarantine', async () => {
+    boot(lossyData());
+    await store.load();
+    expect(await store.quarantine.resolve('continue')).toBe('ok');
+
+    expect(await store.quarantine.recordCloudLossy({ droppedCount: 3, raw: { a: 1 } })).toBe('ok');
+
+    expect(store.quarantine.get()).toMatchObject({ origin: 'cloud', droppedCount: 3, consent: null });
+    expect(store.status().quarantined).toBe(true);
+  });
+
   it('read-only store resolves read-only', async () => {
     boot();
     expect(await store.quarantine.recordCloudLossy({ droppedCount: 1, raw: {} })).toBe('read-only'); // not loaded yet
@@ -385,6 +415,37 @@ describe('quarantine prompt (app.js, temporary UI)', () => {
     await vi.waitFor(() => expect(visible(overlay())).toBe(false));
     expect(visible(hint())).toBe(false);
     expect(cs._data.lithium_quarantine.consent).not.toBeNull();
+  });
+
+  // Stage 1 Task 5 (§6.7): consent lifts the sync pause, so the page schedules an upload.
+  it('continue schedules an upload through markSyncedDataChanged', async () => {
+    const mark = vi.fn(async () => {});
+    globalThis.markLocalCloudDataChanged = mark;
+    try {
+      bootApp(lossyData());
+      app.setupQuarantineUi();
+      await store.load();
+      expect(mark).not.toHaveBeenCalled();
+      document.getElementById('store-quarantine-continue').click();
+      await vi.waitFor(() => expect(mark).toHaveBeenCalledTimes(1));
+      expect(cs._data.lithium_quarantine.consent).not.toBeNull();
+    } finally {
+      delete globalThis.markLocalCloudDataChanged;
+    }
+  });
+
+  it('not now schedules no upload', async () => {
+    const mark = vi.fn(async () => {});
+    globalThis.markLocalCloudDataChanged = mark;
+    try {
+      bootApp(lossyData());
+      app.setupQuarantineUi();
+      await store.load();
+      await app.handleQuarantineChoice('not-now');
+      expect(mark).not.toHaveBeenCalled();
+    } finally {
+      delete globalThis.markLocalCloudDataChanged;
+    }
   });
 
   it('a failed continue keeps the prompt and shows an error toast', async () => {

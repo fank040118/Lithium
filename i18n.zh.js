@@ -76,6 +76,7 @@
 
       toast: {
         writeFailed: '保存失败，请重试。',
+        quarantined: '有数据无法识别，云同步已暂停；请先选择是否继续同步。',
       },
 
       quarantine: {

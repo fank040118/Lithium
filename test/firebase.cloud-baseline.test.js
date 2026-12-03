@@ -12,6 +12,7 @@ import {
   SEED_UPDATE_TIME,
   SEED_UPDATE_MS,
 } from './helpers/setupSignedInFirebase.js';
+import { canonLink } from './helpers/canonicalItems.js';
 
 // Spec §3.1 / §4 / §9: the cloud baseline is the raw updateTime string
 // (Known / Absent / Unknown), persisted together with the millisecond key in
@@ -23,7 +24,9 @@ const CLOUD_TS = '2024-06-02T00:00:00.000000Z';
 const CLOUD_MS = Date.parse('2024-06-02T00:00:00Z');
 const PATCH_TS = '2024-06-03T00:00:00.000000Z';
 
-// updateTime null omits the field.
+// updateTime null omits the field. Canonical fields (canonLink items, grid 8): firebase.js
+// lands through LithiumNormalize since stage 1 Task 5 (spec §4.6), so a reshaped value would
+// be re-uploaded.
 function cloudDoc(fb, items, updateTime = CLOUD_TS) {
   const doc = {
     fields: {
@@ -31,7 +34,7 @@ function cloudDoc(fb, items, updateTime = CLOUD_TS) {
       engines: fb._toFV(JSON.stringify([])),
       selected_engine: fb._toFV('google'),
       clocks: fb._toFV(JSON.stringify([])),
-      grid_columns: fb._toFV(4),
+      grid_columns: fb._toFV(8),
     },
   };
   if (updateTime !== null) doc.updateTime = updateTime;
@@ -215,12 +218,12 @@ describe('pull writes the baseline (I2)', () => {
     const fb = loadFirebaseModule();
     const raw = '2024-06-02T00:00:00.123456789Z';
     const { storage } = await setupSignedInFirebase(fb, {
-      extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, [{ id: 'c' }], raw)))],
+      extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, [canonLink('c')], raw)))],
     });
 
     expect(await fb.syncFromCloud()).toBe(true);
 
-    expect(globalThis.items).toEqual([{ id: 'c' }]);
+    expect(globalThis.items).toEqual([canonLink('c')]);
     expect(storage._data[RAW_KEY]).toBe(raw);
     expect(storage._data[MS_KEY]).toBe(fb._updateTimeToMs(raw));
     expect(fb._getCloudBaseline()).toEqual({
@@ -236,7 +239,7 @@ describe('§4 fast path', () => {
     await setupSignedInFirebase(fb, {
       baseline: '2024-06-02T00:00:00.000000Z',
       extraRoutes: [firestoreGetRoute(async () =>
-        jsonResponse(200, cloudDoc(fb, [{ id: 'c' }], '2024-06-02T00:00:00.000000000Z')))],
+        jsonResponse(200, cloudDoc(fb, [canonLink('c')], '2024-06-02T00:00:00.000000000Z')))],
     });
     const render = vi.fn();
     globalThis.render = render;
@@ -252,7 +255,7 @@ describe('§4 fast path', () => {
     await setupSignedInFirebase(fb, {
       baseline: '2024-06-02T00:00:00.000000Z',
       extraRoutes: [firestoreGetRoute(async () =>
-        jsonResponse(200, cloudDoc(fb, [{ id: 'c' }], '2024-06-01T00:00:00.000000Z')))],
+        jsonResponse(200, cloudDoc(fb, [canonLink('c')], '2024-06-01T00:00:00.000000Z')))],
     });
     const render = vi.fn();
     globalThis.render = render;
@@ -260,7 +263,7 @@ describe('§4 fast path', () => {
     expect(await fb.syncFromCloud()).toBe(true);
 
     expect(render).toHaveBeenCalledTimes(1);
-    expect(globalThis.items).toEqual([{ id: 'c' }]);
+    expect(globalThis.items).toEqual([canonLink('c')]);
   });
 });
 
@@ -272,7 +275,7 @@ describe('§9 migration state (ms key only)', () => {
     const { storage } = await setupSignedInFirebase(fb, {
       baseline: null,
       extraRoutes: [
-        firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, [{ id: 'cloud' }]))),
+        firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, [canonLink('cloud')]))),
         route,
       ],
     });
@@ -296,7 +299,7 @@ describe('§9 migration state (ms key only)', () => {
     const fb = loadFirebaseModule();
     const { storage } = await setupSignedInFirebase(fb, {
       baseline: null,
-      extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, [{ id: 'cloud' }])))],
+      extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, [canonLink('cloud')])))],
     });
     globalThis.onSyncConflict = vi.fn();
     await seedMigrationState(fb, storage, CLOUD_MS - 1000);
@@ -320,7 +323,7 @@ describe('§9 migration state (ms key only)', () => {
       extraRoutes: [
         firestoreGetRoute(async () => {
           await getGate.promise;
-          return jsonResponse(200, cloudDoc(fb, [{ id: 'cloud' }]));
+          return jsonResponse(200, cloudDoc(fb, [canonLink('cloud')]));
         }),
         route,
       ],
@@ -351,7 +354,7 @@ describe('error handling', () => {
   it('GET doc with missing updateTime throws firestore without landing or touching the baseline', async () => {
     const fb = loadFirebaseModule();
     const { storage } = await setupSignedInFirebase(fb, {
-      extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, [{ id: 'c' }], null)))],
+      extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, [canonLink('c')], null)))],
     });
 
     await expect(fb.syncFromCloud()).rejects.toMatchObject({ code: 'firestore' });
@@ -375,13 +378,14 @@ describe('error handling', () => {
 
   it('storage write throws mid-landing: neither the persisted nor the in-memory baseline advances', async () => {
     const fb = loadFirebaseModule();
-    const cloudItems = [{ id: 'same' }];
+    const cloudItems = [canonLink('same')];
     const { storage } = await setupSignedInFirebase(fb, {
       extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, cloudItems)))],
     });
     // Dirty but equal to the cloud: the landing would mark it clean.
     await seedDirty(fb, storage);
-    globalThis.items = [{ id: 'same' }];
+    globalThis.items = [canonLink('same')];
+    globalThis.mainGridColumns = 8;
     const realSet = storage.storage.local.set;
     let failNext = true;
     storage.storage.local.set = async (values) => {

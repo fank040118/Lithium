@@ -1,0 +1,339 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
+import { loadStoreModule, unloadStoreModule } from './helpers/loadStoreModule.js';
+import { jsonResponse } from './helpers/mockFetch.js';
+import { mountAuthDom } from './helpers/authDomFixture.js';
+import { installUiMocks } from './helpers/uiMocks.js';
+import { cleanupFbInitIntercepts, installFbInitEventTracking } from './helpers/fbInitIntercepts.js';
+import { setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute } from './helpers/setupSignedInFirebase.js';
+
+// Stage 1 Task 5: firebase.js respects the store (spec §9 stage 1, §6.7, D11, D12, S-L6).
+//   - a read-only page never syncs: no startup pull, every queued task skips with storage-read-only;
+//   - a quarantined page pauses auto upload / auto pull ('quarantined'); a manual upload re-asks;
+//   - lossy cloud data is quarantined (cloud raw backed up first) instead of pruned and re-uploaded,
+//     never compares equal and never matches the in-flight snapshot.
+
+const CLOUD_TIME = '2024-06-02T00:00:00.000000000Z';
+const link = (id, over = {}) => ({ id, type: 'link', name: id.toUpperCase(), url: `https://${id}.test`, icon: '', size: '1x1', ...over });
+const mystery = () => ({ id: 'x', type: 'mystery', name: 'Future' });
+const normItems = (list) => globalThis.LithiumNormalize.normalize({ items: list }, 'local').fields.items;
+
+function firestoreDoc(fb, { items, engines = [], selectedEngine = 'google', clocks = [], gridColumns = 8, updateTime = CLOUD_TIME }) {
+  return {
+    updateTime,
+    fields: {
+      items: fb._toFV(JSON.stringify(items)),
+      engines: fb._toFV(JSON.stringify(engines)),
+      selected_engine: fb._toFV(selectedEngine),
+      clocks: fb._toFV(JSON.stringify(clocks)),
+      grid_columns: fb._toFV(gridColumns),
+    },
+  };
+}
+
+// A LithiumStore stand-in for the paths that only read status() / quarantine.get().
+function stubStore({ readOnly = false, quarantined = false, record = null } = {}) {
+  globalThis.LithiumStore = {
+    status: () => ({
+      load: readOnly ? 'read-failed' : 'ok',
+      readOnly,
+      readOnlyReason: readOnly ? 'read-failed' : null,
+      quarantined,
+    }),
+    quarantine: {
+      get: () => record,
+      recordCloudLossy: vi.fn(async () => 'ok'),
+      resolve: vi.fn(async () => 'ok'),
+    },
+  };
+  return globalThis.LithiumStore;
+}
+
+let fb;
+let storage;
+let cloudDoc;
+let counts;
+let writes; // keys of every storage.local.set, in order
+
+// Signed in, clean local state holding `localItems` (globals and startpage_* agree).
+async function boot({ localItems = [link('a')], patch } = {}) {
+  fb = loadFirebaseModule();
+  counts = { get: 0, patch: 0 };
+  cloudDoc = null;
+  ({ storage } = await setupSignedInFirebase(fb, {
+    extraRoutes: [
+      firestoreGetRoute(async () => {
+        counts.get += 1;
+        return cloudDoc ? jsonResponse(200, cloudDoc) : jsonResponse(404, {});
+      }),
+      firestorePatchRoute(async (url, options) => {
+        counts.patch += 1;
+        if (patch) return patch(url, options);
+        return jsonResponse(200, { updateTime: '2024-07-01T00:00:00.000000000Z' });
+      }),
+    ],
+  }));
+  Object.assign(storage._data, {
+    startpage_items: localItems,
+    startpage_engines: [],
+    startpage_selected_engine: 'google',
+    startpage_clocks: [],
+    startpage_grid_columns: 8,
+  });
+  globalThis.items = localItems;
+  globalThis.mainGridColumns = 8;
+  writes = [];
+  const local = storage.storage.local;
+  const origSet = local.set;
+  local.set = async (obj) => {
+    writes.push(Object.keys(obj));
+    return origSet(obj);
+  };
+}
+
+// The real store over the same chrome.storage, loaded (status ok, nothing quarantined).
+async function realStore() {
+  const store = loadStoreModule({ storage: storage.storage });
+  await store.load();
+  writes.length = 0;
+  return store;
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  // app.js's items wrapper as on the page (stage 1 Task 4): firebase.js must not depend on it.
+  globalThis.sanitizeItemsShape = (list) => {
+    const r = globalThis.LithiumNormalize.normalize({ items: list }, 'local');
+    return { items: r.fields.items, changed: r.changed };
+  };
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+});
+
+afterEach(() => {
+  vi.clearAllTimers();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  unloadStoreModule();
+  cleanupFbInitIntercepts();
+  for (const name of ['fetch', 'items', 'customEngines', 'selectedEngineId', 'clocks', 'mainGridColumns',
+    'applyWallpaper', 'applyMainGridColumns', 'render', 'getSelectedEngine', 'sanitizeItemsShape',
+    'onSyncConflict', 'showQuarantinePrompt', 't', 'showToast', '_updateSyncUI', '_pullAfterSignIn']) {
+    delete globalThis[name];
+  }
+  document.body.innerHTML = '';
+});
+
+describe('read-only page (D11, S-L6)', () => {
+  it('read-only page never pulls, lands or raises a conflict', async () => {
+    await boot({ localItems: [] });
+    stubStore({ readOnly: true });
+    cloudDoc = firestoreDoc(fb, { items: [link('c')] });
+    writes.length = 0;
+
+    expect(await fb._runPullTask()).toEqual({ applied: false, outcome: 'storage-read-only' });
+    expect(await fb._runPullTask({ mode: 'forced', trigger: 'manual-pull' }))
+      .toEqual({ applied: false, outcome: 'storage-read-only' });
+    expect(await fb.syncToCloud({ force: true })).toEqual({ ok: true, skipped: true, reason: 'storage-read-only' });
+    expect(await fb.syncToCloud()).toEqual({ ok: true, skipped: true, reason: 'storage-read-only' });
+
+    expect(counts).toEqual({ get: 0, patch: 0 });
+    expect(fb.fbGetSyncConflict()).toBeNull();
+    expect(writes).toEqual([]);
+    expect(storage._data.startpage_items).toEqual([]);
+    expect(globalThis.items).toEqual([]);
+  });
+
+  it('read-only page does not start the startup pull', async () => {
+    installUiMocks();
+    await boot();
+    mountAuthDom();
+    installFbInitEventTracking();
+    globalThis._updateSyncUI = vi.fn();
+    globalThis._pullAfterSignIn = vi.fn(async () => {});
+    stubStore({ readOnly: true });
+
+    await fb.fbInit();
+
+    expect(globalThis._pullAfterSignIn).not.toHaveBeenCalled();
+    expect(counts).toEqual({ get: 0, patch: 0 });
+  });
+
+  it('a writable page still starts the startup pull', async () => {
+    installUiMocks();
+    await boot();
+    mountAuthDom();
+    installFbInitEventTracking();
+    globalThis._updateSyncUI = vi.fn();
+    globalThis._pullAfterSignIn = vi.fn(async () => {});
+    stubStore();
+
+    await fb.fbInit();
+
+    expect(globalThis._pullAfterSignIn).toHaveBeenCalledWith({ trigger: 'startup' });
+  });
+});
+
+describe('quarantined page (§6.7)', () => {
+  it('quarantined page skips auto upload and auto pull with reason quarantined', async () => {
+    await boot();
+    stubStore({ quarantined: true, record: { origin: 'local', droppedCount: 1, consent: null } });
+    cloudDoc = firestoreDoc(fb, { items: [link('a')] });
+    await fb.markLocalCloudDataChanged();
+
+    expect(await fb.syncToCloud()).toEqual({ ok: true, skipped: true, reason: 'quarantined' });
+    expect(await fb._runPullTask()).toEqual({ applied: false, outcome: 'quarantined' });
+    // The armed auto-upload timer also ends in the quarantine skip.
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(counts).toEqual({ get: 0, patch: 0 });
+    expect(fb._syncErrorToastKey('quarantined')).toBe('store.toast.quarantined');
+
+    // A manual pull is not paused.
+    await fb._runPullTask({ mode: 'forced', trigger: 'manual-pull' });
+    expect(counts.get).toBe(1);
+    expect(counts.patch).toBe(0);
+  });
+
+  it('manual upload while quarantined re-asks instead of uploading', async () => {
+    const { showToast } = installUiMocks();
+    await boot();
+    mountAuthDom();
+    globalThis._updateSyncUI = vi.fn();
+    const record = { origin: 'local', droppedCount: 2, backupKey: 'lithium_backup_1', consent: null, at: 1 };
+    stubStore({ quarantined: true, record });
+    globalThis.showQuarantinePrompt = vi.fn();
+
+    await fb._handleSyncBtn('upload');
+
+    expect(globalThis.showQuarantinePrompt).toHaveBeenCalledTimes(1);
+    expect(globalThis.showQuarantinePrompt).toHaveBeenCalledWith(record);
+    expect(showToast).not.toHaveBeenCalled();
+    expect(counts).toEqual({ get: 0, patch: 0 });
+    expect(document.getElementById('sync-upload-btn').disabled).toBe(false);
+  });
+
+  it('choose-local while quarantined does not upload', async () => {
+    await boot();
+    const store = stubStore();
+    // A dirty local state against a different cloud: a conflict.
+    cloudDoc = firestoreDoc(fb, { items: [link('c')] });
+    await fb.markLocalCloudDataChanged();
+    expect(await fb._runPullTask({ mode: 'forced' })).toMatchObject({ outcome: 'conflict' });
+    store.status = () => ({ load: 'ok', readOnly: false, readOnlyReason: null, quarantined: true });
+
+    expect(await fb.fbResolveSyncConflict('local')).toEqual({ ok: false, code: 'quarantined' });
+    expect(counts.patch).toBe(0);
+    expect(fb.fbGetSyncConflict()).not.toBeNull();
+  });
+});
+
+describe('lossy cloud data (D12, §6.7)', () => {
+  it('lossy cloud landing quarantines, backs up the cloud raw and does not resync', async () => {
+    await boot({ localItems: [link('a')] });
+    const store = await realStore();
+    const cloudItems = [link('a'), link('b'), mystery()];
+    cloudDoc = firestoreDoc(fb, { items: cloudItems });
+
+    const pull = await fb._runPullTask({ mode: 'forced' });
+
+    expect(pull).toEqual({ applied: true, outcome: 'applied' });
+    const q = store.quarantine.get();
+    expect(q).toMatchObject({ origin: 'cloud', droppedCount: 1, consent: null });
+    expect(store.status().quarantined).toBe(true);
+    // The cloud raw (with the entry that could not be represented) is backed up.
+    expect(storage._data[q.backupKey].items).toEqual(cloudItems);
+    // The backup is on disk before any landing write.
+    const backupAt = writes.findIndex((keys) => keys.includes(q.backupKey));
+    const landingAt = writes.findIndex((keys) => keys.includes('startpage_items'));
+    expect(backupAt).toBeGreaterThanOrEqual(0);
+    expect(landingAt).toBeGreaterThan(backupAt);
+    // The usable part lands.
+    expect(globalThis.items).toEqual(normItems([link('a'), link('b')]));
+    expect(storage._data.startpage_items).toEqual(normItems([link('a'), link('b')]));
+    // Not re-uploaded: clean, and no upload fires.
+    expect(fb._isDirty()).toBe(false);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(counts.patch).toBe(0);
+  });
+
+  it('cloud items of the wrong type over a clean local keep the local items', async () => {
+    await boot({ localItems: [link('a')] });
+    const store = await realStore();
+    cloudDoc = firestoreDoc(fb, { items: { not: 'an array' } });
+
+    const pull = await fb._runPullTask({ mode: 'forced' });
+
+    expect(pull).toEqual({ applied: true, outcome: 'applied' });
+    expect(globalThis.items).toEqual([link('a')]);
+    expect(storage._data.startpage_items).toEqual([link('a')]);
+    expect(store.quarantine.get()).toMatchObject({ origin: 'cloud', droppedCount: 1, consent: null });
+    expect(fb._isDirty()).toBe(false);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(counts.patch).toBe(0);
+  });
+
+  it('lossy cloud never compares equal and never matches the in-flight snapshot', async () => {
+    const local = { items: [link('a')], engines: [], selected_engine: 'google', clocks: [], grid_columns: 8 };
+    await boot({
+      localItems: [link('a')],
+      patch: async () => { throw new TypeError('network down'); },
+    });
+    stubStore();
+    expect(fb._compareSnapshots(local, { ...local, items: [link('a'), mystery()] }).equal).toBe(false);
+
+    // An upload of unknown outcome leaves [A] as the in-flight snapshot.
+    await fb.markLocalCloudDataChanged();
+    await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'network' });
+    expect(counts.patch).toBe(1);
+
+    // The cloud holds [A] plus an entry this version cannot represent: not our write.
+    cloudDoc = firestoreDoc(fb, { items: [link('a'), mystery()] });
+    const pull = await fb._runPullTask({ mode: 'forced' });
+
+    expect(pull).toMatchObject({ applied: false, outcome: 'conflict' });
+    expect(fb.fbGetSyncConflict()).toMatchObject({ cloudLossy: true });
+    expect(fb._isDirty()).toBe(true);
+  });
+
+  it('lossy cloud over dirty local records a conflict flagged cloudLossy', async () => {
+    await boot({ localItems: [link('a')] });
+    const store = stubStore();
+    const hook = vi.fn();
+    globalThis.onSyncConflict = hook;
+    await fb.markLocalCloudDataChanged();
+    cloudDoc = firestoreDoc(fb, { items: [link('a'), mystery()] });
+    writes.length = 0;
+
+    const pull = await fb._runPullTask({ mode: 'forced' });
+
+    expect(pull).toEqual({ applied: false, outcome: 'conflict' });
+    expect(fb.fbGetSyncConflict()).toMatchObject({ cloudLossy: true, cloudState: 'doc' });
+    expect(hook).toHaveBeenCalledWith(expect.objectContaining({ cloudLossy: true }));
+    expect(globalThis.items).toEqual([link('a')]);
+    expect(writes.some((keys) => keys.includes('startpage_items'))).toBe(false);
+    expect(store.quarantine.recordCloudLossy).not.toHaveBeenCalled();
+  });
+
+  it('an ordinary conflict is not flagged cloudLossy', async () => {
+    await boot({ localItems: [link('a')] });
+    stubStore();
+    await fb.markLocalCloudDataChanged();
+    cloudDoc = firestoreDoc(fb, { items: [link('c')] });
+
+    await fb._runPullTask({ mode: 'forced' });
+
+    expect(fb.fbGetSyncConflict()).toMatchObject({ cloudLossy: false });
+  });
+
+  it('a failed cloud backup lands nothing', async () => {
+    await boot({ localItems: [link('a')] });
+    const store = stubStore();
+    store.quarantine.recordCloudLossy = vi.fn(async () => 'write-failed');
+    cloudDoc = firestoreDoc(fb, { items: [link('a'), link('b'), mystery()] });
+    writes.length = 0;
+
+    await expect(fb._runPullTask({ mode: 'forced' })).rejects.toMatchObject({ code: 'storage-unavailable' });
+
+    expect(writes.some((keys) => keys.includes('startpage_items'))).toBe(false);
+    expect(storage._data.startpage_items).toEqual([link('a')]);
+  });
+});

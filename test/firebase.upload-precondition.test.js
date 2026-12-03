@@ -2,13 +2,23 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
 import { jsonResponse, deferred } from './helpers/mockFetch.js';
 import {
-  setupSignedInFirebase,
+  setupSignedInFirebase as setupSignedInFirebaseBase,
   firestoreGetRoute,
   firestorePatchRoute,
   preconditionOf,
   SEED_UPDATE_TIME,
   TEST_UID,
 } from './helpers/setupSignedInFirebase.js';
+import { canonLink } from './helpers/canonicalItems.js';
+
+// Canonical fixtures (canonLink items, grid 8 on both sides): since stage 1 Task 5 firebase.js
+// compares and lands through LithiumNormalize (spec §4.6) instead of an identity fallback when
+// app.js is not loaded, so a reshaped value would be re-uploaded.
+async function setupSignedInFirebase(fb, options) {
+  const result = await setupSignedInFirebaseBase(fb, options);
+  globalThis.mainGridColumns = 8;
+  return result;
+}
 
 // Spec §3.1 I3/I4, §5.3, §6.1: every PATCH carries a Firestore precondition
 // taken from the cloud baseline in the same synchronous block as the payload;
@@ -27,7 +37,7 @@ function cloudDoc(fb, items, updateTime = CLOUD_TS) {
       engines: fb._toFV(JSON.stringify([])),
       selected_engine: fb._toFV('google'),
       clocks: fb._toFV(JSON.stringify([])),
-      grid_columns: fb._toFV(4),
+      grid_columns: fb._toFV(8),
     },
   };
 }
@@ -57,7 +67,7 @@ async function flush() {
 }
 
 // Local state with one unsynced edit, without arming the debounce timer.
-async function seedDirty(fb, storage, items = [{ id: 'local' }]) {
+async function seedDirty(fb, storage, items = [canonLink('local')]) {
   globalThis.items = items;
   storage._data._fb_edit_rev = 3;
   storage._data._fb_synced_rev = 2;
@@ -240,7 +250,7 @@ describe('§5.3 baseline pull for an Unknown baseline', () => {
   it('GET with different content → conflict pending, zero PATCH', async () => {
     const fb = loadFirebaseModule();
     const { log, routes } = recordingRoutes({
-      get: async () => jsonResponse(200, cloudDoc(fb, [{ id: 'cloud' }])),
+      get: async () => jsonResponse(200, cloudDoc(fb, [canonLink('cloud')])),
     });
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes, baseline: null });
     await seedDirty(fb, storage);
@@ -254,7 +264,7 @@ describe('§5.3 baseline pull for an Unknown baseline', () => {
   it('GET with the same content → up-to-date, clean, zero PATCH', async () => {
     const fb = loadFirebaseModule();
     const { log, routes } = recordingRoutes({
-      get: async () => jsonResponse(200, cloudDoc(fb, [{ id: 'local' }])),
+      get: async () => jsonResponse(200, cloudDoc(fb, [canonLink('local')])),
     });
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes, baseline: null });
     await seedDirty(fb, storage);
@@ -283,10 +293,10 @@ describe('§5.3 baseline pull for an Unknown baseline', () => {
   it('manual upload with a clean local state still compares: different → conflict', async () => {
     const fb = loadFirebaseModule();
     const { log, routes } = recordingRoutes({
-      get: async () => jsonResponse(200, cloudDoc(fb, [{ id: 'cloud' }])),
+      get: async () => jsonResponse(200, cloudDoc(fb, [canonLink('cloud')])),
     });
     await setupSignedInFirebase(fb, { extraRoutes: routes, baseline: null });
-    globalThis.items = [{ id: 'local' }];
+    globalThis.items = [canonLink('local')];
     expect(fb._isDirty()).toBe(false);
 
     await expect(fb.syncToCloud({ force: true }))
@@ -294,16 +304,16 @@ describe('§5.3 baseline pull for an Unknown baseline', () => {
 
     expect(count(log, 'PATCH')).toBe(0);
     expect(fb.fbGetSyncConflict()).not.toBeNull();
-    expect(globalThis.items).toEqual([{ id: 'local' }]); // nothing landed
+    expect(globalThis.items).toEqual([canonLink('local')]); // nothing landed
   });
 
   it('manual upload with a clean local state and the same content → up-to-date', async () => {
     const fb = loadFirebaseModule();
     const { log, routes } = recordingRoutes({
-      get: async () => jsonResponse(200, cloudDoc(fb, [{ id: 'local' }])),
+      get: async () => jsonResponse(200, cloudDoc(fb, [canonLink('local')])),
     });
     await setupSignedInFirebase(fb, { extraRoutes: routes, baseline: null });
-    globalThis.items = [{ id: 'local' }];
+    globalThis.items = [canonLink('local')];
 
     await expect(fb.syncToCloud({ force: true }))
       .resolves.toEqual({ ok: true, skipped: true, reason: 'up-to-date' });
@@ -396,7 +406,7 @@ describe('I4: the synchronous block after the last await', () => {
     tokenGate.resolve(tokenResponse());
 
     await expect(upload).resolves.toMatchObject({ ok: true, skipped: false });
-    expect(patchedItems(patches[0])).toEqual([{ id: 'local' }, { id: 'during-refresh' }]);
+    expect(patchedItems(patches[0])).toEqual([canonLink('local'), { id: 'during-refresh' }]);
     expect(fb._isDirty()).toBe(false);
 
     // The edit's own debounce finds a clean state: no second PATCH.
@@ -430,7 +440,7 @@ describe('I4: the synchronous block after the last await', () => {
     await vi.advanceTimersByTimeAsync(2000);
     await flush();
     expect(count(log, 'PATCH')).toBe(2);
-    expect(patchedItems(patches[1])).toEqual([{ id: 'local' }, { id: 'during-patch' }]);
+    expect(patchedItems(patches[1])).toEqual([canonLink('local'), { id: 'during-patch' }]);
     expect(preconditionOf(patches[1].url)).toEqual({ updateTime: PATCH_TS });
     expect(fb._isDirty()).toBe(false);
   });
@@ -491,7 +501,7 @@ describe('§6.2 recovery pull after a failed precondition', () => {
     const fb = loadFirebaseModule();
     globalThis.showToast = vi.fn();
     const { log, routes } = recordingRoutes({
-      get: getDoc(cloudDoc(fb, [{ id: 'cloud' }])),
+      get: getDoc(cloudDoc(fb, [canonLink('cloud')])),
       patch: preconditionFailed,
     });
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes });
@@ -512,7 +522,7 @@ describe('§6.2 recovery pull after a failed precondition', () => {
   it('auto upload, cloud has the same content → up-to-date, clean, baseline = recovery GET', async () => {
     const fb = loadFirebaseModule();
     const { log, routes } = recordingRoutes({
-      get: getDoc(cloudDoc(fb, [{ id: 'local' }])),
+      get: getDoc(cloudDoc(fb, [canonLink('local')])),
       patch: preconditionFailed,
     });
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes });
@@ -547,7 +557,7 @@ describe('§6.2 recovery pull after a failed precondition', () => {
     expect(log).toEqual(['PATCH', 'GET', 'PATCH']);
     expect(atRetry).toEqual({ raw: 'absent', uid: TEST_UID });
     expect(preconditionOf(patches[1].url)).toEqual({ exists: 'false' });
-    expect(patchedItems(patches[1])).toEqual([{ id: 'local' }]);
+    expect(patchedItems(patches[1])).toEqual([canonLink('local')]);
     expect(fb._isDirty()).toBe(false);
     expect(fb._getCloudBaseline().baseline).toMatchObject({ kind: 'known', raw: PATCH_TS });
   });
@@ -574,7 +584,7 @@ describe('§6.2 recovery pull after a failed precondition', () => {
   ])('%s also goes through the recovery pull', async (_name, baseline, firstPatch) => {
     const fb = loadFirebaseModule();
     const { log, routes } = recordingRoutes({
-      get: getDoc(cloudDoc(fb, [{ id: 'local' }])),
+      get: getDoc(cloudDoc(fb, [canonLink('local')])),
       patch: firstPatch,
     });
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes, baseline });
@@ -589,11 +599,11 @@ describe('§6.2 recovery pull after a failed precondition', () => {
   it('manual upload with a clean local state still compares: different → conflict', async () => {
     const fb = loadFirebaseModule();
     const { log, routes } = recordingRoutes({
-      get: getDoc(cloudDoc(fb, [{ id: 'cloud' }])),
+      get: getDoc(cloudDoc(fb, [canonLink('cloud')])),
       patch: preconditionFailed,
     });
     await setupSignedInFirebase(fb, { extraRoutes: routes });
-    globalThis.items = [{ id: 'local' }];
+    globalThis.items = [canonLink('local')];
     expect(fb._isDirty()).toBe(false);
 
     await expect(fb.syncToCloud({ force: true }))
@@ -601,17 +611,17 @@ describe('§6.2 recovery pull after a failed precondition', () => {
 
     expect(log).toEqual(['PATCH', 'GET']);
     expect(fb.fbGetSyncConflict()).not.toBeNull();
-    expect(globalThis.items).toEqual([{ id: 'local' }]); // nothing landed
+    expect(globalThis.items).toEqual([canonLink('local')]); // nothing landed
   });
 
   it('manual upload with a clean local state and the same content → up-to-date', async () => {
     const fb = loadFirebaseModule();
     const { log, routes } = recordingRoutes({
-      get: getDoc(cloudDoc(fb, [{ id: 'local' }])),
+      get: getDoc(cloudDoc(fb, [canonLink('local')])),
       patch: preconditionFailed,
     });
     await setupSignedInFirebase(fb, { extraRoutes: routes });
-    globalThis.items = [{ id: 'local' }];
+    globalThis.items = [canonLink('local')];
 
     await expect(fb.syncToCloud({ force: true }))
       .resolves.toEqual({ ok: true, skipped: true, reason: 'up-to-date' });
@@ -628,14 +638,14 @@ describe('§6.2 recovery pull after a failed precondition', () => {
       patch: inSequence(preconditionFailed, okPatch),
     });
     await setupSignedInFirebase(fb, { extraRoutes: routes });
-    globalThis.items = [{ id: 'local' }];
+    globalThis.items = [canonLink('local')];
     expect(fb._isDirty()).toBe(false);
 
     await expect(fb.syncToCloud({ force: true })).resolves.toMatchObject({ ok: true, skipped: false });
 
     expect(log).toEqual(['PATCH', 'GET', 'PATCH']);
     expect(preconditionOf(patches[1].url)).toEqual({ exists: 'false' });
-    expect(patchedItems(patches[1])).toEqual([{ id: 'local' }]);
+    expect(patchedItems(patches[1])).toEqual([canonLink('local')]);
   });
   it('a session change during the rejected PATCH skips the recovery pull', async () => {
     const fb = loadFirebaseModule();
@@ -696,7 +706,7 @@ describe('§7.5 round limits within one hold', () => {
     const fb = loadFirebaseModule();
     const recoveryGate = deferred();
     const { log, routes } = recordingRoutes({
-      get: inSequence(() => recoveryGate.promise, getDoc(cloudDoc(fb, [{ id: 'local' }], PATCH_TS))),
+      get: inSequence(() => recoveryGate.promise, getDoc(cloudDoc(fb, [canonLink('local')], PATCH_TS))),
       patch: inSequence(preconditionFailed, okPatch),
     });
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes });
@@ -722,7 +732,7 @@ describe('§7.5 round limits within one hold', () => {
     const EMPTY_TS_2 = '2024-06-02T13:00:00.111111Z';
     const { log, routes } = recordingRoutes({
       get: inSequence(
-        getDoc(cloudDoc(fb, [{ id: 'cloud' }])), // path 1: conflict
+        getDoc(cloudDoc(fb, [canonLink('cloud')])), // path 1: conflict
         getDoc({ updateTime: EMPTY_TS }), // path 7: baseline pull
         getDoc({ updateTime: EMPTY_TS_2 }), // path 7: recovery pull
       ),

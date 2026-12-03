@@ -76,6 +76,7 @@
 
       toast: {
         writeFailed: 'Could not save your changes. Please try again.',
+        quarantined: 'Some data was not recognized, so cloud sync is paused. Choose whether to continue syncing first.',
       },
 
       quarantine: {
