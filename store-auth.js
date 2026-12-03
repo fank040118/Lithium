@@ -198,7 +198,8 @@
       LithiumRecords.nextAuthRecord(null, next, { newSession, pageId: PAGE_ID });
     }
 
-    // next: { uid, refresh, email, emailVerified } | { signedOut: true }. Holds the data lock
+    // next: { uid, refresh, email, emailVerified } | { signedOut: true }; emailVerified may be
+    // omitted when !newSession (the stored flag is kept, LithiumRecords.nextAuthRecord). Holds the data lock
     // (the shared write frame, ungated: this entry judges its own gate, A1-6), completing a pending
     // initialization first. CAS on the sessionId read in the lock (D8). Resolves { status: 'ok'
     // | 'unchanged' | 'session-changed' | 'read-only' | 'lock-unavailable' | 'lock-timeout'

@@ -99,6 +99,18 @@ describe('the auth record (LithiumRecords)', () => {
     expect(() => R().nextAuthRecord(prev, ACCOUNT, {})).toThrow(TypeError);
   });
 
+  it('nextAuthRecord: a same-session write without emailVerified keeps the stored flag (final review m5)', () => {
+    const verified = signedInRecord({ emailVerified: true });
+    const { emailVerified: _omit, ...rotated } = { ...ACCOUNT, refresh: 'fake-refresh-1b' };
+    expect(R().nextAuthRecord(verified, rotated, { newSession: false, pageId: 'pg' })).toMatchObject({ emailVerified: true, refresh: 'fake-refresh-1b' });
+    expect(R().nextAuthRecord(signedInRecord({ emailVerified: false }), rotated, { newSession: false, pageId: 'pg' }).emailVerified).toBe(false);
+    // Nothing stored for this account: false.
+    expect(R().nextAuthRecord(null, rotated, { newSession: false, pageId: 'pg' }).emailVerified).toBe(false);
+    expect(R().nextAuthRecord(signedInRecord({ uid: 'u9', emailVerified: true }), rotated, { newSession: false, pageId: 'pg' }).emailVerified).toBe(false);
+    // A new session must state it.
+    expect(() => R().nextAuthRecord(verified, rotated, { newSession: true, pageId: 'pg' })).toThrow(TypeError);
+  });
+
   it('classifyAuthEvent: a later seq of the cached inc is accepted, anything else re-reads, same value drops', () => {
     const cache = signedInRecord();
     const ownKeys = new Set(['ai:9']);

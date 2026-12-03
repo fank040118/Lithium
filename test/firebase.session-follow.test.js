@@ -156,6 +156,22 @@ describe('following another page (D9)', () => {
     expect(b.run('fbIsSignedIn()')).toBe(true);
   });
 
+  // Final review m5: another page stored emailVerified: true; this page has not followed it yet when
+  // its rotated token is written. The write keeps the stored flag instead of resetting it.
+  it('a rotated refresh token write keeps a stored emailVerified this page has not followed', async () => {
+    const { world, pages: [a] } = await signedInPages(1);
+    const before = stored(world).lithium_auth;
+    expect(before.emailVerified).toBe(true);
+    a.run('_emailVerified = false'); // memory before the event of the verification write arrives
+    const hold = holdNextToken(world, { rotateTo: 'rotated-refresh' });
+    startRefresh(a);
+    hold.release();
+    await world.clock.advance(500);
+
+    expect(a.run('globalThis.__tok')).toEqual(expect.any(String));
+    expect(stored(world).lithium_auth).toMatchObject({ sessionId: before.sessionId, refresh: 'rotated-refresh', emailVerified: true });
+  });
+
   // S-M3 (A2-9): the switch happens through the login form shown in the verify pane.
   it('switching account in the verify pane does not reuse the old baseline', async () => {
     const accounts = { 'b@example.com': { password: 'pw', uid: 'uid-b' } };
@@ -778,7 +794,8 @@ describe('sign-in and token refresh against the stored session (A2-2 .. A2-4)', 
     expect(await token).toBeNull();
     expect(storage._data.lithium_auth).toEqual(other);
     expect(globalThis.LithiumStore.calls.updateAuth).toEqual([{
-      next: { uid: TEST_UID, refresh: 'rotated', email: 'user@example.com', emailVerified: true },
+      // emailVerified omitted: the stored flag is kept (final review m5).
+      next: { uid: TEST_UID, refresh: 'rotated', email: 'user@example.com' },
       expectSessionId: 'seed-session', newSession: false,
     }]);
   });

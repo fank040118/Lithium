@@ -463,7 +463,9 @@ async function _doRefreshToken() {
   // A rotated token is written with a CAS on that session (D8): another page's
   // sign-out or sign-in meanwhile discards it (the cross-tab revival, K4).
   const r = await _writeAuth(
-    { uid, refresh: data.refresh_token, email: _email, emailVerified: _emailVerified },
+    // emailVerified omitted: the stored flag is kept (a verification another page stored that
+    // this page has not followed yet is not reset; final review m5).
+    { uid, refresh: data.refresh_token, email: _email },
     { expectSessionId: sessionId, newSession: false },
   );
   if (!current() || r.status === 'session-changed') return null;

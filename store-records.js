@@ -218,15 +218,22 @@
   // { uid, refresh, email, emailVerified } (signed in) or { signedOut: true }. D21: seq is the read
   // seq + 1 on the read inc; without a usable prev, a new inc and seq 1. D8: `newSession` (sign-in,
   // sign-up, sign-out) takes a new sessionId; otherwise (token refresh, emailVerified) the read one
-  // is kept, and a new one only when there is none. Throws TypeError for a malformed `next`.
-  function nextAuthRecord(prev, next, { newSession, pageId } = {}) {
+  // is kept, and a new one only when there is none. A same-session write may omit emailVerified
+  // (a token refresh, final review m5): the stored flag of the same account is kept, false without
+  // one; a new session must state it. Throws TypeError for a malformed `next`.
+  function nextAuthRecord(prev, given, { newSession, pageId } = {}) {
     if (typeof newSession !== 'boolean') throw new TypeError('auth record: newSession must be a boolean');
-    if (!isObject(next)) throw new TypeError('auth record: next must be an object');
-    const signedOut = next.signedOut === true;
+    if (!isObject(given)) throw new TypeError('auth record: next must be an object');
+    const signedOut = given.signedOut === true;
+    const base = usableAuthRecord(prev);
+    let next = given;
+    if (!signedOut && !newSession && given.emailVerified === undefined) {
+      const kept = !!base && base.signedOut !== true && base.uid === given.uid && base.emailVerified === true;
+      next = { ...given, emailVerified: kept };
+    }
     if (!signedOut && !isSignedInFields(next)) {
       throw new TypeError('auth record: next must be { signedOut: true } or { uid, refresh, email, emailVerified }');
     }
-    const base = usableAuthRecord(prev);
     const head = {
       schema: AUTH_SCHEMA,
       inc: base ? base.inc : newId(),
