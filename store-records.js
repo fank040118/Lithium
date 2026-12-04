@@ -299,11 +299,11 @@
     return isObject(e) && isNonEmptyString(e.uid) && isNonEmptyString(e.payloadHash) && isNonEmptyString(e.cidAtStart);
   }
 
-  // The kinds of a stored pending (stage 4: one slot, so a conflict and an import exclude each other).
+  // The kinds of a stored pending (one slot, so a conflict and an import exclude each other).
   const PENDING_KINDS = Object.freeze(['conflict', 'import']);
 
-  // A pending of the stage 4 shape (plan addendum A1-2, B-1): { id, kind, uid, sessionId, initiator,
-  // at, info }, the four ids non-empty strings, kind one of PENDING_KINDS, at a finite number, info an
+  // A pending of the current shape (firebase.js, "The shared pending"): { id, kind, uid, sessionId,
+  // initiator, at, info }, the four ids non-empty strings, kind one of PENDING_KINDS, at a finite number, info an
   // object whose `declined`, when present, is a boolean.
   function isValidPending(p) {
     return isObject(p) && isNonEmptyString(p.id) && PENDING_KINDS.includes(p.kind) && isNonEmptyString(p.uid)
@@ -312,7 +312,7 @@
   }
 
   // The view fields of a sync record other than pending: baseUid / syncedCid a non-empty string or
-  // null; hold null or an object (always null in stage 4); inflight null or a list of at most
+  // null; hold null or an object (nothing writes one yet); inflight null or a list of at most
   // INFLIGHT_MAX { uid, payloadHash, cidAtStart } (an empty list is written as null). A Known
   // baseline's raw is only checked to be a string here; whether it parses is LithiumMigrate's (an
   // unparsable one reads as Unknown). The pending is not part of a record's validity: a malformed
@@ -326,7 +326,7 @@
     return Array.isArray(v.inflight) && v.inflight.length <= INFLIGHT_MAX && v.inflight.every(isInflightEntry);
   }
 
-  // The view fields as written: the shell, and a pending that is null or of the stage 4 shape.
+  // The view fields as written: the shell, and a pending that is null or of the current shape.
   function isValidSyncFields(v) {
     return isValidSyncShell(v) && (v.pending === null || isValidPending(v.pending));
   }

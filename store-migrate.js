@@ -250,8 +250,8 @@
   //              baseUid: string | null, syncedCid: string | null,
   //              pending: object | null, hold: object | null,
   //              inflight: null | [{ uid, payloadHash, cidAtStart }] (at most 3) }.
-  // pending: null or a pending of the stage 4 shape (LithiumRecords.isValidPending; plan addendum
-  // A1-2); hold stays null throughout stage 4 (addendum A2-4).
+  // pending: null or a pending of the current shape (LithiumRecords.isValidPending); hold stays
+  // null (nothing writes one yet: 「暂不同步」 is a flag on the pending).
   function defaultSyncView() {
     return { baseline: { kind: 'unknown' }, baseUid: null, syncedCid: null, pending: null, hold: null, inflight: null };
   }
@@ -279,12 +279,12 @@
   }
 
   // The view of a usable lithium_sync record; a Known baseline whose raw does not parse reads as
-  // Unknown (the I1 rule, as for the v1 keys), and a pending not of the stage 4 shape
-  // (LithiumRecords.isValidPending) reads as null while the rest of the record stays valid (plan
-  // addendum B-1).
+  // Unknown (the I1 rule, as for the v1 keys), and a pending not of the current shape
+  // (LithiumRecords.isValidPending) reads as null while the rest of the record stays valid (one bad
+  // field never costs the baseline).
   // Any change to the shape of pending or hold MUST raise SYNC_SCHEMA (store-records.js): an older
   // page then reads the record as unsupported (read-only) instead of reading the new shape as "no
-  // pending" here and uploading on (addendum B-1, review 1 m10).
+  // pending" here and uploading on.
   function recordView(rec) {
     const baseline = rec.baseline.kind === 'known' && parseUpdateTimeNs(rec.baseline.raw) === null
       ? { kind: 'unknown' } : rec.baseline;
@@ -335,7 +335,7 @@
     return merged;
   }
 
-  // Defence in depth for D19 on the write side (plan addendum B-3): a pending in `view` that does not
+  // Defence in depth for D19 on the write side: a pending in `view` that does not
   // belong to the writing session is written as null. `authRaw`: the lithium_auth read under the
   // lock, whose sessionId the write's session CAS has just matched; the pending must name its uid and
   // sessionId (signed out or unusable: no pending belongs). A malformed pending is left for

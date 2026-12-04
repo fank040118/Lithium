@@ -176,7 +176,8 @@
       // and inflight; a sign-in to another uid (from signed out included) flags the baseline Unknown
       // and clears pending (inflight entries keep their uid and never match another account); a new
       // session of the same uid, not signed out in between, clears pending only and keeps the
-      // baseline (plan addendum B-4, S5), and writes nothing more when there is none. All keep
+      // baseline (a re-login asks again rather than resume an old answer), and writes nothing more
+      // when there is none. All keep
       // baseUid and syncedCid. This is the one write of pending outside the sync lock: the new
       // session's CAS turns any later write of an older session's task into session-changed. Frozen
       // (unsupported-schema) data, or a later-schema sync record, writes the auth record only.

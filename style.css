@@ -382,7 +382,7 @@ body {
     -12px 0 0 var(--color-handle);
 }
 
-/* Stage 4 A1-6 temporary pending badge (Task 3 replaces it): inside the 18px
+/* Temporary pending badge, until its final design: inside the 18px
    strip the collapsed sidebar leaves visible (anything outside is clipped),
    above the handle and clear of its grip lines; a solid dot. */
 .sync-alert-badge {
