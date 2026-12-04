@@ -249,7 +249,7 @@ export function installAppDomFixture() {
           <path d="M21.532 16.5A4.5 4.5 0 0 0 17.5 10h-1.79A7.008 7.008 0 0 0 10 5.07"/>
           <path d="M2 2l20 20"/>
         </svg>
-        <span data-i18n="dialog.syncConflict.title">本地与云端数据不一致</span>
+        <span id="sync-conflict-title-text" data-i18n="dialog.syncConflict.title">本地与云端数据不一致</span>
       </h2>
       <p id="sync-conflict-text" class="sync-conflict-text"></p>
       <p id="sync-conflict-account-warn" class="sync-conflict-warn hidden"></p>
@@ -277,6 +277,7 @@ export function installAppDomFixture() {
         <button type="button" id="sync-conflict-use-cloud" class="btn-secondary" data-i18n="dialog.syncConflict.useCloud">使用云端</button>
       </div>
       <div class="sync-conflict-footer">
+        <button type="button" id="sync-conflict-decline" class="forgot-password-btn hidden" data-i18n="dialog.syncConflict.importAsk.notNow">暂不同步</button>
         <button type="button" id="sync-conflict-defer" class="forgot-password-btn sync-conflict-defer" data-i18n="dialog.syncConflict.defer">稍后处理</button>
         <div id="sync-conflict-signout-row" class="sync-conflict-signout hidden">
           <span data-i18n="dialog.syncConflict.wrongAccount">登错账号？</span>

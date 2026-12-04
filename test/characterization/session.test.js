@@ -491,7 +491,9 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
     expect(patches(world)).toHaveLength(0);
   });
 
-  it('a first sign-in on a device that never signed in still uploads local data into an empty cloud without asking', async () => {
+  // Stage 4 S3 (replaces 3a's "a first sign-in still uploads without asking", §17 row 68): a device
+  // that never synced asks too, with its own variant; the import uploads after the choice.
+  it('a first sign-in on a device that never signed in asks before importing local data into an empty cloud', async () => {
     const world = S.newWorld({ accounts });
     world.storage.seed(seedStoreRecords(S.docFields(S.LOCAL_ITEMS), { dirty: true }));
     const page = await world.openPage();
@@ -499,9 +501,18 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
     await S.signInThroughForm(world, page, 'b@example.com');
     await world.clock.advance(S.DEBOUNCE_MS * 3);
 
+    expect(conflictOf(page)).toMatchObject({ kind: 'import', isAccountSwitch: false, cloudState: 'not-found' });
+    expect(dialogOpen(page)).toBe(true);
+    expect($(page, 'sync-conflict-text').textContent).toBe(tr(page, 'dialog.syncConflict.importAsk.text'));
+    expect(stored(world).lithium_sync.baseUid).toBeNull();
+    expect(patches(world)).toHaveLength(0);
+
+    await clickSettled(world, page, 'sync-conflict-use-local');
+
     expect(conflictOf(page)).toBeNull();
     expect(importsOf(world)).toHaveLength(1);
     expect(world.cloud.getDoc('uid-b').fields.items).toEqual(S.LOCAL_ITEMS);
+    expect(S.syncBaseUid(stored(world))).toBe('uid-b');
   });
 
   // R4-4 regression (unchanged from f2cf3ba): the keep-local payload check is not part of the store
@@ -659,14 +670,38 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
     expect(conflictOf(page)).toBeNull();
   });
 
-  it('start blank over a pending quarantine is not skipped as quarantined', async () => {
+  // Stage 4 (A2-6 ④, review 2 n1): a sign-in under a quarantine no longer raises the switch dialog
+  // over the quarantine prompt (3a did); the consent pulls at once and asks.
+  it('a switch to an empty cloud under a quarantine asks nothing until the consent, then asks at once', async () => {
     const world = S.newWorld({ accounts });
     world.storage.seed(seedStoreRecords(S.docFields([...S.LOCAL_ITEMS, { id: 'x', type: 'mystery', name: 'Future' }]), { dirty: true, baseUid: 'uid-a' }));
     const page = await world.openPage();
     expect(page.run('LithiumStore.status().quarantined')).toBe(true);
     await S.signInThroughForm(world, page, 'b@example.com');
     await world.clock.advance(S.DEBOUNCE_MS * 3);
+    expect(conflictOf(page)).toBeNull();
+    expect(dialogOpen(page)).toBe(false);
+    expect(stored(world).lithium_sync).toMatchObject({ baseUid: 'uid-a', pending: null });
+    const gets = S.requestsOf(world.cloud, 'GET').length;
+
+    await S.runSettled(world, page, "handleQuarantineChoice('continue')");
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+
+    expect(S.requestsOf(world.cloud, 'GET').length).toBeGreaterThan(gets);
+    expect(conflictOf(page)).toMatchObject({ kind: 'import', isAccountSwitch: true, cloudState: 'not-found' });
+    expect(dialogOpen(page)).toBe(true);
+    expect(stored(world).lithium_sync.baseUid).toBe('uid-a');
+    expect(patches(world)).toHaveLength(0);
+  });
+
+  it('start blank over a pending quarantine is not skipped as quarantined', async () => {
+    // The switch ask is recorded first; a quarantine appears after it (stage 4 A2-6: under one, the
+    // ask is not raised at all).
+    const { world, page } = await switchedPages('dirty');
     expect(conflictOf(page)).toMatchObject({ isAccountSwitch: true, cloudState: 'not-found' });
+    await S.runSettled(world, page, "chrome.storage.local.set({ lithium_quarantine: { origin: 'local', droppedCount: 1, backupKey: 'lithium_backup_9', consent: null, at: 1 } })");
+    await world.clock.advance(200);
+    expect(page.run('LithiumStore.status().quarantined')).toBe(true);
 
     expect(await S.runSettled(world, page, "fbResolveSyncConflict('blank')")).toEqual({ ok: true });
 

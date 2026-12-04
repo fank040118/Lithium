@@ -851,13 +851,17 @@ describe('visibility across pages (world)', () => {
       'y@example.com': { password: 'pw', uid: 'uid-y' },
     };
     const world = S.newWorld({ accounts });
-    world.storage.seed(seedStoreRecords(S.docFields(S.LOCAL_ITEMS), { syncedCid: true }));
+    // Still on its defaults: Q's first sign-in adopts the empty cloud (Q2). With local data it would
+    // ask (stage 4 S3) and write no baseline account at all.
+    world.storage.seed(seedStoreRecords({}, { pristine: true }));
     const p = await world.openPage();
     const q = await world.openPage();
     p.hide();
 
-    world.cloud.failNext({ op: 'PATCH', kind: 'http', status: 403 }); // the import does not land
     await S.signInThroughForm(world, q, 'x@example.com');
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    world.cloud.failNext({ op: 'PATCH', kind: 'http', status: 403 }); // the import of Q's edit does not land
+    await S.runSettled(world, q, 'setMainGridColumns(10, true)');
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     expect(world.storage.dump().lithium_sync).toMatchObject({ baseUid: 'uid-x', baseline: { kind: 'absent' } });
     expect(world.cloud.getDoc('uid-x')).toBeFalsy();

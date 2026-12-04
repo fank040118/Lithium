@@ -2,7 +2,8 @@
 // mirror globals (items, customEngines, selectedEngineId, clocks, mainGridColumns) ARE the local
 // state: tests edit them directly, as a page's committed edits would. The double exposes exactly
 // what firebase.js uses over them:
-//  - snapshot(): { fields, cid, anc, pristine: false, editTs (store.editTs) } of the globals now; the cid is their
+//  - snapshot(): { fields, cid, anc, pristine (store.pristine, default false), editTs (store.editTs) } of the
+//    globals now (a test sets store.pristine for a record of defaults never edited, D7); the cid is their
 //    content, so a test that changes the globals makes the state dirty (cid vs syncedCid, Task 13)
 //    and, between a pull's snapshot and its landing, gets local-changed (D10). `anc` is the chain
 //    of the cids snapshot() has shown, newest first (stage 3b Task 3: an in-flight hit needs the
@@ -140,7 +141,7 @@ export function installGlobalsStore() {
       const cid = cidOf(fields);
       if (chain[0] !== cid) chain = [cid, ...chain.filter((c) => c !== cid)].slice(0, 20);
       const anc = lastSyncedCid && !chain.includes(lastSyncedCid) ? [...chain, lastSyncedCid] : [...chain];
-      return { fields, cid, anc, pristine: false, editTs: store.editTs };
+      return { fields, cid, anc, pristine: store.pristine === true, editTs: store.editTs };
     },
     subscribe(listener) {
       listeners.add(listener);
@@ -261,7 +262,7 @@ export function installGlobalsStore() {
         authPresent,
         authSessionId,
         quarantined: store.status().quarantined === true,
-        // As the real store (D7): pristine data is clean too (the double's snapshot is never pristine).
+        // As the real store (D7): pristine data is clean too.
         clean: data.pristine === true || (sync.syncedCid !== null && data.cid === sync.syncedCid),
         descends: sync.syncedCid !== null && data.anc.includes(sync.syncedCid),
         baselineValid: authPresent && sync.baseUid === authUid && sync.baseline.kind !== 'unknown',

@@ -347,18 +347,21 @@ describe('the switch decision after a missed baseline account (final review I1, 
 
   it('a hidden follower that missed the stored baseUid gets the switch dialog on its own sign-in', async () => {
     const world = S.newWorld({ accounts: ACCOUNTS });
-    // A device that never signed in, with local edits.
-    world.storage.seed(seedStoreRecords(S.docFields(S.LOCAL_ITEMS), { dirty: true }));
+    // A device that never signed in, still on its defaults (stage 4 S3: with local edits its first
+    // sign-in would ask and write no baseline account; defaults adopt the empty cloud, Q2).
+    world.storage.seed(seedStoreRecords({}, { pristine: true }));
     const p = await world.openPage();
     const q = await world.openPage();
     p.hide();
     // uid-x's cloud is empty and Q's import never reaches it: the stored view names uid-x with an
-    // Absent baseline and no synced cid, which P's sync event does not adopt. In this window Q sends
-    // the import and its first backoff retry (1 s step plus the debounce); both fail.
-    world.cloud.failNext({ op: 'PATCH', kind: 'network' });
-    world.cloud.failNext({ op: 'PATCH', kind: 'network' });
-
+    // Absent baseline and no synced cid, which P's sync event does not adopt. In this window Q's
+    // first edit sends the import and its first backoff retry (1 s step plus the debounce); both
+    // fail.
     await S.signInThroughForm(world, q, 'x@example.com');
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    world.cloud.failNext({ op: 'PATCH', kind: 'network' });
+    world.cloud.failNext({ op: 'PATCH', kind: 'network' });
+    await S.runSettled(world, q, 'setMainGridColumns(10, true)');
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     expect(stored(world).lithium_sync?.baseUid).toBe('uid-x');
     expect(world.cloud.getDoc('uid-x')).toBeFalsy();
@@ -379,7 +382,10 @@ describe('the switch decision after a missed baseline account (final review I1, 
     expect(patches(world).filter((r) => r.url.includes('uid-y'))).toHaveLength(0);
   });
 
-  it('a device that never signed in still uploads its local data on its first sign-in', async () => {
+  // Stage 4 S3: replaces "a device that never signed in still uploads its local data on its first
+  // sign-in" (§17 row 68's "unchanged" is revised): it asks with the first sign-in variant, not the
+  // switch one, and uploads only after the import is chosen.
+  it('a device that never signed in asks with the first sign-in variant before uploading its local data', async () => {
     const world = S.newWorld({ accounts: ACCOUNTS });
     world.storage.seed(seedStoreRecords(S.docFields(S.LOCAL_ITEMS), { dirty: true }));
     const page = await world.openPage();
@@ -387,7 +393,11 @@ describe('the switch decision after a missed baseline account (final review I1, 
     await S.signInThroughForm(world, page, 'x@example.com');
     await world.clock.advance(S.DEBOUNCE_MS * 3);
 
-    expect(page.run('fbGetSyncConflict()')).toBeNull();
+    expect(json(page, 'fbGetSyncConflict()')).toMatchObject({ kind: 'import', isAccountSwitch: false });
+    expect(patches(world)).toHaveLength(0);
+    expect(stored(world).lithium_sync?.baseUid).toBeNull();
+
+    expect(await S.runSettled(world, page, "fbResolveSyncConflict('local')")).toEqual({ ok: true });
     expect(patches(world)).toHaveLength(1);
     expect(world.cloud.getDoc('uid-x').fields.items).toEqual(S.docFields(S.LOCAL_ITEMS).items);
     expect(stored(world).lithium_sync?.baseUid).toBe('uid-x');
@@ -435,6 +445,11 @@ describe('a followed sign-in settles the follower (final fix 2, world)', () => {
     const b = await world.openPage();
 
     await S.signInThroughForm(world, a, 'user@example.com');
+    await world.clock.advance(S.DEBOUNCE_MS * 5);
+    // Stage 4 S3: a device that never synced asks before importing; the import is A's choice.
+    expect(json(a, 'fbGetSyncConflict()')).toMatchObject({ kind: 'import', isAccountSwitch: false });
+    expect(patches(world)).toHaveLength(0);
+    expect(await S.runSettled(world, a, "fbResolveSyncConflict('local')")).toEqual({ ok: true });
     await world.clock.advance(S.DEBOUNCE_MS * 5);
 
     expect(patches(world)).toHaveLength(1);

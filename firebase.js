@@ -1094,13 +1094,24 @@ function _checkStorageForWrite(read) {
 // memory: the stored baseline account is another one. The latest read of the
 // task wins.
 function _noteSwitching(ctx, c) {
-  if (c && c.sync) ctx.switching = !!c.sync.baseUid && c.sync.baseUid !== _uid;
+  if (!c || !c.sync) return;
+  ctx.switching = !!c.sync.baseUid && c.sync.baseUid !== _uid;
+  ctx.baseUid = c.sync.baseUid || null;
 }
 
 // The task's switch judgment; outside a task (or before its first read) the
 // memory one, which only decides what to schedule.
 function _ctxSwitching(ctx) {
   return ctx && typeof ctx.switching === 'boolean' ? ctx.switching : _needsSwitchPull();
+}
+
+// §7.1 condition ③ (S3): the stored baseline account is not the signed-in one
+// (none at all, a device that never synced, or another account), per the
+// task's latest in-lock read (_noteSwitching); outside a task, memory. An
+// empty cloud then asks before anything local goes into this account.
+function _ctxBaselineNotOwn(ctx) {
+  const baseUid = ctx && ctx.baseUid !== undefined ? ctx.baseUid : _baselineUid;
+  return baseUid !== _uid;
 }
 
 // The record of a readConsistent result in the shape of LithiumStore.snapshot()
@@ -1692,13 +1703,19 @@ function _compareSnapshots(local, cloud) {
 // resetToDefaults and sign-out), and by the store itself at a session boundary (B-4).
 //   id: new for every new pending or cloud version; every choice captures the one its dialog
 //     rendered and is refused once it is gone or another (A1-5).
-//   kind: 'import' for an account switch's empty cloud (the switch-empty dialog), else 'conflict'.
+//   kind: 'import' for an empty cloud (cloudState 'not-found' / 'empty') while the stored baseline
+//     account is not this one (S3, A2-2: an account switch, the switch-empty dialog, or a first
+//     sign-in, the import ask), else 'conflict'. One slot: a conflict whose cloud empties becomes
+//     the import ask (A2-6 ⑤).
 //   initiator: the writing page's LithiumStore.pageId(): only that page opens the dialog by itself
 //     (A1-7); every page shows the sidebar's state and the badge.
 //   info: { isAccountSwitch, localShortcutCount, localFolderCount, cloudShortcutCount,
 //     cloudFolderCount, localEditTime (ms, 0 = unknown), cloudUpdateTime (ms, 0 = none), cloudRaw,
-//     cloudState, cloudLossy, cloudBackupKey, trigger } (_conflictInfoFor). The local side is as
-//     recorded; the dialog recounts it when it renders.
+//     cloudState, cloudLossy, cloudBackupKey, trigger, declined? } (_conflictInfoFor). The local
+//     side is as recorded; the dialog recounts it when it renders.
+//       declined: a first sign-in's import ask answered 「暂不同步」 (A2-4, S4; never on a switch's):
+//         the pending stays as it is, under its id, and only the wording changes; written by
+//         _resolveDeclineTask, kept by a 'kept' pull, gone with the pending.
 //       cloudLossy: the cloud document could not be represented without loss (D12, §6.7); the
 //         dialog does not show it yet.
 //       cloudBackupKey: the backup of that lossy cloud's raw; null when it is not lossy or the
@@ -1788,7 +1805,7 @@ function _reopensKeptPending(ctx, info) {
 //    cloudRaw), with a backup key unless this one has none: nothing is written and its id and
 //    initiator stay (another page's pull never takes the dialog over). The one rewrite: a stored
 //    pending without a backup key gets this pull's key (review m3), its id and initiator kept. The
-//    counts are not merged (m7: the mirror only follows storage).
+//    counts are not merged (m7: the mirror only follows storage). A declined flag stays (A2-4).
 //  - 'written': a new pending, this page its initiator, in one updateSync of the task's session
 //    and grant.
 // The executor opens the dialog (ctx.notifyConflict) after 'written', and after 'kept' only when
@@ -1799,7 +1816,7 @@ function _reopensKeptPending(ctx, info) {
 async function _writePending(ctx, info) {
   clearTimeout(_syncTimer);
   _syncTimer = null;
-  const kind = _isSwitchEmptyConflict(info) ? 'import' : 'conflict';
+  const kind = _isConflictCloudAbsent(info) && _ctxBaselineNotOwn(ctx) ? 'import' : 'conflict';
   const stored = _conflictPending;
   const sameVersion = !!stored && stored.kind === kind
     && stored.info.cloudState === info.cloudState && stored.info.cloudRaw === info.cloudRaw;
@@ -1843,6 +1860,14 @@ function _isSwitchEmptyConflict(info) {
   return !!info && !!info.isAccountSwitch && _isConflictCloudAbsent(info);
 }
 
+// S3 / A2-7: a first sign-in's import ask (kind 'import' without an account
+// switch; `info` as fbGetSyncConflict gives it): its own dialog variant
+// ("import the current shortcuts" / 「暂不同步」), the only one 'not-now'
+// answers (A2-4).
+function _isFirstSignInImport(info) {
+  return !!info && info.kind === 'import' && !info.isAccountSwitch;
+}
+
 // The pending of this page's session as its dialog shows it ({ ...info, id,
 // kind }, a copy), or null.
 function fbGetSyncConflict() {
@@ -1870,6 +1895,9 @@ function _notifySyncConflict(info) {
 //   'blank' — only for the account switch's empty-cloud conflict (addendum B
 //     0.9): back up the local record and start the new account from the
 //     default data, uploading nothing until the first edit.
+//   'not-now' — 「暂不同步」, only for a first sign-in's import ask (A2-4, S4):
+//     the stored pending is marked declined (_resolveDeclineTask); nothing is
+//     uploaded and the dialog closes on every page.
 // All are executor tasks (spec §5.1); this entry point only validates and
 // queues. Returns { ok: boolean, code?: string } so the host can react to each
 // failure mode. Every branch is fail-safe: a failure never silently picks a
@@ -1892,7 +1920,12 @@ async function fbResolveSyncConflict(choice, { keepLocalCid = null, pendingId = 
   if (!pending) {
     return { ok: false, code: 'no-conflict' };
   }
-  if (choice !== 'cloud' && choice !== 'local' && choice !== 'blank') {
+  if (choice !== 'cloud' && choice !== 'local' && choice !== 'blank' && choice !== 'not-now') {
+    return { ok: false, code: 'invalid-choice' };
+  }
+  // A2-4: "not now" answers only the first sign-in's ask (the switch variant
+  // keeps its four controls; a conflict is no ask).
+  if (choice === 'not-now' && !_isFirstSignInImport(pending)) {
     return { ok: false, code: 'invalid-choice' };
   }
   // R3-5: "start blank" answers only the switch-empty conflict; a pending one
@@ -1913,6 +1946,11 @@ async function fbResolveSyncConflict(choice, { keepLocalCid = null, pendingId = 
         ctx.keepLocalCid = typeof keepLocalCid === 'string' ? keepLocalCid : null;
         return _resolveLocalTask(ctx, captured).catch(_markSyncErrorAndThrow);
       },
+    });
+  } else if (choice === 'not-now') {
+    task = _enqueueSync({
+      kind: 'resolve-decline', auto: false, manual: true, captured: { id },
+      run: (ctx) => _resolveDeclineTask(ctx).catch(_markSyncErrorAndThrow),
     });
   } else if (choice === 'blank') {
     // As choose-local, the empty-cloud mark the user saw is checked at dequeue;
@@ -2010,9 +2048,12 @@ async function _resolveCloudTask(ctx, expectedLocal = null) {
   _lastSyncError = null;
   _updateSyncUI();
   const pull = await _pullCore(ctx, { mode: 'resolve-cloud', trigger: 'resolve-cloud', expectedLocal });
-  // Addendum B 0.9 (N2): on an account switch an empty cloud never imports the
-  // local data: a pristine record adopted it (resolved), anything else was
-  // recorded as the switch-empty conflict and is asked again (its dialog).
+  // Addendum B 0.9 (N2), S3: while the baseline account is not this one (an
+  // account switch, a first sign-in) an empty cloud never imports the local
+  // data: a pristine record adopted it (resolved), a quarantine stopped it,
+  // anything else was recorded as the import pending and is asked again (its
+  // dialog; this choice ends cloud-changed). Only this account's own emptied
+  // cloud is imported here (Q3).
   if (pull.outcome === 'switch-adopted-empty') return { resolved: true };
   if (pull.outcome === 'cloud-empty') return _resolveCloudImport(ctx, { switching });
   if (!pull.applied) return { resolved: false, reason: pull.outcome };
@@ -2051,6 +2092,30 @@ async function _resolveCloudImport(ctx, { switching = false } = {}) {
   const r = await _pushCore(ctx);
   if (!r.uploaded) return stop(r.reason);
   return { resolved: true, code: 'no-cloud-data' };
+}
+
+// 「暂不同步」 task body (A2-4, S4), after the dequeue guards (the in-lock
+// pending is the very one the dialog rendered, so the mirror is that read's):
+// the import pending is marked declined in one updateSync of the task's
+// session and grant, its id and initiator kept. Nothing else changes: the
+// pending already pauses every upload on every page; another page's open ask
+// closes as it follows the flag (_followStoredPending). An ask already
+// declined is answered as it is.
+// Resolves { resolved: true } | { resolved: false, reason }.
+async function _resolveDeclineTask(ctx) {
+  const p = _conflictPending;
+  if (!_isFirstSignInImport(_pendingInfo(p))) return { resolved: false, reason: 'conflict' };
+  if (p.info.declined === true) return { resolved: true };
+  const next = { ...p, info: { ...p.info, declined: true } };
+  const r = await LithiumStore.updateSync((view) => ({ ...view, pending: next }), {
+    sessionId: ctx.sessionId, syncGrant: ctx.syncGrant,
+  });
+  if (!ctx.alive() || r.status === 'session-changed') return { resolved: false, reason: 'session-changed' };
+  if (r.status === 'read-only') return { resolved: false, reason: 'storage-read-only' };
+  if (r.status !== 'ok') return { resolved: false, reason: 'storage-unavailable' };
+  _mirrorOwnPending(r.view, ctx.sessionId, ctx.sessionId, ctx.epoch);
+  _updateSyncUI();
+  return { resolved: true };
 }
 
 // After a write-unknown "start blank": the stored sync view when the reset is
@@ -2252,6 +2317,8 @@ async function _drainSyncQueue() {
       // An account switch per the task's own storage reads: set by
       // the dequeue guard's read, re-derived by _pullCore's.
       switching: undefined,
+      // The stored baseline account of that same read (_ctxBaselineNotOwn).
+      baseUid: undefined,
     };
     let settle;
     try {
@@ -2316,9 +2383,13 @@ function _pageVisible() {
 // `reason`).
 function _skipResult(kind, reason) {
   if (kind === 'pull') return { applied: false, outcome: reason };
-  if (kind === 'resolve-local' || kind === 'resolve-cloud' || kind === 'resolve-blank') return { resolved: false, reason };
+  if (_RESOLVE_TASK_KINDS.has(kind)) return { resolved: false, reason };
   return { uploaded: false, reason };
 }
+
+// The conflict choices' tasks (fbResolveSyncConflict): each needs the pending
+// its dialog rendered (_dequeueGuard).
+const _RESOLVE_TASK_KINDS = new Set(['resolve-local', 'resolve-cloud', 'resolve-blank', 'resolve-decline']);
 
 const _UPLOAD_TASK_KINDS = new Set(['upload', 'resolve-local']);
 
@@ -2492,8 +2563,9 @@ async function _dequeueGuard(task, ctx) {
   // need the cloud version they captured at enqueue (their precondition).
   // Start-blank is no upload: a pending quarantine does not skip it (it
   // clears the quarantine, R3-7); an account deletion drops it as
-  // session-changed, as choose-cloud.
-  if (task.kind === 'resolve-local' || task.kind === 'resolve-cloud' || task.kind === 'resolve-blank') {
+  // session-changed, as choose-cloud. 「暂不同步」 (resolve-decline) writes only
+  // the flag: neither a quarantine nor a newer cloud format stops it.
+  if (_RESOLVE_TASK_KINDS.has(task.kind)) {
     if (!pending) return skip('no-conflict');
     if (pending.id !== task.captured.id) return skip('conflict');
     if ((task.kind === 'resolve-local' || task.kind === 'resolve-blank')
@@ -2563,7 +2635,7 @@ function _resetSession() {
 // consented cloud quarantine asked to send (an upload's success, an in-flight
 // hit): the store marks that record re-landed in the same write.
 // clearInflight: the in-flight list is cleared in the same
-// write (an upload's success, an in-flight hit; not cloudEmpty, switchEmpty
+// write (an upload's success, an in-flight hit; not cloudEmpty, importEmpty
 // or an ordinary adoption, as the in-memory record before it).
 // The stored pending is always cleared in the same write (A1-4, review 2 n4):
 // every caller adopts a version of this account's cloud, after which no
@@ -2714,9 +2786,11 @@ function _needsCompare(record, syncedCid) {
 // Returns a PushResult skip to stop with, or null to go on and PATCH.
 //   cloud-empty: the pull set the Absent / empty-document baseline; the PATCH
 //     that follows is the import, whether or not the local state is dirty
-//     (spec §5.3, §6.2). Never on an account switch (addendum B 0.9): there
-//     the pull asks (a conflict) or, over a pristine record, adopts the empty
-//     cloud (switch-adopted-empty: up-to-date).
+//     (spec §5.3, §6.2). Only for this account's own cloud, or a first
+//     sign-in's pristine record (Q2): while the baseline account is not this
+//     one the pull asks instead (S3, addendum B 0.9: the import pending,
+//     'conflict') or, over a switch's pristine record, adopts the empty cloud
+//     (switch-adopted-empty: up-to-date).
 //   conflict / any non-landing outcome: stop with that reason.
 //   landed or adopted: only edits the pull did not cover are left to upload.
 function _uploadStopAfterPull(pull) {
@@ -3094,9 +3168,11 @@ async function _pullCore(ctx, {
     return { applied: false, outcome: cleared };
   }
   // A real account switch (a previous baseline account other
-  // than this one), from this read; see switchEmpty below.
+  // than this one), from this read; and whether the baseline account is not
+  // this one at all (none included): see importEmpty below.
   _noteSwitching(ctx, read.consistent);
   const switching = _ctxSwitching(ctx);
+  const baselineNotOwn = _ctxBaselineNotOwn(ctx);
   // The mirror follows this in-lock read (A1-5): every decision below on the
   // pending (the pending rules, "start blank", the lossy backup's reuse,
   // _writePending's kept / written) is this read's.
@@ -3147,27 +3223,41 @@ async function _pullCore(ctx, {
     return { applied: false, outcome: 'cloud-empty', cloud };
   };
 
-  // Addendum B 0.9 (D18, review C1): on an account switch an empty cloud is
-  // never cloudEmpty's "adopt, upload, importable" in any mode: the local data
-  // may only go into the new account through the user's choice.
+  // §7.1 / S3 (addendum B 0.9 for the switch; D18, Q1): while the stored
+  // baseline account is not this one (an account switch, or a device that never
+  // synced: baseUid null), an empty cloud is never cloudEmpty's "adopt, upload,
+  // importable" in any mode: the local data goes into this account only through
+  // the user's choice (the import ask).
   //  - "start blank" re-judging its own switch-empty conflict (mode 'blank',
   //    R4-2): blank-ready with this baseline and the sync view this pull read
   //    (the resetToDefaults CAS), whatever the local record;
-  //  - a pristine local record: nothing to bring along; the empty baseline is
+  //  - a quarantine (§7.1 condition ④, A2-6, review 2 n1): nothing is asked and
+  //    nothing adopted, the forced switch first pull included ('quarantined');
+  //    the consent pulls again at once (_afterQuarantineLifted);
+  //  - a pristine local record (condition ②, Q2, D7), judged on this pull's
+  //    in-lock read (A2-5, review 1 m11: the page snapshot may lag another
+  //    page's committed edit): nothing to bring along; the empty baseline is
   //    adopted with no synced cid and nothing is uploaded until the first edit
-  //    (switch-adopted-empty, R3-8);
-  //  - otherwise the switch-empty conflict (markCloudAbsent's shape; the
-  //    baseline still names the previous account, so it is an account switch)
-  //    and its dialog.
+  //    (a switch: switch-adopted-empty, R3-8; a first sign-in: cloudEmpty, as
+  //    before);
+  //  - otherwise the import pending (markCloudAbsent's shape, kind 'import',
+  //    _writePending) and its dialog: the switch-empty variant, or the first
+  //    sign-in's ask. A conflict pending meanwhile becomes it (A2-6 ⑤).
   // ctx.emptyCloudCid stays null: no internal pull makes an import candidate.
-  const switchEmpty = async (baseline, cloudState, cloudRaw, cloudUpdateTime) => {
+  const importEmpty = async (baseline, cloudState, cloudRaw, cloudUpdateTime) => {
     if (mode === 'blank' && _isSwitchEmptyConflict(_pendingInfo(_conflictPending))) {
       _syncState = 'idle';
       _updateSyncUI();
       return { applied: false, outcome: 'blank-ready', baseline, view: read.view };
     }
-    const local = _storeSnapshot();
-    if (local && local.pristine === true && local.fields !== null && typeof local.cid === 'string') {
+    if (_storeQuarantined() || read.consistent.quarantined) {
+      _syncState = 'idle';
+      _updateSyncUI();
+      return { applied: false, outcome: 'quarantined' };
+    }
+    const local = _recordOfConsistent(read.consistent);
+    if (local.pristine === true && local.fields !== null && typeof local.cid === 'string') {
+      if (!switching) return cloudEmpty(baseline, cloudState);
       _syncState = 'idle';
       _updateSyncUI();
       if (!(await _adoptCloudVersion(ctx, baseline, { syncedCid: null }))) return sessionChanged();
@@ -3202,7 +3292,7 @@ async function _pullCore(ctx, {
   if (!doc) {
     // No document, so no newer format either (D25): a pause is lifted.
     _cloudFormatTooNew = false;
-    if (switching) return switchEmpty({ kind: 'absent' }, 'not-found', null, 0);
+    if (baselineNotOwn) return importEmpty({ kind: 'absent' }, 'not-found', null, 0);
     return pendingRules ? markCloudAbsent('not-found', null, 0) : cloudEmpty({ kind: 'absent' }, 'not-found');
   }
 
@@ -3230,7 +3320,7 @@ async function _pullCore(ctx, {
   _cloudFormatTooNew = false;
 
   if (!doc.fields) {
-    if (switching) return switchEmpty(cloudBaseline, 'empty', cloudUpdateTime, cloudTsMs);
+    if (baselineNotOwn) return importEmpty(cloudBaseline, 'empty', cloudUpdateTime, cloudTsMs);
     return pendingRules
       ? markCloudAbsent('empty', cloudUpdateTime, cloudTsMs)
       : cloudEmpty(cloudBaseline, 'empty');
@@ -3891,11 +3981,24 @@ function _subscribeStore() {
 // A local lossy record is already dirty (a rebuilt chain): it is uploaded. A
 // cloud lossy record was landed as the synced one (no resync before consent,
 // spec §17 row 27), so it reads clean: ruling R-T13c re-lands it (_maybeReland).
+// And the empty-cloud ask the quarantine held back (_pullAfterConsent).
 // Resolves once the re-landing it queued (if any) settled.
 function _afterQuarantineLifted() {
   const relanding = _maybeReland();
   if (_isDirty()) scheduleSyncToCloud();
+  _pullAfterConsent();
   return relanding;
+}
+
+// A2-6 ④ (review 1 m2): under a quarantine an empty cloud was neither asked
+// about nor adopted while the baseline account is not this one (importEmpty's
+// 'quarantined'). Once consented, a forced first pull (it always GETs) judges
+// it again at once and asks, instead of waiting for the next load: on an
+// account switch no automatic upload would pull (switch-pending).
+function _pullAfterConsent() {
+  if (!fbIsSignedIn() || !fbIsEmailVerified() || !_uid || _baselineUid === _uid) return;
+  _pullAfterSignIn({ trigger: 'consent', force: true })
+    .catch((err) => console.error('[firebase] pull after consent failed', err));
 }
 
 // Whether a consented cloud quarantine still asks for its re-landing: a
@@ -4008,7 +4111,8 @@ async function _relandTask(ctx) {
 // A hidden page or one not ready to sync records the pull as pending: it runs
 // once the page is shown and ready (_maybeRunPendingPull).
 // options: { trigger = 'startup', force = false }
-//   - trigger: 'startup' | 'sign-in' | 'follow' | 'shown' (and test labels);
+//   - trigger: 'startup' | 'sign-in' | 'follow' | 'shown' | 'consent' (forced,
+//     after a quarantine consent: _pullAfterConsent) (and test labels);
 //     carried into the conflict info object. The default is 'startup', the
 //     pull that always GETs: a caller that forgets the trigger never skips the
 //     GET by accident (only an explicit 'sign-in' / 'follow' may).
@@ -4302,19 +4406,37 @@ function _openPendingDialogDirect() {
   return true;
 }
 
+// A2-7: what the sidebar and the badge show of this page's mirrored pending:
+// 'conflict', 'import' (an import ask, either variant), 'declined' (a first
+// sign-in's ask answered 「暂不同步」), or null for nothing. One rule for both
+// (Task 1 review ruling), in _updateSyncUI's order: signing out, an unverified
+// email and a newer cloud format (the pause notice; Upload would be refused)
+// come first and show no pending.
+function _shownPendingKind() {
+  if (_signOutPending || !fbIsSignedIn() || !fbIsEmailVerified() || _cloudFormatTooNew) return null;
+  const info = fbGetSyncConflict();
+  if (!info) return null;
+  if (info.kind !== 'import') return 'conflict';
+  return info.declined === true ? 'declined' : 'import';
+}
+
+// The i18n keys of each kind _shownPendingKind names.
+const _PENDING_SIDEBAR_KEYS = Object.freeze({
+  conflict: { status: 'sidebar.sync.status.conflict', hint: 'sidebar.sync.conflictHint', badge: 'sidebar.sync.alertBadgeAria' },
+  import: { status: 'sidebar.sync.status.importPending', hint: 'sidebar.sync.importHint', badge: 'sidebar.sync.alertBadgeAriaImport' },
+  declined: { status: 'sidebar.sync.status.declined', hint: 'sidebar.sync.declinedHint', badge: 'sidebar.sync.alertBadgeAriaDeclined' },
+});
+
 // A1-6 temporary UI (Task 3 replaces it): the badge in the sidebar's visible
-// strip, shown while this page mirrors a pending of its session (every page,
-// the initiator included), so a collapsed sidebar still tells. Its aria-label
-// names the kind.
+// strip, shown with the sidebar's pending state (_shownPendingKind) on every
+// page mirroring it, the initiator included, so a collapsed sidebar still
+// tells. Its aria-label names the kind.
 function _updateSyncAlertBadge() {
   const badge = document.getElementById('sync-alert-badge');
   if (!badge) return;
-  const info = !_signOutPending && fbIsSignedIn() ? fbGetSyncConflict() : null;
-  badge.classList.toggle('hidden', !info);
-  if (info) {
-    badge.setAttribute('aria-label', t(info.kind === 'import'
-      ? 'sidebar.sync.alertBadgeAriaImport' : 'sidebar.sync.alertBadgeAria'));
-  }
+  const kind = _shownPendingKind();
+  badge.classList.toggle('hidden', !kind);
+  if (kind) badge.setAttribute('aria-label', t(_PENDING_SIDEBAR_KEYS[kind].badge));
 }
 
 async function _handleSyncBtn(direction) {
@@ -4347,7 +4469,10 @@ async function _handleSyncBtn(direction) {
       _syncTimer = null;
 
       // A detected conflict (outcome 'conflict') is left to the dialog.
-      const outcome = _manualPullToast(await _runPullTask({ mode: 'forced', trigger: 'manual-pull', manual: true }));
+      const pull = await _runPullTask({ mode: 'forced', trigger: 'manual-pull', manual: true });
+      // A2-6 ④: an empty cloud judged under a quarantine asks the quarantine again.
+      if (pull?.outcome === 'quarantined' && _reaskQuarantine()) return;
+      const outcome = _manualPullToast(pull);
       if (outcome) showToast(t(outcome.key), outcome.kind);
     }
   } catch (e) {
@@ -4450,12 +4575,20 @@ function _updateSyncUI(ts) {
     return;
   }
   const signedIn = fbIsSignedIn();
-  // Paused by a newer cloud format (§6.5): Upload is refused, so a pending
-  // conflict's hint ("click Upload to choose again") and styling stay off; the
-  // pause notice shows instead.
-  const conflict = signedIn && fbIsEmailVerified() && !_cloudFormatTooNew && !!fbGetSyncConflict();
-  statusEl.classList.toggle('is-conflict', conflict);
-  document.getElementById('sync-conflict-hint')?.classList.toggle('hidden', !conflict);
+  // Paused by a newer cloud format (§6.5): Upload is refused, so a pending's
+  // hint ("click Upload ...") and styling stay off; the pause notice shows
+  // instead. The badge follows the same rule (_shownPendingKind).
+  const pendingKind = _shownPendingKind();
+  const pendingKeys = pendingKind ? _PENDING_SIDEBAR_KEYS[pendingKind] : null;
+  statusEl.classList.toggle('is-conflict', !!pendingKind);
+  const hintEl = document.getElementById('sync-conflict-hint');
+  if (hintEl) {
+    hintEl.classList.toggle('hidden', !pendingKind);
+    if (pendingKeys) {
+      hintEl.dataset.i18n = pendingKeys.hint;
+      hintEl.textContent = t(pendingKeys.hint);
+    }
+  }
   if (signedIn) {
     loginSection?.classList.add('hidden');
     loggedSection?.classList.remove('hidden');
@@ -4465,11 +4598,13 @@ function _updateSyncUI(ts) {
       // §6.5 / D25: paused until the extension is updated (ahead of a conflict,
       // which cannot be resolved while paused).
       statusEl.textContent = t('sidebar.sync.status.formatTooNew');
-    } else if (conflict) {
-      statusEl.textContent = t('sidebar.sync.status.conflict');
+    } else if (pendingKeys) {
+      // A2-7: conflict, import ask or 「暂不同步」.
+      statusEl.textContent = t(pendingKeys.status);
     } else if (_syncLockWaiting) {
-      // A task waits for the sync lock another tab holds.
-      statusEl.textContent = t('store.toast.syncBusy');
+      // A task waits for the sync lock another tab holds (its own line, not
+      // the toast's wording; store-s3b-minors item 10).
+      statusEl.textContent = t('sidebar.sync.status.syncBusy');
     } else if (_syncState === 'uploading') {
       statusEl.textContent = t('sidebar.sync.status.uploading');
     } else if (_syncState === 'downloading') {
@@ -4851,11 +4986,15 @@ function _showDeleteAccountConfirm() {
 // `_conflictLocalTooLarge` (the local data cannot be uploaded; recomputed by
 // every render, display only — choose-local still checks for itself).
 let _conflictInfo = null;
-// What the dialog's two choice buttons send, fixed when it renders (addendum B
+// What the dialog's choice buttons send, fixed when it renders (addendum B
 // 0.9, R3-5 / R4-3): the switch-empty variant sends "bring the current
-// shortcuts" with the local cid it showed and "start blank"; every other
-// conflict sends plain 'local' / 'cloud' and captures no cid.
-let _conflictChoices = { local: { choice: 'local', options: {} }, cloud: { choice: 'cloud', options: {} } };
+// shortcuts" with the local cid it showed and "start blank"; the first sign-in
+// ask (A2-7) "import the current shortcuts" with that cid and 「暂不同步」
+// (decline, the only variant showing it); every other conflict sends plain
+// 'local' / 'cloud' and captures no cid.
+let _conflictChoices = {
+  local: { choice: 'local', options: {} }, cloud: { choice: 'cloud', options: {} }, decline: { choice: 'not-now', options: {} },
+};
 let _conflictResolving = false;
 let _conflictSigningOut = false;
 let _conflictLocalTooLarge = false;
@@ -4941,7 +5080,11 @@ function _renderSyncConflictDialog(info) {
   // Addendum B 0.9: an account switch to an empty cloud is a new account with
   // nothing in it yet, not a cloud "deleted or cleared".
   const switchEmpty = _isSwitchEmptyConflict(info);
+  // A2-7: a first sign-in's import ask (its own title, text and controls).
+  const importAsk = _isFirstSignInImport(info);
   _conflictLocalTooLarge = _localPayloadTooLarge();
+  _setConflictChoiceLabel('sync-conflict-title-text',
+    importAsk ? 'dialog.syncConflict.importAsk.title' : 'dialog.syncConflict.title');
   const textEl = document.getElementById('sync-conflict-text');
   if (textEl) {
     // Cloud absent: the usual "the other copy will be overwritten" text no
@@ -4953,6 +5096,10 @@ function _renderSyncConflictDialog(info) {
       key = _conflictLocalTooLarge
         ? 'dialog.syncConflict.switchEmpty.textTooLarge'
         : 'dialog.syncConflict.switchEmpty.text';
+    } else if (importAsk) {
+      key = _conflictLocalTooLarge
+        ? 'dialog.syncConflict.importAsk.textTooLarge'
+        : 'dialog.syncConflict.importAsk.text';
     } else if (cloudAbsent) {
       key = _conflictLocalTooLarge
         ? 'dialog.syncConflict.cloudAbsentTooLarge'
@@ -4960,16 +5107,25 @@ function _renderSyncConflictDialog(info) {
     }
     textEl.textContent = t(key);
   }
-  _setConflictChoiceLabel('sync-conflict-use-local',
-    switchEmpty ? 'dialog.syncConflict.switchEmpty.keepLocal' : 'dialog.syncConflict.useLocal');
+  let localKey = 'dialog.syncConflict.useLocal';
+  if (switchEmpty) localKey = 'dialog.syncConflict.switchEmpty.keepLocal';
+  else if (importAsk) localKey = 'dialog.syncConflict.importAsk.keepLocal';
+  _setConflictChoiceLabel('sync-conflict-use-local', localKey);
   _setConflictChoiceLabel('sync-conflict-use-cloud',
     switchEmpty ? 'dialog.syncConflict.switchEmpty.startBlank' : 'dialog.syncConflict.useCloud');
-  if (switchEmpty) {
+  _setConflictChoiceLabel('sync-conflict-decline', 'dialog.syncConflict.importAsk.notNow');
+  const decline = { choice: 'not-now', options: {} };
+  if (switchEmpty || importAsk) {
+    // Both imports upload only the record the dialog showed (R4-3, A2-2).
     const snap = _storeSnapshot();
     const localCid = snap && typeof snap.cid === 'string' ? snap.cid : null;
-    _conflictChoices = { local: { choice: 'local', options: { keepLocalCid: localCid } }, cloud: { choice: 'blank', options: {} } };
+    _conflictChoices = {
+      local: { choice: 'local', options: { keepLocalCid: localCid } },
+      cloud: switchEmpty ? { choice: 'blank', options: {} } : { choice: 'cloud', options: {} },
+      decline,
+    };
   } else {
-    _conflictChoices = { local: { choice: 'local', options: {} }, cloud: { choice: 'cloud', options: {} } };
+    _conflictChoices = { local: { choice: 'local', options: {} }, cloud: { choice: 'cloud', options: {} }, decline };
   }
 
   const warnEl = document.getElementById('sync-conflict-account-warn');
@@ -5023,6 +5179,8 @@ function _applyConflictControls() {
   const cloudAbsent = _isConflictCloudAbsent(_conflictInfo);
   // The switch-empty variant's "start blank" needs nothing from the cloud.
   const switchEmpty = _isSwitchEmptyConflict(_conflictInfo);
+  // A2-7: the first sign-in ask offers 「暂不同步」 instead of "use cloud".
+  const importAsk = _isFirstSignInImport(_conflictInfo);
   const tooLarge = !!_conflictInfo && _conflictLocalTooLarge;
   const set = (id, disabled) => {
     const el = document.getElementById(id);
@@ -5044,16 +5202,19 @@ function _applyConflictControls() {
   setChoice('sync-conflict-use-local',
     tooLarge ? (cloudAbsent ? 'sync-conflict-text' : 'sync-conflict-limit') : null);
   setChoice('sync-conflict-use-cloud', cloudAbsent && !switchEmpty ? 'sync-conflict-cloud-empty' : null);
+  setChoice('sync-conflict-decline', null);
+  document.getElementById('sync-conflict-use-cloud')?.classList.toggle('hidden', importAsk);
+  document.getElementById('sync-conflict-decline')?.classList.toggle('hidden', !importAsk);
   set('sync-conflict-signout', busy);
   set('sync-conflict-defer', _conflictResolving);
 }
 
-// Focus the first usable choice; without one, the defer link; with neither
-// (a choice is in flight), leave focus alone.
+// Focus the first usable choice (a control the variant hides is none); without
+// one, the defer link; with neither (a choice is in flight), leave focus alone.
 function _focusFirstConflictControl() {
-  for (const id of ['sync-conflict-use-local', 'sync-conflict-use-cloud', 'sync-conflict-defer']) {
+  for (const id of ['sync-conflict-use-local', 'sync-conflict-use-cloud', 'sync-conflict-decline', 'sync-conflict-defer']) {
     const el = document.getElementById(id);
-    if (el && !el.disabled) {
+    if (el && !el.disabled && !el.classList.contains('hidden')) {
       el.focus();
       return;
     }
@@ -5151,9 +5312,10 @@ function _setConflictError(code) {
 // failed import after "cloud is empty" leaves that state) -> close + error
 // toast; otherwise keep the dialog open with an inline error — a failed
 // choose-local always lands here, since it keeps the conflict pending (§6.4).
-// The toast of a choice that resolved the conflict.
+// The toast of a choice that resolved the conflict ('not-now' says nothing: the
+// sidebar and the badge show the paused state, A2-7).
 const _CONFLICT_CHOICE_TOAST = Object.freeze({
-  local: 'toast.syncUploaded', cloud: 'toast.syncDownloaded', blank: 'toast.syncStartedBlank',
+  local: 'toast.syncUploaded', cloud: 'toast.syncDownloaded', blank: 'toast.syncStartedBlank', 'not-now': null,
 });
 
 async function _handleConflictChoice(choice, options = {}) {
@@ -5174,7 +5336,8 @@ async function _handleConflictChoice(choice, options = {}) {
     }
     if (r?.ok && !r.code) {
       _closeSyncConflictDialog();
-      showToast(t(_CONFLICT_CHOICE_TOAST[choice] || 'toast.syncUploaded'), 'default');
+      const key = choice in _CONFLICT_CHOICE_TOAST ? _CONFLICT_CHOICE_TOAST[choice] : 'toast.syncUploaded';
+      if (key) showToast(t(key), 'default');
     } else if (r?.ok && r.code === 'landed') {
       _closeSyncConflictDialog();
       showToast(t('toast.syncDownloaded'), 'default');
@@ -5251,6 +5414,7 @@ function _bindSyncConflictButtons() {
   // What each button sends was fixed when the dialog rendered (_conflictChoices).
   bind('sync-conflict-use-local', () => _handleConflictChoice(_conflictChoices.local.choice, _conflictChoices.local.options));
   bind('sync-conflict-use-cloud', () => _handleConflictChoice(_conflictChoices.cloud.choice, _conflictChoices.cloud.options));
+  bind('sync-conflict-decline', () => _handleConflictChoice(_conflictChoices.decline.choice, _conflictChoices.decline.options));
   bind('sync-conflict-signout', async () => {
     if (_conflictResolving || _conflictSigningOut) return;
     try {

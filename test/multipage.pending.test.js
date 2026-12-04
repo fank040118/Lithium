@@ -297,15 +297,22 @@ describe('the pending badge and the direct open (A1-6)', () => {
     expect(dialogOpen(b)).toBe(false);
   });
 
-  it('while the cloud format is too new the click says so instead', async () => {
-    const { others: [b] } = await sharedConflict(2);
+  // Stage 4 Task 2 (A2-7, Task 1 review ruling): the badge follows the sidebar hint, which the pause
+  // notice replaces; a click that still reaches it (the pause began meanwhile) and the sidebar's
+  // Upload button say so instead of opening.
+  it('while the cloud format is too new the badge hides, and a click says so instead', async () => {
+    const { world, others: [b] } = await sharedConflict(2);
     watchToasts(b);
-    b.run('_cloudFormatTooNew = true');
+    b.run('_cloudFormatTooNew = true; _updateSyncUI();');
+    expect(badgeShown(b)).toBe(false);
 
     badge(b).click();
+    b.document.getElementById('sync-upload-btn').click();
+    await world.clock.advance(200);
 
     expect(dialogOpen(b)).toBe(false);
-    expect(json(b, '__toasts')).toEqual([[b.run("t('store.toast.cloudFormatTooNew')"), 'error']]);
+    const toast = [b.run("t('store.toast.cloudFormatTooNew')"), 'error'];
+    expect(json(b, '__toasts')).toEqual([toast, toast]);
   });
 
   it('an import pending labels the badge as such', async () => {
@@ -318,5 +325,124 @@ describe('the pending badge and the direct open (A1-6)', () => {
     expect(storedSync(world).pending).toMatchObject({ kind: 'import' });
     expect(badgeShown(a)).toBe(true);
     expect(badge(a).getAttribute('aria-label')).toBe(a.run("t('sidebar.sync.alertBadgeAriaImport')"));
+  });
+});
+
+// Stage 4 Task 2 (plan addendum A2, S3 / S4): a first sign-in's import ask and 「暂不同步」 across
+// pages.
+describe('the first sign-in import ask across pages (A2-4, A2-7, A2-8)', () => {
+  const badge = (page) => page.document.getElementById('sync-alert-badge');
+  const badgeShown = (page) => !badge(page).classList.contains('hidden');
+  const statusText = (page) => page.document.getElementById('sync-status-text').textContent;
+  const accounts = { 'y@example.com': { password: 'pw', uid: 'uid-y' } };
+
+  // Two pages of a device that never synced, with local edits; `a` signs in to uid-y (empty cloud).
+  async function firstSignIn({ hideB = false } = {}) {
+    const world = S.newWorld({ accounts });
+    world.storage.seed(seedStoreRecords(S.docFields([L1, L2]), { dirty: true }));
+    const a = await world.openPage();
+    const b = await world.openPage();
+    if (hideB) b.hide();
+    await S.signInThroughForm(world, a, 'y@example.com');
+    await world.clock.advance(S.DEBOUNCE_MS * 4);
+    await idle(world, [a, b]);
+    return { world, a, b };
+  }
+
+  it('the sign-in page opens the ask even when a follower page wrote it first', async () => {
+    const world = S.newWorld({ accounts });
+    world.storage.seed(seedStoreRecords(S.docFields([L1, L2]), { dirty: true }));
+    const a = await world.openPage();
+    const b = await world.openPage();
+    // B signs in hidden: its sign-in task waits for the page to be shown, so A's follow pull records
+    // the ask first.
+    b.hide();
+    await S.signInThroughForm(world, b, 'y@example.com');
+    await world.clock.advance(S.DEBOUNCE_MS * 4);
+    const pending = storedSync(world).pending;
+    expect(pending).toMatchObject({ kind: 'import', initiator: pageIdOf(a), info: { isAccountSwitch: false, trigger: 'follow' } });
+    expect(dialogOpen(a)).toBe(true);
+
+    b.show();
+    await world.clock.advance(S.DEBOUNCE_MS * 4);
+    await idle(world, [a, b]);
+
+    expect(storedSync(world).pending).toEqual(pending); // kept: same id, same initiator
+    expect(dialogOpen(b)).toBe(true);
+    expect(json(b, '_conflictInfo.id')).toBe(pending.id);
+    expect(storedSync(world).baseUid).toBeNull();
+    expect(world.cloud.getDoc('uid-y')).toBeFalsy();
+  });
+
+  it('「暂不同步」 marks the ask declined, keeps its id and closes the open ask on every page', async () => {
+    const { world, a, b } = await firstSignIn();
+    const ask = storedSync(world).pending;
+    expect(dialogOpen(a)).toBe(true);
+    badge(b).click(); // B shows the same ask
+    expect(dialogOpen(b)).toBe(true);
+    expect(b.document.getElementById('sync-conflict-decline').classList.contains('hidden')).toBe(false);
+
+    a.document.getElementById('sync-conflict-decline').click();
+    await advanceUntil(world, () => !a.run('_conflictResolving'));
+    await world.clock.advance(200);
+
+    expect(storedSync(world).pending).toEqual({ ...ask, info: { ...ask.info, declined: true } });
+    expect(storedSync(world).hold).toBeNull();
+    for (const page of [a, b]) {
+      expect(dialogOpen(page)).toBe(false);
+      expect(badgeShown(page)).toBe(true);
+      expect(badge(page).getAttribute('aria-label')).toBe(page.run("t('sidebar.sync.alertBadgeAriaDeclined')"));
+      expect(statusText(page)).toBe(page.run("t('sidebar.sync.status.declined')"));
+    }
+  });
+
+  it('while declined no page uploads; the badge and Upload ask again on any page', async () => {
+    const { world, a, b } = await firstSignIn();
+    expect(await S.runSettled(world, a, `fbResolveSyncConflict('not-now', { pendingId: ${JSON.stringify(storedSync(world).pending.id)} })`)).toEqual({ ok: true });
+    await world.clock.advance(200);
+    const req0 = world.cloud.requests.length;
+
+    await S.runSettled(world, b, editItem('l2', { name: 'FromB' }));
+    await S.runSettled(world, a, editItem('l1', { name: 'FromA' }));
+    await world.clock.advance(S.DEBOUNCE_MS * 4);
+    await idle(world, [a, b]);
+    expect(cloudOps(world, req0)).toEqual([]);
+    expect(storedSync(world).pending.info.declined).toBe(true);
+
+    badge(b).click();
+    expect(dialogOpen(b)).toBe(true);
+    expect(b.document.getElementById('sync-conflict-decline').classList.contains('hidden')).toBe(false);
+    a.document.getElementById('sync-upload-btn').click();
+    await world.clock.advance(200);
+    expect(dialogOpen(a)).toBe(true);
+    expect(cloudOps(world, req0)).toEqual([]);
+  });
+
+  it.each([
+    ['a sign-out on the other page', async (world, a, b) => { await S.runSettled(world, b, 'fbSignOut()'); }],
+    ['a new session on the other page', async (world, a, b) => {
+      await S.runSettled(world, b, 'fbSignOut()');
+      await S.signInThroughForm(world, b, 'y@example.com');
+    }],
+  ])('%s clears the declined ask on every page', async (_n, change) => {
+    const { world, a, b } = await firstSignIn();
+    expect(await S.runSettled(world, a, `fbResolveSyncConflict('not-now', { pendingId: ${JSON.stringify(storedSync(world).pending.id)} })`)).toEqual({ ok: true });
+    await world.clock.advance(200);
+    const declinedId = storedSync(world).pending.id;
+
+    await change(world, a, b);
+    await world.clock.advance(S.DEBOUNCE_MS * 4);
+    await idle(world, [a, b]);
+
+    // A new session asks afresh (a new id, not declined); a sign-out leaves nothing.
+    const pending = storedSync(world).pending;
+    if (pending) {
+      expect(pending.id).not.toBe(declinedId);
+      expect(pending.info).not.toHaveProperty('declined');
+    }
+    for (const page of [a, b]) {
+      const mirrored = json(page, 'fbGetSyncConflict()');
+      expect(mirrored ? mirrored.declined : undefined).toBeUndefined();
+    }
   });
 });
