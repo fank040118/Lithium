@@ -102,16 +102,59 @@ describe('visibility gates network sync (single page)', () => {
   });
 
   it.each([
-    ['a Known', SEED_UPDATE_TIME],
-    ['an Absent', 'absent'],
-  ])('a follow pull over %s baseline of this session sends no GET and still schedules the dirty record', async (_, baseline) => {
+    ['follow', 'a Known', SEED_UPDATE_TIME],
+    ['follow', 'an Absent', 'absent'],
+    ['sign-in', 'a Known', SEED_UPDATE_TIME],
+    ['sign-in', 'an Absent', 'absent'],
+  ])('a %s pull over %s baseline of this session sends no GET and still schedules the dirty record', async (trigger, _, baseline) => {
     const b = await bootLocked({ baseline });
     expect(b.fb._isDirty()).toBe(true);
-    await b.fb._pullAfterSignIn({ trigger: 'follow' });
+    const r = await globalThis._runFirstPullTask({ trigger, force: false, forced: false });
+    expect(r).toMatchObject({ applied: false, outcome: 'baseline-shared' });
+    await b.fb._pullAfterSignIn({ trigger });
     await idle(b);
 
     expect(b.net.log).toEqual([]);
     expect(debug(b).uploadScheduled).toBe(true); // review 3 n-4
+  });
+
+  // Review 1 m3: a pull that must GET (startup, shown, any other automatic pull) never merges into
+  // a queued sign-in / follow first pull, which may skip its GET, nor the reverse.
+  it('a startup pull queued behind a follow pull is not merged into it and still GETs', async () => {
+    const b = await bootLocked();
+    b.net.doc = firestoreDoc(b.fb, fields(LOCAL_ITEMS), SEED_UPDATE_TIME);
+    setHidden(true); // both stay queued
+    const follow = globalThis._runFirstPullTask({ trigger: 'follow', force: false, forced: false });
+    const startup = globalThis._runFirstPullTask({ trigger: 'startup', force: false, forced: false });
+    const again = globalThis._runFirstPullTask({ trigger: 'sign-in', force: false, forced: false });
+    expect(startup).not.toBe(follow);
+    expect(again).toBe(follow); // two pulls that may skip still merge
+
+    shown(b);
+    expect(await follow).toMatchObject({ outcome: 'baseline-shared' });
+    expect((await startup).outcome).not.toBe('baseline-shared');
+    await idle(b);
+    expect(gets(b)).toBe(1);
+  });
+
+  // Ruling on the plan test "a sign-in pull with a Known baseline left by an earlier session still
+  // GETs" (option b): lithium_sync carries no session, so the stored session is the auth record's.
+  // Under another stored session than this page's, the first pull neither skips as baseline-shared
+  // nor GETs: the dequeue guard ends it as session-changed, before any request or adoption.
+  it('a sign-in pull under a stored session other than this page\'s ends session-changed: no request, no adoption', async () => {
+    const b = await bootLocked();
+    const later = '2024-08-01T00:00:00.000000000Z';
+    // Another page's sign-in and view this page has not heard of (no events).
+    b.storage._data.lithium_auth = { ...b.storage._data.lithium_auth, sessionId: 'another-session' };
+    b.storage._data.lithium_sync = { ...b.storage._data.lithium_sync, seq: 99, baseline: { kind: 'known', raw: later } };
+
+    const r = await globalThis._runFirstPullTask({ trigger: 'sign-in', force: false, forced: false });
+    expect(r).toMatchObject({ applied: false, outcome: 'session-changed' });
+    await b.fb._pullAfterSignIn({ trigger: 'sign-in' });
+    await idle(b);
+
+    expect(b.net.log).toEqual([]);
+    expect(b.fb._getCloudBaseline().baseline.raw).toBe(SEED_UPDATE_TIME); // the view was not adopted
   });
 
   it('the first pull judges switching from the in-lock readConsistent, not from memory', async () => {
@@ -421,6 +464,39 @@ describe('the sync view read (A4-6)', () => {
     delete globalThis.onSyncConflict;
     expect(reads).toBe(1);
     expect(debug(b).syncViewReady).toBe(true);
+  });
+
+  // Review 1 m2: the bounded backoff of a failed view read (R-T13f).
+  it('a failing sync view read is retried at 2, 4, 8, 16, 32 s, then every 60 s', async () => {
+    const b = await bootLocked();
+    let reads = 0;
+    wrapRead(() => async () => { reads += 1; return { ok: false, err: new Error('read failed') }; });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    await b.fb._loadCloudBaseline();
+    const steps = [];
+    for (let i = 0; i < 7; i += 1) {
+      steps.push(debug(b).syncViewRetryMs);
+      await vi.advanceTimersByTimeAsync(steps[i]);
+    }
+    expect(steps).toEqual([2000, 4000, 8000, 16000, 32000, 60000, 60000]);
+    expect(reads).toBe(8);
+  });
+
+  // Review 1 m1: a sync event noted while the view was not read belongs to that session.
+  it('a session reset drops a sync event noted before the view was read (N1)', async () => {
+    const b = await bootLocked();
+    const real = globalThis._readSyncViewResult;
+    wrapRead(failedRead);
+    await b.fb._loadCloudBaseline(); // not ready
+    b.fb._onStoreEvent({ type: 'sync', source: 'other-page' }); // noted for the replay
+    b.fb._resetSession();
+    let judged = 0;
+    globalThis._afterSyncEvent = ((orig) => async () => { judged += 1; return orig(); })(globalThis._afterSyncEvent);
+    globalThis._readSyncViewResult = real;
+
+    await b.fb._loadCloudBaseline();
+    expect(debug(b).syncViewReady).toBe(true);
+    expect(judged).toBe(0);
   });
 
   it('sign-out clears the sync view retry timer (13b m1)', async () => {

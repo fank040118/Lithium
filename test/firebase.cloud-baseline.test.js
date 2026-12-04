@@ -455,6 +455,8 @@ describe('fbInit', () => {
     await fb.fbInit();
 
     expect(fb._getCloudBaseline().baseline.raw).toBe(CLOUD_TS);
-    expect(fb._getSyncDebugState().lastSyncDisplayTs).toBe(CLOUD_MS);
+    // The successful read shows this account's baseline time (_showAdoptedSyncTime ->
+    // _updateSyncUI(ts), which keeps it as the displayed time; mocked here).
+    expect(globalThis._updateSyncUI).toHaveBeenCalledWith(CLOUD_MS);
   });
 });

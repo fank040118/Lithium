@@ -921,11 +921,13 @@ function _ensureSyncViewReady() {
 const FB_SYNC_VIEW_RETRY_MS = [2000, 4000, 8000, 16000, 32000, 60000];
 let _syncViewRetryTimer = null;
 let _syncViewRetryIndex = 0;
+let _syncViewRetryMs = 0;
 
 function _armSyncViewRetry() {
   if (_syncViewRetryTimer !== null) return;
   const ms = FB_SYNC_VIEW_RETRY_MS[Math.min(_syncViewRetryIndex, FB_SYNC_VIEW_RETRY_MS.length - 1)];
   _syncViewRetryIndex += 1;
+  _syncViewRetryMs = ms;
   _syncViewRetryTimer = setTimeout(() => {
     _syncViewRetryTimer = null;
     _ensureSyncViewReady();
@@ -2050,10 +2052,16 @@ let _sessionAbort = new AbortController();
 // task (manual ones keep their order among themselves), and an automatic task
 // still waiting for the sync lock gives way (it ends as 'preempted' and is
 // re-armed, A2-3), so a manual action never waits behind automatic work.
+// spec.mergeKey: auto tasks of one kind merge only when their keys are equal
+// (undefined for most). A first pull that may skip its GET (a sign-in or
+// follow pull, _runFirstPullTask) carries its own key: any other auto pull
+// (startup, shown, an upload's or a retry's) must never fold into it and end
+// up with no GET, nor the reverse (review 1 m3).
 function _enqueueSync(spec) {
   if (spec.auto === true) {
     const queued = _syncQueue.find((t) =>
-      t.auto === true && t.kind === spec.kind && t.epoch === _authEpoch && t.sessionId === _sessionId);
+      t.auto === true && t.kind === spec.kind && t.mergeKey === spec.mergeKey
+      && t.epoch === _authEpoch && t.sessionId === _sessionId);
     if (queued) return queued.promise;
   }
   // The stored session it was queued under (A2-2): a task queued during a
@@ -2342,6 +2350,9 @@ function _resetSession() {
   // And the work deferred while the store initialized (Task 13b).
   _pendingPullAfterInit = null;
   _uploadDeferredForInit = false;
+  // A sync event noted while the previous session's view read was not done
+  // (A4-5 N1) is that session's: the next read judges the view afresh.
+  _syncEventWhileNotReady = false;
   // The cloud baseline belongs to the previous session: the new one must
   // re-establish it with a pull. Persisted keys are only removed by _clearAuth.
   _cloudBaseline = { kind: 'unknown' };
@@ -3761,8 +3772,16 @@ function _runFirstPullTask({ trigger, force, forced }) {
   return _enqueueSync({
     kind: 'pull',
     auto: !forced,
+    mergeKey: _firstPullMaySkipGet(trigger, force) ? 'first-pull-may-skip-get' : undefined,
     run: (ctx) => _firstPullTask(ctx, { trigger, force }),
   });
+}
+
+// Whether a first pull may skip its GET at all (the rest is judged in-lock):
+// only an unforced sign-in or follow pull; a startup or shown one never does.
+// Also its merge key (_runFirstPullTask), so no other pull folds into it.
+function _firstPullMaySkipGet(trigger, force) {
+  return !force && (trigger === 'sign-in' || trigger === 'follow');
 }
 
 // The first pull's body, after the dequeue guards (stage 3b A4-4 item 3):
@@ -3782,7 +3801,7 @@ async function _firstPullTask(ctx, { trigger, force }) {
   const c = ctx.storageRead.consistent;
   _adoptSyncView(c.sync, ctx.epoch);
   const switching = ctx.switching === true;
-  if (!force && !switching && (trigger === 'sign-in' || trigger === 'follow')
+  if (_firstPullMaySkipGet(trigger, force) && !switching
       && c.sessionOk(ctx.sessionId) && !!_uid && c.sync.baseUid === _uid
       && (c.sync.baseline.kind === 'known' || c.sync.baseline.kind === 'absent')) {
     _showAdoptedSyncTime();
@@ -4035,6 +4054,7 @@ function _getSyncDebugState() {
     firstPullRetryMs: _firstPullRetryTimer !== null ? _firstPullRetryMs : 0,
     syncViewReady: _syncViewReady,
     syncViewRetryArmed: _syncViewRetryTimer !== null,
+    syncViewRetryMs: _syncViewRetryTimer !== null ? _syncViewRetryMs : 0,
   };
 }
 
@@ -4958,13 +4978,11 @@ async function fbInit() {
   _subscribeStore();
   _syncViewReady = false;
   // Through the single flight (A4-6, 13b m2): a retry already reading joins.
+  // A successful read has seeded the displayed sync time from the persisted
+  // cloud timestamp (_loadCloudBaseline -> _showAdoptedSyncTime; only this
+  // account's baseline has one, A4-5 O1), so a fresh page load shows "synced
+  // at HH:MM" at once instead of "syncing..." while nothing has changed.
   await _ensureSyncViewReady();
-  // Seed the displayed sync time from the persisted cloud timestamp so a
-  // fresh page load shows "synced at HH:MM" immediately instead of falling
-  // through to the "syncing..." placeholder while nothing has actually
-  // changed (syncFromCloud's no-op paths don't pass a ts to _updateSyncUI).
-  // Only this account's baseline has a time to show (A4-5 O1).
-  _lastSyncDisplayTs = _adoptedSyncTime();
   _updateSyncUI();
 
   // Auth mode tabs (login / signup)
