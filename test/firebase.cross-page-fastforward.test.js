@@ -9,7 +9,8 @@ import * as S from './characterization/support.js';
 //    record descends from it, instead of comparing contents and raising a false conflict. A real
 //    third-device change and the explicit compares (manual pull / upload, choose-cloud) still compare.
 //  - R-DC2: a pending conflict whose local data another page has since uploaded (stored syncedCid ===
-//    this page's record cid, same account) is dropped and its dialog closed.
+//    this page's record cid, same account, baseline at or after the conflict's cloud version; e.g.
+//    another page chose local or cloud) is dropped and its dialog closed.
 vi.setConfig({ testTimeout: 30000 });
 
 const L1 = { id: 'l1', type: 'link', name: 'One', url: 'https://one.example/', size: '1x1' };
@@ -83,6 +84,13 @@ function omitEmptyFields(world) {
     });
   };
   return () => { world.cloud.fetch = orig; };
+}
+
+// Page `b` writes a sync view of this account over the stored one, under the sync lock: the baseline
+// `raw` and, unless given, the synced cid moved onto the stored record.
+async function writeView(world, b, { raw, syncedCid }) {
+  const cid = syncedCid === undefined ? 'LithiumStore.snapshot().cid' : JSON.stringify(syncedCid);
+  await S.runSettled(world, b, `LithiumStore.withSyncLock((syncGrant) => LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(raw)} }, baseUid: ${JSON.stringify(S.UID)}, syncedCid: ${cid} }), { sessionId: LithiumStore.readAuth().sessionId, syncGrant })).then((out) => out.value)`);
 }
 
 async function advanceUntil(world, cond, { stepMs = 10, maxMs = 20000 } = {}) {
@@ -404,7 +412,7 @@ describe('R-DC2: a stale pending conflict is dropped', () => {
     expect(dialogOpen(a)).toBe(true);
   });
 
-  it('an account-switch conflict stays', async () => {
+  it.each(['newer', 'equal'])('an account-switch conflict stays (stored baseline %s)', async (which) => {
     const world = S.newWorld();
     world.cloud.setDoc(S.UID, S.docFields([{ ...L1, name: 'Remote' }, L2]));
     world.storage.seed({
@@ -416,15 +424,16 @@ describe('R-DC2: a stale pending conflict is dropped', () => {
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     expect(conflictOf(a)).toMatchObject({ isAccountSwitch: true });
 
-    // Strictly newer than the conflict's cloud version, the synced cid moved onto A's record: every
+    // At or after the conflict's cloud version, the synced cid moved onto A's record: every
     // other R-DC2 condition holds, so only the account-switch gate keeps the conflict. A view that
     // moves the baseline account to this one while A's memory still names the previous one is
     // another page resolving the switch (addendum B 0.9 R3-2, which drops the conflict; see
     // test/characterization/session.test.js): A's memory is put on this account first, as only a
     // backstop path could leave it, so that rule does not apply and the gate is reached alone.
     a.run(`_baselineUid = ${JSON.stringify(S.UID)}`);
-    const newer = '2099-01-01T00:00:00.000001Z';
-    await S.runSettled(world, b, `LithiumStore.withSyncLock((syncGrant) => LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(newer)} }, baseUid: ${JSON.stringify(S.UID)}, syncedCid: LithiumStore.snapshot().cid }), { sessionId: LithiumStore.readAuth().sessionId, syncGrant })).then((out) => out.value)`);
+    const raw = which === 'newer' ? '2099-01-01T00:00:00.000001Z' : conflictOf(a).cloudRaw;
+    expect(typeof raw).toBe('string');
+    await writeView(world, b, { raw });
     await world.clock.advance(S.DEBOUNCE_MS);
 
     expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
@@ -445,17 +454,62 @@ describe('R-DC2: a stale pending conflict is dropped', () => {
     expect(dialogOpen(a)).toBe(false);
   });
 
-  it.each([['equal to', 0], ['older than', -1]])('a stored baseline %s the conflict\'s cloud version keeps the conflict', async (_, which) => {
+  // Another page stored exactly the version this conflict saw, with this page's record as the synced
+  // one: e.g. it chose cloud (a landing of that version). Every writer that stores a baseline together
+  // with a synced cid asserts the cid is that version's content, so the conflict is settled.
+  it('a stored baseline equal to the conflict\'s cloud version, synced on this record, clears the conflict', async () => {
     const { world, a, b } = await bothInConflict();
-    const pending = conflictOf(a);
-    const raw = which === 0 ? pending.cloudRaw : S.STALE_UPDATE_TIME;
-    // A view naming A's record as synced, but not newer than what the conflict saw.
-    await S.runSettled(world, b, `LithiumStore.withSyncLock((syncGrant) => LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(raw)} }, baseUid: ${JSON.stringify(S.UID)}, syncedCid: LithiumStore.snapshot().cid }), { sessionId: LithiumStore.readAuth().sessionId, syncGrant })).then((out) => out.value)`);
+    await writeView(world, b, { raw: conflictOf(a).cloudRaw });
+    await world.clock.advance(200);
+    expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
+    expect(conflictOf(a)).toBeNull();
+    expect(dialogOpen(a)).toBe(false);
+  });
+
+  it('a stored baseline older than the conflict\'s cloud version keeps the conflict', async () => {
+    const { world, a, b } = await bothInConflict();
+    await writeView(world, b, { raw: S.STALE_UPDATE_TIME });
     await world.clock.advance(200);
     expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
     expect(conflictOf(a)).not.toBeNull();
     expect(dialogOpen(a)).toBe(true);
   });
+
+  it('an equal baseline whose synced cid is not this page\'s record keeps the conflict', async () => {
+    const { world, a, b } = await bothInConflict();
+    const pending = conflictOf(a);
+    await writeView(world, b, { raw: pending.cloudRaw, syncedCid: 'cid-elsewhere' });
+    await world.clock.advance(200);
+    expect(storedSync(world).baseline).toEqual({ kind: 'known', raw: pending.cloudRaw });
+    expect(conflictOf(a)).not.toBeNull();
+    expect(dialogOpen(a)).toBe(true);
+  });
+
+  it('A and B both in conflict, A chooses cloud: B\'s conflict clears and its dialog closes', async () => {
+    const { world, a, b } = await bothInConflict();
+    expect(dialogOpen(b)).toBe(true);
+    const cloudTime = world.cloud.getDoc(S.UID).updateTime;
+    const req0 = world.cloud.requests.length;
+    await S.runSettled(world, a, "fbResolveSyncConflict('cloud')");
+    await world.clock.advance(S.DEBOUNCE_MS);
+
+    expect(conflictOf(a)).toBeNull();
+    expect(cloudNames(world)).toEqual(['One', 'Remote']);
+    expect(world.cloud.getDoc(S.UID).updateTime).toBe(cloudTime);
+    expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
+    expect(conflictOf(b)).toBeNull();
+    expect(dialogOpen(b)).toBe(false);
+    expect(hintShown(b)).toBe(false);
+    expect(memBaseline(b)).toBe(cloudTime);
+    // B sends nothing for it, and its next edit uploads without a conflict.
+    expect(opsSince(world, req0).filter((o) => o === 'PATCH')).toEqual([]);
+    await S.runSettled(world, b, editItem('l1', { name: 'FromB' }));
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    expect(conflictOf(b)).toBeNull();
+    expect(conflictOf(a)).toBeNull();
+    expect(cloudNames(world)).toEqual(['FromB', 'Remote']);
+  });
+
   it('R-DC3: another page\'s cloudEmpty adoption (synced cid kept, newer baseline) keeps the conflict', async () => {
     const { world, pages: [a, b] } = await signedInPages(2);
     // A third device writes; B's manual upload (record clean: its cid is the synced one) conflicts.
@@ -478,11 +532,27 @@ describe('R-DC2: a stale pending conflict is dropped', () => {
     expect(conflictOf(b)).not.toBeNull();
     expect(dialogOpen(b)).toBe(true);
   });
+
+  it('R-DC3: an equal baseline with the synced cid unchanged since the conflict keeps it', async () => {
+    const { world, pages: [a, b] } = await signedInPages(2);
+    world.cloud.setDoc(S.UID, S.docFields([L1, { ...L2, name: 'Remote' }]));
+    await S.runSettled(world, b, 'syncToCloud({ force: true })');
+    const pending = conflictOf(b);
+    expect(pending).not.toBeNull();
+    // B's record is the synced one, so only the "synced cid moved" condition fails.
+    expect(storedRecord(world).cid).toBe(pending.syncedCidAtConflict);
+    await writeView(world, a, { raw: pending.cloudRaw, syncedCid: pending.syncedCidAtConflict });
+    await world.clock.advance(200);
+    expect(storedSync(world).baseline).toEqual({ kind: 'known', raw: pending.cloudRaw });
+    expect(conflictOf(b)).not.toBeNull();
+    expect(dialogOpen(b)).toBe(true);
+  });
 });
 
 // R-DC2's store gate: while this page's store is initializing, read-only or quarantined, a sync
-// event never clears its conflict, even with every other R-DC2 condition met (a strictly newer
-// baseline of this account whose synced cid moved onto this page's record). 'writable' is the
+// event never clears its conflict, even with every other R-DC2 condition met (a baseline of this
+// account newer than or equal to the conflict's cloud version, whose synced cid moved onto this page's
+// record). 'writable' is the
 // control: the very same view does clear it.
 describe('R-DC2: the store gate', () => {
   const states = {
@@ -505,7 +575,8 @@ describe('R-DC2: the store gate', () => {
     },
   };
 
-  it.each(Object.keys(states))('a sync event does not clear a conflict while the store is %s (writable: it does)', async (state) => {
+  const cases = Object.keys(states).flatMap((state) => [[state, 'newer'], [state, 'equal']]);
+  it.each(cases)('a sync event does not clear a conflict while the store is %s, stored baseline %s (writable: it does)', async (state, which) => {
     const { world, pages: [a, b] } = await signedInPages(2);
     world.cloud.setDoc(S.UID, S.docFields([L1, { ...L2, name: 'Remote' }]));
     await S.runSettled(world, a, editItem('l1', { name: 'FromA' }));
@@ -514,8 +585,8 @@ describe('R-DC2: the store gate', () => {
     expect(pending).not.toBeNull();
     await states[state](world, a, b);
 
-    const newer = '2099-01-01T00:00:00.000001Z';
-    await S.runSettled(world, b, `LithiumStore.withSyncLock((syncGrant) => LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(newer)} }, baseUid: ${JSON.stringify(S.UID)}, syncedCid: ${JSON.stringify(storedRecord(world).cid)} }), { sessionId: LithiumStore.readAuth().sessionId, syncGrant })).then((out) => out.value)`);
+    const raw = which === 'newer' ? '2099-01-01T00:00:00.000001Z' : pending.cloudRaw;
+    await writeView(world, b, { raw, syncedCid: storedRecord(world).cid });
     await world.clock.advance(200);
 
     expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);

@@ -982,7 +982,7 @@ async function _refreshSyncedCid() {
 // it fails its precondition, and a pull sees GET != stored baseline and
 // compares. R-DC1 also sits after the !doc.fields branch (an empty cloud is
 // never fast-forwarded); R-DC2 additionally requires the stored baseline to
-// be newer than the cloud version its conflict saw (_storedNewerThan).
+// be at or after the cloud version its conflict saw (_storedAtOrAfter).
 function _viewDescribesCloud(view, raw) {
   if (!view || !view.baseline || view.baseline.kind !== 'known') return false;
   if (!_uid || view.baseUid !== _uid) return false;
@@ -991,13 +991,15 @@ function _viewDescribesCloud(view, raw) {
   return raw === undefined || view.baseline.raw === raw;
 }
 
-// R-DC2: the stored Known baseline is strictly newer (ns) than the pending
-// conflict's cloud version. An unparsable side (or a cloud-absent pending
-// without a raw) is never newer: the conflict is kept.
-function _storedNewerThan(view, cloudRaw) {
+// R-DC2: the stored Known baseline is the pending conflict's cloud version or
+// newer (ns). Equal covers another page choosing cloud: its landing stores
+// exactly that version with the landed record as the synced one. An
+// unparsable side (or a cloud-absent pending without a raw) never qualifies:
+// the conflict is kept.
+function _storedAtOrAfter(view, cloudRaw) {
   const stored = _parseUpdateTimeNs(view.baseline.raw);
   const seen = typeof cloudRaw === 'string' ? _parseUpdateTimeNs(cloudRaw) : null;
-  return stored !== null && seen !== null && stored > seen;
+  return stored !== null && seen !== null && stored >= seen;
 }
 
 // The record is the stored synced one or a descendant of it.
@@ -3559,13 +3561,13 @@ function _onStoreEvent(event) {
 //  - R-DC2 (tightened by R-DC3): a pending conflict whose local record is
 //    exactly the stored synced one, that synced cid different from the one
 //    this page had when the conflict was recorded (syncedCidAtConflict), under
-//    a stored baseline strictly newer than the cloud
-//    version the conflict saw, is stale — another page has since uploaded
-//    this very record (or landed the cloud onto it), so local == cloud. A
-//    view that kept the synced cid (e.g. another page's cloudEmpty adoption)
-//    or is not newer than the conflict proves nothing and keeps it (the
-//    newer check still matters: a cross-page race can pair a moved synced cid
-//    with an older baseline). It is dropped, the view
+//    a stored baseline at or after the cloud version the conflict saw
+//    (equal: another page chose cloud and landed that very version), is
+//    stale — another page has since uploaded this very record (or landed the
+//    cloud onto it), so local == cloud. A view that kept the synced cid (e.g.
+//    another page's cloudEmpty adoption) or is older than the conflict proves
+//    nothing and keeps it (the age check still matters: a cross-page race can
+//    pair a moved synced cid with an older baseline). It is dropped, the view
 //    adopted, and auto-sync resumes; _updateSyncUI closes the dialog and the
 //    hint. Not for an account-switch conflict (the user must pick a side for
 //    the new account) nor while the store is initializing, read-only or
@@ -3622,7 +3624,7 @@ async function _afterSyncEvent() {
     // nothing about this conflict.
     if (view.syncedCid === _conflictPending.syncedCidAtConflict) return;
     if (record.cid !== view.syncedCid) return;
-    if (!_storedNewerThan(view, _conflictPending.cloudRaw)) return;
+    if (!_storedAtOrAfter(view, _conflictPending.cloudRaw)) return;
     _adoptSyncView(view, epoch);
     _clearConflictPending();
     _updateSyncUI(_updateTimeToMs(view.baseline.raw));
