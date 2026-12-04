@@ -3,9 +3,10 @@ import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
 import { jsonResponse } from './helpers/mockFetch.js';
 import {
   setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute, preconditionOf, tokenRoute, SEED_UPDATE_TIME, TEST_UID,
+  storeBaseline,
 } from './helpers/setupSignedInFirebase.js';
 import { canonLink } from './helpers/canonicalItems.js';
-import { realSetTimeout, realClearTimeout } from './helpers/firebaseRealStore.js';
+import { realSetTimeout, realClearTimeout, assignSeed } from './helpers/firebaseRealStore.js';
 import { loadStoreModule, unloadStoreModule } from './helpers/loadStoreModule.js';
 import { createInProcessLockClient } from './helpers/inProcessLockClient.js';
 import { seedStoreRecords } from './helpers/seedStoreRecords.js';
@@ -102,7 +103,7 @@ async function boot({ seed, baseline = SEED_UPDATE_TIME, onToken = null, lockOpt
     });
   }
   const { storage } = await setupSignedInFirebase(fb, { store: false, baseline, extraRoutes: routes });
-  Object.assign(storage._data, seed);
+  assignSeed(storage._data, seed);
   const lockClient = createInProcessLockClient({ setTimeout: realSetTimeout, clearTimeout: realClearTimeout, ...lockOptions });
   const store = loadStoreModule({ storage: storage.storage, lockClient });
   await store.load();
@@ -137,7 +138,7 @@ async function runDebounced(fb) {
   if (idleTicks < 5) throw new Error('runDebounced: the sync queue did not go idle');
 }
 
-const synced = (storage) => storage._data.lithium_sync_transit?.syncedCid ?? null;
+const synced = (storage) => storage._data.lithium_sync?.syncedCid ?? null;
 // firebase.js's debounced upload timer is armed.
 const scheduled = (fb) => fb._getSyncDebugState().uploadScheduled;
 
@@ -153,6 +154,19 @@ afterEach(() => {
   }
   document.body.innerHTML = '';
 });
+
+
+// The store's readConsistent with the stored record's cid replaced by `cid` (the I4 block's payload
+// read, stage 3b A2-7).
+function withConsistentCid(cid, real = globalThis.LithiumStore) {
+  globalThis.LithiumStore = {
+    ...real,
+    readConsistent: async () => {
+      const c = await real.readConsistent();
+      return { ...c, data: { ...c.data, cid } };
+    },
+  };
+}
 
 describe('dirtiness is cid vs syncedCid', () => {
   it('edit makes the state dirty via a new cid and schedules one upload', async () => {
@@ -171,7 +185,9 @@ describe('dirtiness is cid vs syncedCid', () => {
     expect(fb._isDirty()).toBe(false);
   });
 
-  it('other-page edit does not schedule an upload in stage 2', async () => {
+  // Stage 3b A4-3: an upload is scheduled for dirty data whatever wrote it (stage 2 left another
+  // page's edit to that page, which may close before its debounce).
+  it('other-page edit that leaves the record dirty schedules an upload', async () => {
     vi.useFakeTimers();
     const { fb, storage, store } = await boot({ seed: seedStoreRecords(fields(LOCAL_ITEMS), { syncedCid: true }) });
     // Another tab's commit, as this page hears of it (the store re-read, then the event it relays).
@@ -180,7 +196,7 @@ describe('dirtiness is cid vs syncedCid', () => {
     fb._onStoreEvent({ type: 'data', source: 'other-page', cid: 'other-cid' });
 
     expect(fb._isDirty()).toBe(true);
-    expect(scheduled(fb)).toBe(false);
+    expect(scheduled(fb)).toBe(true);
   });
 
   it('edit during an in-flight PATCH stays dirty after success (cidAtStart)', async () => {
@@ -215,7 +231,8 @@ describe('in-flight snapshot (D16)', () => {
     const startCid = store.snapshot().cid;
     net.failPatch = async () => { throw new TypeError('Failed to fetch'); };
     await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'network' });
-    expect(fb._getSyncDebugState().inflightUpload).toMatchObject({ cidAtStart: startCid });
+    // Stage 3b A3-2b: the persisted in-flight list.
+    expect(storage._data.lithium_sync.inflight).toMatchObject([{ cidAtStart: startCid }]);
 
     // The PATCH did land: the cloud holds exactly its payload.
     net.doc = { updateTime: NEWER_TIME, fields: net.patches[0].fields };
@@ -230,7 +247,7 @@ describe('in-flight snapshot (D16)', () => {
     net.doc = firestoreDoc(fb, fields(LOCAL_ITEMS, { grid_columns: 12 }), NEWER_TIME);
     // Make the next PATCH (grid 12) fail on the network, then edit once more.
     await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'network' });
-    const second = fb._getSyncDebugState().inflightUpload;
+    const second = storage._data.lithium_sync.inflight.at(-1);
     expect(second.cidAtStart).not.toBe(editedCid);
     expect((await store.commit((d) => { d.grid_columns = 9; })).status).toBe('ok');
     net.doc = { updateTime: '2024-06-06T00:00:00.000000000Z', fields: net.patches[1].fields };
@@ -283,7 +300,7 @@ describe('review B2: a dirty non-descendant is compared before any PATCH', () =>
   // with a pending quarantine; the sync view still names the old synced record.
   async function bootShell() {
     const old = seedStoreRecords(fields(CLOUD_ITEMS), { syncedCid: true });
-    const booted = await boot({ seed: { lithium_migration: old.lithium_migration, lithium_sync_transit: old.lithium_sync_transit } });
+    const booted = await boot({ seed: { lithium_migration: old.lithium_migration, lithium_sync: old.lithium_sync } });
     booted.net.doc = firestoreDoc(booted.fb, fields(CLOUD_ITEMS), SEED_UPDATE_TIME);
     return booted;
   }
@@ -332,8 +349,7 @@ describe('review B2: a dirty non-descendant is compared before any PATCH', () =>
     });
     // The device then got a Known baseline equal to the cloud's version (a direct PATCH would pass
     // its precondition and overwrite the cloud).
-    storage._data._fb_cloud_update_time = SEED_UPDATE_TIME;
-    storage._data._fb_cloud_sync_ts = Date.parse('2024-01-01T00:00:00Z');
+    storeBaseline(storage, SEED_UPDATE_TIME);
     await fb._loadCloudBaseline();
     net.doc = firestoreDoc(fb, fields(CLOUD_ITEMS), SEED_UPDATE_TIME);
     expect(synced(storage)).toBeNull();
@@ -467,7 +483,7 @@ describe('B2 after an internal pull (R-T13e)', () => {
     };
     storageLocal.get = async (keys) => {
       const read = await realGet(keys);
-      if (armed && Array.isArray(keys) && keys.includes('lithium_sync_transit') && !keys.includes('lithium_data')) {
+      if (armed && Array.isArray(keys) && keys.includes('lithium_sync') && !keys.includes('lithium_data')) {
         armed = false;
         fired = true;
         await duringAdopt(booted);
@@ -593,15 +609,13 @@ describe('store state re-checked at the payload (R-FIN4)', () => {
     expect(net.patches).toEqual([]);
   });
 
-  // Defensive: a writable, settled store whose snapshot has no record cid is never uploaded.
+  // Defensive: a writable, settled store whose payload record has no cid is never uploaded (the
+  // payload is the I4 block's readConsistent, stage 3b A2-7).
   it('a payload snapshot without a string cid is not PATCHed', async () => {
     let booted;
     booted = await boot({
       seed: seedStoreRecords(fields(LOCAL_ITEMS), { dirty: true }),
-      onToken: () => {
-        const real = globalThis.LithiumStore;
-        globalThis.LithiumStore = { ...real, snapshot: () => ({ ...real.snapshot(), cid: null }) };
-      },
+      onToken: () => { withConsistentCid(null); },
     });
     const { fb, net } = booted;
     net.doc = firestoreDoc(fb, fields(CLOUD_ITEMS), SEED_UPDATE_TIME);
@@ -784,9 +798,7 @@ describe('store state re-checked at the payload for choose-local and the import 
     const booted = await bootConflict();
     const { fb, net } = booted;
     const real = globalThis.LithiumStore;
-    booted.armToken(() => {
-      globalThis.LithiumStore = { ...real, snapshot: () => ({ ...real.snapshot(), cid: 42 }) };
-    });
+    booted.armToken(() => { withConsistentCid(42, real); });
 
     await expect(fb.fbResolveSyncConflict('local')).resolves.toEqual({ ok: false, code: 'storage-read-only' });
 
@@ -815,10 +827,9 @@ describe('D29: a fork event forces a compare', () => {
   });
 });
 
-describe('ruling F9: baselineInvalid', () => {
-  it('baselineInvalid transit flag is read as Unknown and triggers a baseline pull', async () => {
-    const seed = seedStoreRecords(fields(LOCAL_ITEMS), { dirty: true });
-    seed.lithium_sync_transit.baselineInvalid = true;
+describe('ruling F9: an Unknown baseline (stage 3b: lithium_sync)', () => {
+  it('a stored Unknown baseline of the account is read as Unknown and triggers a baseline pull', async () => {
+    const seed = seedStoreRecords(fields(LOCAL_ITEMS), { dirty: true, baseUid: TEST_UID });
     const { fb, net } = await boot({ seed });
     net.doc = firestoreDoc(fb, fields(LOCAL_ITEMS), SEED_UPDATE_TIME);
     expect(fb._getCloudBaseline().baseline).toEqual({ kind: 'unknown' });

@@ -3,6 +3,7 @@ import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { loadStoreModule, unloadStoreModule } from './helpers/loadStoreModule.js';
 import { bootV2, NOW, link, defaults, record, atLevel } from './helpers/storeV2.js';
 import { authRecord } from './helpers/seedStoreRecords.js';
+import { granted } from './helpers/syncLockWrites.js';
 
 // Stage 2 Task 8: replace (landing), updateSync and readSyncView (spec §4.3, §4.6 落地行, §17 rows 10,
 // 23, 24, 31; D5a, D10; review I7, m6; addendum A rows 1–2, M-2 row, m6 row; rulings F9, F21).
@@ -10,7 +11,6 @@ import { authRecord } from './helpers/seedStoreRecords.js';
 const RAW = '2024-06-01T00:00:00.123456Z';
 const RAW_MS = Date.parse('2024-06-01T00:00:00Z') + 123;
 const RAW2 = '2024-07-01T00:00:00.5Z';
-const RAW2_MS = Date.parse('2024-07-01T00:00:00Z') + 500;
 
 let h;
 
@@ -39,7 +39,13 @@ async function loaded(initial, options) {
 
 const cloudFields = () => ({ ...defaults(), items: [link({ id: 'k1', name: 'Cloud' })], grid_columns: 7 });
 const known = (raw = RAW) => ({ kind: 'known', raw });
-const baselineKeys = (raw = RAW, ms = RAW_MS) => ({ _fb_cloud_update_time: raw, _fb_cloud_sync_ts: ms });
+// The sync record lithium_sync (stage 3b Task 1) and a full SyncView over the stage-2 fields.
+const syncRec = (over = {}) => ({
+  schema: 1, inc: 'si', seq: 1, baseUid: null, baseline: { kind: 'unknown' }, syncedCid: null,
+  pending: null, hold: null, inflight: null, writer: 'p', ...over,
+});
+const syncKeys = (over) => ({ lithium_sync: syncRec(over) });
+const fullView = (v) => ({ pending: null, hold: null, inflight: null, ...v });
 const adopt = (raw, uid = 'u1') => (view) => ({ ...view, baseline: known(raw), baseUid: uid });
 const stored = () => h.cs._data.lithium_data;
 
@@ -47,63 +53,64 @@ describe('replace (landing)', () => {
   it('replace with a moved cid is local-changed with zero writes (D10)', async () => {
     const store = await loaded();
     const sync = vi.fn((v) => v);
-    expect(await store.replace(cloudFields(), { sessionId: null, expectedCid: 'c2', sync })).toEqual({ status: 'local-changed', cid: 'c3' });
+    expect(await granted(store).replace(cloudFields(), { sessionId: null, expectedCid: 'c2', sync })).toEqual({ status: 'local-changed', cid: 'c3' });
     expect(sync).not.toHaveBeenCalled();
     expect(h.writes()).toBe(0);
     expect(h.events).toEqual([]);
   });
 
   it('replace writes data and sync view in one set', async () => {
-    const store = await loaded({ lithium_sync_transit: { schema: 1, syncedCid: 'c2', baselineInvalid: true } });
+    const store = await loaded(syncKeys({ syncedCid: 'c2' }));
     let prevView;
-    const result = await store.replace(cloudFields(), {
+    const result = await granted(store).replace(cloudFields(), {
       sessionId: null,
       expectedCid: 'c3',
       sync: (view) => { prevView = view; return adopt(RAW)(view); },
     });
 
     expect(result).toEqual({ status: 'ok', cid: stored().cid });
-    expect(prevView).toEqual({ baseline: { kind: 'unknown' }, baseUid: null, syncedCid: 'c2' });
+    expect(prevView).toEqual(fullView({ baseline: { kind: 'unknown' }, baseUid: null, syncedCid: 'c2' }));
     expect(Object.isFrozen(prevView.baseline)).toBe(true);
     expect(h.setSpy).toHaveBeenCalledTimes(1);
-    expect(h.setKeys()).toEqual(['_fb_cloud_sync_ts', '_fb_cloud_update_time', '_fb_sync_baseline_uid', 'lithium_data', 'lithium_sync_transit']);
+    expect(h.setKeys()).toEqual(['lithium_data', 'lithium_sync']);
     expect(stored()).toMatchObject({ inc: 'inc0', rev: 4, base: 'c3', pristine: false, fields: cloudFields() });
     expect(stored().anc.slice(0, 3)).toEqual([result.cid, 'c3', 'c2']);
-    expect(h.cs._data).toMatchObject({ ...baselineKeys(), _fb_sync_baseline_uid: 'u1' });
-    expect(h.cs._data.lithium_sync_transit).toEqual({ schema: 1, syncedCid: result.cid, baselineInvalid: false });
+    expect(h.cs._data.lithium_sync).toEqual({
+      ...syncRec(), seq: 2, writer: expect.any(String), baseline: known(RAW), baseUid: 'u1', syncedCid: result.cid,
+    });
     expect(h.events).toEqual([{ type: 'data', source: 'self', kind: 'landing', cid: result.cid }]);
   });
 
   it('replace with syntheticCloud yields a dirty descendant', async () => {
     const store = await loaded();
-    const result = await store.replace(cloudFields(), { sessionId: null, expectedCid: 'c3', sync: adopt(RAW), syntheticCloud: true });
+    const result = await granted(store).replace(cloudFields(), { sessionId: null, expectedCid: 'c3', sync: adopt(RAW), syntheticCloud: true });
     expect(result.status).toBe('ok');
     const rec = stored();
     expect(rec.anc).toHaveLength(2);
     expect(rec.anc[0]).toBe(rec.cid);
     const synthetic = rec.anc[1];
     expect(synthetic).not.toBe('c3');
-    expect(h.cs._data.lithium_sync_transit.syncedCid).toBe(synthetic);
+    expect(h.cs._data.lithium_sync.syncedCid).toBe(synthetic);
     expect((await store.readSyncView()).view.syncedCid).toBe(synthetic);
   });
 
   it('snapshot reflects a cloud landing (addendum m6 row)', async () => {
     const store = await loaded();
-    const result = await store.replace(cloudFields(), { sessionId: null, expectedCid: 'c3', sync: adopt(RAW) });
+    const result = await granted(store).replace(cloudFields(), { sessionId: null, expectedCid: 'c3', sync: adopt(RAW) });
     expect(store.snapshot()).toMatchObject({ cid: result.cid, rev: 4, fields: cloudFields() });
   });
 
   it('a replace over an invalid record aborts with zero writes; a failing sync callback aborts too', async () => {
     const store = await loaded();
     h.cs._data.lithium_data = { schema: 1, cid: 'c3' };
-    expect(await store.replace(cloudFields(), { sessionId: null, expectedCid: 'c3', sync: (v) => v })).toEqual({ status: 'aborted', reason: 'record-invalid' });
+    expect(await granted(store).replace(cloudFields(), { sessionId: null, expectedCid: 'c3', sync: (v) => v })).toEqual({ status: 'aborted', reason: 'record-invalid' });
     expect(h.writes()).toBe(0);
     await store.load(); // the reload the abort started
     h.setSpy.mockClear();
     const cid = store.snapshot().cid;
-    expect(await store.replace(cloudFields(), { sessionId: null, expectedCid: cid, sync: () => { throw new Error('bug'); } }))
+    expect(await granted(store).replace(cloudFields(), { sessionId: null, expectedCid: cid, sync: () => { throw new Error('bug'); } }))
       .toEqual({ status: 'aborted', reason: 'sync-view-invalid' });
-    expect(await store.replace(cloudFields(), { sessionId: null, expectedCid: cid, sync: () => ({ baseline: { kind: 'known', raw: 'nope' } }) }))
+    expect(await granted(store).replace(cloudFields(), { sessionId: null, expectedCid: cid, sync: () => ({ baseline: { kind: 'known', raw: 'nope' } }) }))
       .toEqual({ status: 'aborted', reason: 'sync-view-invalid' });
     expect(h.writes()).toBe(0);
   });
@@ -116,13 +123,13 @@ describe('replace (landing)', () => {
       grantsAtSet = h.client.grants().map((g) => `${g.lock}:${g.holderId}`).sort();
       return h.cs.storage.local.set(obj);
     });
-    expect(await store.replace(cloudFields(), { sessionId: null, expectedCid: 'c3', sync: (v) => v, syncGrant })).toMatchObject({ status: 'ok' });
+    expect(await granted(store).replace(cloudFields(), { sessionId: null, expectedCid: 'c3', sync: (v) => v, syncGrant })).toMatchObject({ status: 'ok' });
     expect(grantsAtSet).toEqual(['data:sync-holder', 'sync:sync-holder']);
     syncGrant.release();
 
     // Holding data under a holderId, then asking data again under it: the lock client refuses.
     const dataGrant = await h.client.acquire('data', { holderId: 'h2' });
-    const result = await store.replace(cloudFields(), { sessionId: null, expectedCid: store.snapshot().cid, sync: (v) => v, syncGrant: dataGrant });
+    const result = await granted(store).replace(cloudFields(), { sessionId: null, expectedCid: store.snapshot().cid, sync: (v) => v, syncGrant: dataGrant });
     expect(result).toEqual({ status: 'aborted', reason: 'lock-order' });
     dataGrant.release();
   });
@@ -134,14 +141,14 @@ describe('cloud lossy landing (addendum A rows 1–2; spec §17 rows 23, 24, 31;
   it('cloud lossy landing writes backup, quarantine and data in one set', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(NOW);
     const store = await loaded();
-    const result = await store.replace(cloudFields(), {
+    const result = await granted(store).replace(cloudFields(), {
       sessionId: null,
       expectedCid: 'c3', sync: adopt(RAW), quarantine: { droppedCount: 1, raw: cloudRaw },
     });
     expect(result.status).toBe('ok');
     const backupKey = `lithium_backup_${NOW}`;
     expect(h.setSpy).toHaveBeenCalledTimes(1);
-    expect(h.setKeys()).toEqual(expect.arrayContaining([backupKey, 'lithium_quarantine', 'lithium_data', 'lithium_sync_transit']));
+    expect(h.setKeys()).toEqual(expect.arrayContaining([backupKey, 'lithium_quarantine', 'lithium_data', 'lithium_sync']));
     expect(h.cs._data[backupKey]).toEqual(cloudRaw);
     expect(h.cs._data.lithium_quarantine).toEqual({
       origin: 'cloud', droppedCount: 1, backupKey, consent: null, at: NOW, cloudBackupKeys: [],
@@ -152,10 +159,10 @@ describe('cloud lossy landing (addendum A rows 1–2; spec §17 rows 23, 24, 31;
   });
 
   it('cloud lossy landing set failure writes nothing and does not adopt the baseline', async () => {
-    const before = { ...baselineKeys(RAW2, RAW2_MS), lithium_sync_transit: { schema: 1, syncedCid: 'c3', baselineInvalid: false } };
+    const before = syncKeys({ baseline: known(RAW2), syncedCid: 'c3' });
     const store = await loaded(before, { failures: { set: () => Promise.reject(new Error('quota')) } });
     const snapshotBefore = store.snapshot();
-    const result = await store.replace(cloudFields(), {
+    const result = await granted(store).replace(cloudFields(), {
       sessionId: null,
       expectedCid: 'c3', sync: adopt(RAW), quarantine: { droppedCount: 1, raw: cloudRaw },
     });
@@ -173,7 +180,7 @@ describe('cloud lossy landing (addendum A rows 1–2; spec §17 rows 23, 24, 31;
     vi.spyOn(Date, 'now').mockReturnValue(NOW);
     const pending = { origin: 'local', droppedCount: 2, backupKey: 'lithium_backup_1', consent: null, at: 1, cloudBackupKeys: ['lithium_backup_5'] };
     const store = await loaded({ lithium_quarantine: pending, lithium_backup_1: { a: 1 } });
-    expect(await store.replace(cloudFields(), {
+    expect(await granted(store).replace(cloudFields(), {
       sessionId: null,
       expectedCid: 'c3', sync: adopt(RAW), quarantine: { droppedCount: 9, raw: cloudRaw },
     })).toMatchObject({ status: 'ok' });
@@ -186,7 +193,7 @@ describe('cloud lossy landing (addendum A rows 1–2; spec §17 rows 23, 24, 31;
     vi.spyOn(Date, 'now').mockReturnValue(NOW);
     const pending = { origin: 'cloud', droppedCount: 1, backupKey: 'lithium_backup_1', consent: null, at: 1, cloudBackupKeys: ['b2', 'b3', 'b4'] };
     const store = await loaded({ lithium_quarantine: pending });
-    await store.replace(cloudFields(), { sessionId: null, expectedCid: 'c3', sync: adopt(RAW), quarantine: { droppedCount: 1, raw: cloudRaw } });
+    await granted(store).replace(cloudFields(), { sessionId: null, expectedCid: 'c3', sync: adopt(RAW), quarantine: { droppedCount: 1, raw: cloudRaw } });
     expect(h.cs._data.lithium_quarantine.cloudBackupKeys).toEqual(['b3', 'b4', `lithium_backup_${NOW}`]);
     expect(h.cs._data.b2).toBeUndefined(); // never existed here; nothing is deleted either way
   });
@@ -195,7 +202,7 @@ describe('cloud lossy landing (addendum A rows 1–2; spec §17 rows 23, 24, 31;
     vi.spyOn(Date, 'now').mockReturnValue(NOW);
     const consented = { origin: 'local', droppedCount: 2, backupKey: 'lithium_backup_1', consent: { at: 2, rawHash: 'h' }, at: 1, cloudBackupKeys: [] };
     const store = await loaded({ lithium_quarantine: consented });
-    await store.replace(cloudFields(), { sessionId: null, expectedCid: 'c3', sync: adopt(RAW), quarantine: { droppedCount: 4, raw: cloudRaw } });
+    await granted(store).replace(cloudFields(), { sessionId: null, expectedCid: 'c3', sync: adopt(RAW), quarantine: { droppedCount: 4, raw: cloudRaw } });
     expect(h.cs._data.lithium_quarantine).toEqual({
       origin: 'cloud', droppedCount: 4, backupKey: `lithium_backup_${NOW}`, consent: null, at: NOW, cloudBackupKeys: [],
     });
@@ -204,7 +211,7 @@ describe('cloud lossy landing (addendum A rows 1–2; spec §17 rows 23, 24, 31;
   it('backup keys generated in the same ms on two pages never collide', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(NOW);
     const store = await loaded({ [`lithium_backup_${NOW}`]: { other: true } });
-    await store.replace(cloudFields(), { sessionId: null, expectedCid: 'c3', sync: adopt(RAW), quarantine: { droppedCount: 1, raw: cloudRaw } });
+    await granted(store).replace(cloudFields(), { sessionId: null, expectedCid: 'c3', sync: adopt(RAW), quarantine: { droppedCount: 1, raw: cloudRaw } });
     expect(h.cs._data[`lithium_backup_${NOW}`]).toEqual({ other: true });
     expect(h.cs._data.lithium_quarantine.backupKey).toBe(`lithium_backup_${NOW + 1}`);
     expect(h.cs._data[`lithium_backup_${NOW + 1}`]).toEqual(cloudRaw);
@@ -212,60 +219,70 @@ describe('cloud lossy landing (addendum A rows 1–2; spec §17 rows 23, 24, 31;
 });
 
 describe('updateSync and readSyncView (spec §17 row 10; ruling F9)', () => {
-  it('updateSync writes the baseline keys, baseline uid and transit in one set', async () => {
-    const store = await loaded({ lithium_sync_transit: { schema: 1, syncedCid: 'c2', baselineInvalid: true } });
-    const result = await store.updateSync((view) => ({ ...view, baseline: known(RAW), baseUid: 'u1', syncedCid: 'c3' }), { sessionId: null });
-    const view = { baseline: known(RAW), baseUid: 'u1', syncedCid: 'c3' };
+  it('updateSync writes lithium_sync in one set on the read inc and seq', async () => {
+    const store = await loaded(syncKeys({ syncedCid: 'c2', seq: 6 }));
+    const result = await granted(store).updateSync((view) => ({ ...view, baseline: known(RAW), baseUid: 'u1', syncedCid: 'c3' }), { sessionId: null });
+    const view = fullView({ baseline: known(RAW), baseUid: 'u1', syncedCid: 'c3' });
     expect(result).toEqual({ status: 'ok', view });
     expect(h.setSpy).toHaveBeenCalledTimes(1);
-    expect(h.setKeys()).toEqual(['_fb_cloud_sync_ts', '_fb_cloud_update_time', '_fb_sync_baseline_uid', 'lithium_sync_transit']);
-    expect(h.cs._data).toMatchObject({ ...baselineKeys(), _fb_sync_baseline_uid: 'u1' });
-    expect(h.cs._data.lithium_sync_transit).toEqual({ schema: 1, syncedCid: 'c3', baselineInvalid: false });
+    expect(h.setKeys()).toEqual(['lithium_sync']);
+    expect(h.cs._data.lithium_sync).toEqual({ ...syncRec({ ...view, seq: 7 }), writer: expect.any(String) });
     expect(await store.readSyncView()).toEqual({ view, authPresent: false, authSessionId: null });
     expect(stored().cid).toBe('c3'); // the data record is untouched
   });
 
-  it('an Unknown baseline keeps the two keys and flags the transit; Absent clears the flag', async () => {
-    const store = await loaded(baselineKeys());
-    await store.updateSync((view) => ({ ...view, baseline: { kind: 'unknown' } }), { sessionId: null });
-    expect(h.cs._data).toMatchObject(baselineKeys());
-    expect(h.cs._data.lithium_sync_transit).toMatchObject({ baselineInvalid: true });
+  it('an Unknown or Absent baseline is stored as such; no stage-2 key is written', async () => {
+    const store = await loaded(syncKeys({ baseline: known(RAW) }));
+    await granted(store).updateSync((view) => ({ ...view, baseline: { kind: 'unknown' } }), { sessionId: null });
+    expect(h.cs._data.lithium_sync.baseline).toEqual({ kind: 'unknown' });
     expect((await store.readSyncView()).view.baseline).toEqual({ kind: 'unknown' });
 
-    await store.updateSync((view) => ({ ...view, baseline: { kind: 'absent' } }), { sessionId: null });
-    expect(h.cs._data).toMatchObject({ _fb_cloud_update_time: 'absent', _fb_cloud_sync_ts: 0 });
-    expect(h.cs._data.lithium_sync_transit).toMatchObject({ baselineInvalid: false });
+    await granted(store).updateSync((view) => ({ ...view, baseline: { kind: 'absent' } }), { sessionId: null });
+    expect(h.cs._data.lithium_sync.baseline).toEqual({ kind: 'absent' });
     expect((await store.readSyncView()).view.baseline).toEqual({ kind: 'absent' });
+    for (const key of ['lithium_sync_transit', '_fb_cloud_update_time', '_fb_cloud_sync_ts', '_fb_sync_baseline_uid']) {
+      expect(h.cs._data).not.toHaveProperty(key);
+    }
   });
 
   it('updateSync: a throwing mutator or an invalid view is aborted with zero writes', async () => {
     const store = await loaded();
-    expect(await store.updateSync(() => { throw new Error('bug'); }, { sessionId: null })).toEqual({ status: 'aborted', reason: 'mutator-threw' });
-    expect(await store.updateSync(() => undefined, { sessionId: null })).toEqual({ status: 'aborted', reason: 'sync-view-invalid' });
-    expect(await store.updateSync((v) => ({ ...v, baseline: { kind: 'later' } }), { sessionId: null })).toEqual({ status: 'aborted', reason: 'sync-view-invalid' });
+    expect(await granted(store).updateSync(() => { throw new Error('bug'); }, { sessionId: null })).toEqual({ status: 'aborted', reason: 'mutator-threw' });
+    expect(await granted(store).updateSync(() => undefined, { sessionId: null })).toEqual({ status: 'aborted', reason: 'sync-view-invalid' });
+    expect(await granted(store).updateSync((v) => ({ ...v, baseline: { kind: 'later' } }), { sessionId: null })).toEqual({ status: 'aborted', reason: 'sync-view-invalid' });
     expect(h.writes()).toBe(0);
   });
 
   it('updateSync is refused on a read-only page and reports a failed write', async () => {
     let store = await loaded({ lithium_data: record({ schema: 2 }) });
-    expect(await store.updateSync((v) => v, { sessionId: null })).toEqual({ status: 'read-only', readOnlyReason: 'unsupported-schema' });
+    expect(await granted(store).updateSync((v) => v, { sessionId: null })).toEqual({ status: 'read-only', readOnlyReason: 'unsupported-schema' });
     unloadStoreModule();
     loadStoreModule({ storage: createMockChromeStorage().storage }); // fixture globals
     store = await loaded({}, { failures: { set: () => Promise.reject(new Error('quota')) } });
-    expect(await store.updateSync((v) => v, { sessionId: null })).toEqual({ status: 'write-failed' });
+    expect(await granted(store).updateSync((v) => v, { sessionId: null })).toEqual({ status: 'write-failed' });
   });
 
   it('readSyncView reads once, with the I1 check and authPresent', async () => {
-    const store = await loaded({ ...baselineKeys(RAW, RAW_MS + 1), lithium_auth: authRecord({ sessionId: 's1' }), _fb_sync_baseline_uid: 'u1' });
+    const store = await loaded({ ...syncKeys({ baseline: known('2024-06-01T00:00:00'), baseUid: 'u1' }), lithium_auth: authRecord({ sessionId: 's1' }) });
     const getSpy = vi.spyOn(h.cs.storage.local, 'get');
     expect(await store.readSyncView()).toEqual({
-      view: { baseline: { kind: 'unknown' }, baseUid: 'u1', syncedCid: null }, // ms key does not match: Unknown
+      view: fullView({ baseline: { kind: 'unknown' }, baseUid: 'u1', syncedCid: null }), // raw does not parse: Unknown
       authPresent: true,
       authSessionId: 's1',
     });
     expect(getSpy).toHaveBeenCalledTimes(1);
-    h.cs._data._fb_cloud_sync_ts = RAW_MS;
+    h.cs._data.lithium_sync = syncRec({ baseline: known(RAW), baseUid: 'u1', seq: 2 });
     expect((await store.readSyncView()).view.baseline).toEqual(known(RAW)); // never from a cache
+  });
+
+  it('below level 3 readSyncView reads the stage-2 keys with the I1 check (A1-1b)', async () => {
+    const store = await loaded({ lithium_auth: authRecord({ sessionId: 's1' }) });
+    Object.assign(h.cs._data, {
+      lithium_migration: { from: 'v1', to: 2, at: 1 }, _fb_cloud_update_time: RAW, _fb_cloud_sync_ts: RAW_MS + 1, _fb_sync_baseline_uid: 'u1',
+    });
+    expect((await store.readSyncView()).view).toEqual(fullView({ baseline: { kind: 'unknown' }, baseUid: 'u1', syncedCid: null }));
+    h.cs._data._fb_cloud_sync_ts = RAW_MS;
+    expect((await store.readSyncView()).view.baseline).toEqual(known(RAW));
   });
 
   // Stage 3a Task 2 (A1-7): authPresent is a signed-in lithium_auth; the legacy keys are not read.
@@ -285,10 +302,10 @@ describe('updateSync and readSyncView (spec §17 row 10; ruling F9)', () => {
 // quarantine is cleared — all in ONE set, after the session, record, cid and view checks in the
 // lock. Since stage 3a Task 2 the session is the locked lithium_auth (R4-1).
 describe('resetToDefaults (addendum B 0.9)', () => {
-  const VIEW = { baseline: known(RAW), baseUid: 'old-uid', syncedCid: 'c2' };
+  const VIEW = fullView({ baseline: known(RAW), baseUid: 'old-uid', syncedCid: 'c2' });
   const signedIn = (uid = 'new-uid') => ({ lithium_auth: authRecord({ uid }) });
-  const viewKeys = { ...baselineKeys(), _fb_sync_baseline_uid: 'old-uid', lithium_sync_transit: { schema: 1, syncedCid: 'c2', baselineInvalid: false } };
-  const reset = (store, over = {}) => store.resetToDefaults({
+  const viewKeys = syncKeys({ baseline: known(RAW), baseUid: 'old-uid', syncedCid: 'c2' });
+  const reset = (store, over = {}) => granted(store).resetToDefaults({
     expectedCid: 'c3', expectedView: VIEW, sessionId: 'seed-session', uid: 'new-uid', baseline: { kind: 'absent' }, ...over,
   });
   const backupKeys = () => Object.keys(h.cs._data).filter((k) => k.startsWith('lithium_backup_'));
@@ -300,13 +317,10 @@ describe('resetToDefaults (addendum B 0.9)', () => {
 
     const result = await reset(store);
 
-    expect(result).toEqual({ status: 'ok', view: { baseline: { kind: 'absent' }, baseUid: 'new-uid', syncedCid: null } });
+    expect(result).toEqual({ status: 'ok', view: fullView({ baseline: { kind: 'absent' }, baseUid: 'new-uid', syncedCid: null }) });
     expect(h.setSpy).toHaveBeenCalledTimes(1);
     const backupKey = `lithium_backup_${NOW}`;
-    expect(h.setKeys()).toEqual([
-      '_fb_cloud_sync_ts', '_fb_cloud_update_time', '_fb_sync_baseline_uid', backupKey, 'lithium_data',
-      'lithium_quarantine', 'lithium_sync_transit',
-    ]);
+    expect(h.setKeys()).toEqual([backupKey, 'lithium_data', 'lithium_quarantine', 'lithium_sync']);
     expect(h.cs._data[backupKey]).toEqual(before);
     expect(stored()).toMatchObject({ inc: 'inc0', rev: 4, base: 'c3', pristine: true, editTs: NOW, fields: defaults() });
     expect(stored().anc.slice(0, 3)).toEqual([stored().cid, 'c3', 'c2']);
@@ -344,9 +358,9 @@ describe('resetToDefaults (addendum B 0.9)', () => {
   });
 
   it('view-changed is not reported when the view is unchanged in a different raw form', async () => {
-    // An extra transit field and a reordered view: the same SyncView.
-    const store = await loaded({ ...viewKeys, lithium_sync_transit: { schema: 1, baselineInvalid: false, syncedCid: 'c2', extra: 1 }, ...signedIn() });
-    const reordered = { syncedCid: 'c2', baseUid: 'old-uid', baseline: { raw: RAW, kind: 'known' } };
+    // An extra record field and a reordered view: the same SyncView.
+    const store = await loaded({ lithium_sync: { ...viewKeys.lithium_sync, extra: 1 }, ...signedIn() });
+    const reordered = { inflight: null, hold: null, pending: null, syncedCid: 'c2', baseUid: 'old-uid', baseline: { raw: RAW, kind: 'known' } };
     expect(await reset(store, { expectedView: reordered })).toMatchObject({ status: 'ok' });
   });
 

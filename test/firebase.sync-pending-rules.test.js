@@ -10,6 +10,10 @@ import {
   SEED_UPDATE_TIME,
   TEST_UID,
   markSynced,
+  storedBaselineRaw,
+  storeBaseline,
+  patchStoredSync,
+  storedBaseUid,
 } from './helpers/setupSignedInFirebase.js';
 import { authRecord } from './helpers/seedStoreRecords.js';
 
@@ -168,7 +172,7 @@ describe('pulls while a conflict is pending (§7.3)', () => {
         expect(globalThis.render).not.toHaveBeenCalled();
         expect(globalThis.items).toEqual(LOCAL_ITEMS);
         expect(fb._getCloudBaseline()).toEqual(before);
-        expect(storage._data[RAW_KEY]).toBe(baseline ?? SEED_UPDATE_TIME);
+        expect(storedBaselineRaw(storage)).toBe(baseline ?? SEED_UPDATE_TIME);
         expect(fb._isDirty()).toBe(!clean);
         expect(fb.fbGetSyncConflict()).toMatchObject({
           cloudState: 'doc', cloudRaw: nextRaw, cloudShortcutCount: 2, isAccountSwitch: false,
@@ -190,7 +194,7 @@ describe('pulls while a conflict is pending (§7.3)', () => {
       expect(fb.fbGetSyncConflict()).toBeNull();
       expect(fb._isDirty()).toBe(false);
       expect(fb._getCloudBaseline().baseline).toMatchObject({ kind: 'known', raw: nextRaw });
-      expect(storage._data[RAW_KEY]).toBe(nextRaw);
+      expect(storedBaselineRaw(storage)).toBe(nextRaw);
       expect(overlay.classList.contains('hidden')).toBe(true);
     });
   });
@@ -228,14 +232,14 @@ describe('cloud absent while a conflict is pending', () => {
       cloudState: 'not-found', cloudRaw: null, cloudShortcutCount: 0, cloudFolderCount: 0,
     });
     expect(hook).toHaveBeenCalledTimes(1);
-    expect(storage._data[RAW_KEY]).toBe(SEED_UPDATE_TIME); // baseline untouched
+    expect(storedBaselineRaw(storage)).toBe(SEED_UPDATE_TIME); // baseline untouched
     expect(fb._isDirty()).toBe(true);
 
     await expect(fb.fbResolveSyncConflict('local')).resolves.toEqual({ ok: true });
     expect(net.patches).toHaveLength(1);
     expect(net.patches[0].pre).toEqual({ exists: 'false' });
     expect(fb.fbGetSyncConflict()).toBeNull();
-    expect(storage._data[RAW_KEY]).toBe(PATCH_TS);
+    expect(storedBaselineRaw(storage)).toBe(PATCH_TS);
   });
 
   it('empty document → cloud-absent empty; choose-local then PATCHes with that document raw string', async () => {
@@ -306,7 +310,7 @@ describe('choose-local as an executor task', () => {
     const fb = loadFirebaseModule();
     const net = network();
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: net.routes });
-    storage._data._fb_sync_baseline_uid = 'account-a';
+    patchStoredSync(storage, { baseUid: 'account-a' });
     await fb._loadCloudBaseline();
     await seedDirty(fb, storage);
     net.get = getDoc(cloudDoc(fb, CLOUD_ITEMS, CLOUD_V1));
@@ -316,46 +320,41 @@ describe('choose-local as an executor task', () => {
     await expect(fb.fbResolveSyncConflict('local')).resolves.toEqual({ ok: true });
     expect(net.patches).toHaveLength(1);
     expect(net.patches[0].pre).toEqual({ updateTime: CLOUD_V1 });
-    expect(storage._data._fb_sync_baseline_uid).toBe(TEST_UID);
+    expect(storedBaseUid(storage)).toBe(TEST_UID);
   });
 
   it('another tab signed out → baseline-cleared, 0 fetch, keys not written back', async () => {
     const fb = loadFirebaseModule();
     const { storage } = await setupConflict(fb);
     storage._data.lithium_auth = authRecord({ signedOut: true, sessionId: 'other-page-session' });
-    delete storage._data[RAW_KEY];
-    delete storage._data[MS_KEY];
+    storeBaseline(storage, null);
     const fetchSpy = vi.fn(globalThis.fetch);
     globalThis.fetch = fetchSpy;
 
     await expect(fb.fbResolveSyncConflict('local')).resolves.toEqual({ ok: false, code: 'baseline-cleared' });
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(storage._data.lithium_auth).toMatchObject({ signedOut: true, sessionId: 'other-page-session' });
-    expect(RAW_KEY in storage._data).toBe(false);
-    expect(MS_KEY in storage._data).toBe(false);
+    expect(storedBaselineRaw(storage)).toBeUndefined();
     expect(fb.fbGetSyncConflict()).not.toBeNull();
   });
 
   it('baseline keys cleared with the auth key intact → baseline-cleared, 0 fetch, keys not written back', async () => {
     const fb = loadFirebaseModule();
     const { storage } = await setupConflict(fb);
-    delete storage._data[RAW_KEY];
-    delete storage._data[MS_KEY];
+    storeBaseline(storage, null);
     const fetchSpy = vi.fn(globalThis.fetch);
     globalThis.fetch = fetchSpy;
 
     await expect(fb.fbResolveSyncConflict('local')).resolves.toEqual({ ok: false, code: 'baseline-cleared' });
     expect(fetchSpy).not.toHaveBeenCalled();
-    expect(RAW_KEY in storage._data).toBe(false);
-    expect(MS_KEY in storage._data).toBe(false);
+    expect(storedBaselineRaw(storage)).toBeUndefined();
   });
 
   it('uses the raw string captured at enqueue and is exempt from a differing stored baseline', async () => {
     const fb = loadFirebaseModule();
     const { net, storage } = await setupConflict(fb);
     // Another tab uploaded: storage disagrees with memory.
-    storage._data[RAW_KEY] = OTHER_TAB_TS;
-    storage._data[MS_KEY] = OTHER_TAB_MS;
+    storeBaseline(storage, OTHER_TAB_TS);
 
     await expect(fb.fbResolveSyncConflict('local')).resolves.toEqual({ ok: true });
     expect(net.log).toEqual(['PATCH']);
@@ -480,7 +479,7 @@ describe('choose-cloud as an executor task', () => {
       expect(net.log).toEqual(['GET', 'PATCH']);
       expect(net.patches[0].pre).toEqual(pre);
       expect(fb.fbGetSyncConflict()).toBeNull();
-      expect(storage._data[RAW_KEY]).toBe(PATCH_TS);
+      expect(storedBaselineRaw(storage)).toBe(PATCH_TS);
       expect(fb._isDirty()).toBe(false);
     },
   );
@@ -566,11 +565,13 @@ describe('no self-wait: resolutions never call the public entry points', () => {
   });
 });
 
+// Each pull runs as after a sign-in, which leaves the stored baseline Unknown (stage 3b A4-4 item 3b:
+// a sign-in pull over this session's valid baseline would skip its GET).
 describe('_pullAfterSignIn decides by the pull reason (§10.2)', () => {
   it('session changed during the GET → no upload queued', async () => {
     const fb = loadFirebaseModule();
     const net = network();
-    const { storage } = await setupSignedInFirebase(fb, { extraRoutes: net.routes });
+    const { storage } = await setupSignedInFirebase(fb, { extraRoutes: net.routes, baseline: null });
     await seedDirty(fb, storage);
     const gate = deferred();
     net.get = () => gate.promise;
@@ -588,21 +589,23 @@ describe('_pullAfterSignIn decides by the pull reason (§10.2)', () => {
   it('blocked by the storage check → no upload queued', async () => {
     const fb = loadFirebaseModule();
     const net = network();
-    const { storage } = await setupSignedInFirebase(fb, { extraRoutes: net.routes });
+    const { storage } = await setupSignedInFirebase(fb, { extraRoutes: net.routes, baseline: null });
     await seedDirty(fb, storage);
     storage.storage.local.get = async () => { throw new Error('storage read failed'); };
 
     await fb._pullAfterSignIn();
     await flush();
 
-    expect(vi.getTimerCount()).toBe(0);
+    // Stage 3b A4-4 item 4: the storage failure arms the pull's backoff, and queues no upload.
+    expect(fb._getSyncDebugState()).toMatchObject({ uploadScheduled: false, firstPullRetryArmed: true });
+    expect(vi.getTimerCount()).toBe(1);
     expect(net.log).toEqual([]);
   });
 
   it('cloud empty → an upload is queued', async () => {
     const fb = loadFirebaseModule();
     const net = network();
-    const { storage } = await setupSignedInFirebase(fb, { extraRoutes: net.routes });
+    const { storage } = await setupSignedInFirebase(fb, { extraRoutes: net.routes, baseline: null });
     await seedDirty(fb, storage);
     net.get = get404;
 
@@ -617,7 +620,7 @@ describe('_pullAfterSignIn decides by the pull reason (§10.2)', () => {
   it('conflict → no upload queued', async () => {
     const fb = loadFirebaseModule();
     const net = network();
-    const { storage } = await setupSignedInFirebase(fb, { extraRoutes: net.routes });
+    const { storage } = await setupSignedInFirebase(fb, { extraRoutes: net.routes, baseline: null });
     await seedDirty(fb, storage);
     net.get = getDoc(cloudDoc(fb, CLOUD_ITEMS, CLOUD_V1));
 

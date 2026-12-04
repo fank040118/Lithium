@@ -14,8 +14,19 @@ const realClearTimeout = globalThis.clearTimeout;
 // on the page — so assertions on globalThis.items etc. see what the store landed.
 // Call unloadStoreModule() in afterEach.
 // `lockClient`: a lock double the test controls (default: an in-process one on real timers).
+// Writes the seed records over a signed-in storage. A seeded lithium_sync (synced cid, pending, ...)
+// that names no baseline account keeps the signed-in baseline and its account (stage 3b: one record
+// holds both, where the stage-2 seed wrote the transit record beside the v1 baseline keys).
+export function assignSeed(data, seed) {
+  const signedInSync = data.lithium_sync;
+  Object.assign(data, seed);
+  if (seed?.lithium_sync && signedInSync && seed.lithium_sync.baseUid === null) {
+    data.lithium_sync = { ...seed.lithium_sync, baseline: signedInSync.baseline, baseUid: signedInSync.baseUid };
+  }
+}
+
 export async function bootRealStore(mockChrome, fields = {}, seedOptions = {}, { lockClient: given = null } = {}) {
-  Object.assign(mockChrome._data, seedStoreRecords(fields, seedOptions));
+  assignSeed(mockChrome._data, seedStoreRecords(fields, seedOptions));
   const lockClient = given || createInProcessLockClient({ setTimeout: realSetTimeout, clearTimeout: realClearTimeout });
   const store = loadStoreModule({ storage: mockChrome.storage, lockClient });
   await store.load();

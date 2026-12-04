@@ -16,7 +16,7 @@
   'use strict';
 
   // ctx: the store's shared context. Reads ctx.writers (withWriteLock, writeLocked, writeStatus)
-  // and ctx.events (noteOwnSyncWrites) only at call time.
+  // and ctx.sync (noteOwnWrite, adoptRead) only at call time.
   function create(ctx) {
     const { KEYS, state, PAGE_ID, getArea, status, lockState, deepFreeze, isPlainObject } = ctx;
 
@@ -63,7 +63,19 @@
       generation += 1;
       cached = raw;
       view = next;
+      pruneOwnKeys(raw);
       return changed || force ? [authEvent(source)] : [];
+    }
+
+    // Own keys are never used up by their events,
+    // so those of the adopted inc below the adopted seq go (an older write's late event is then
+    // classified other-page and re-read, which accepts what is stored).
+    function pruneOwnKeys(raw) {
+      if (!isPlainObject(raw) || typeof raw.inc !== 'string' || !Number.isSafeInteger(raw.seq)) return;
+      for (const key of [...ownKeys]) {
+        const cut = key.lastIndexOf(':');
+        if (key.slice(0, cut) === raw.inc && Number(key.slice(cut + 1)) < raw.seq) ownKeys.delete(key);
+      }
     }
 
     function readAuth() {
@@ -160,24 +172,31 @@
       if (prev && sameContent(prev, record)) return { status: 'unchanged', sessionId: current };
 
       const set = { [KEYS.auth]: record };
-      // D22, §4.5, A0-2: a sign-out, or a sign-in to another uid (from signed out included),
-      // flags the baseline Unknown in the same `set`, keeping baseUid and syncedCid. Frozen
-      // (unsupported-schema) data writes the auth record only.
+      // D22, §4.5: in the same `set`, a sign-out flags the baseline Unknown
+      // and clears pending, hold and inflight; a sign-in to another uid (from signed out included)
+      // flags the baseline Unknown only (inflight entries keep their uid and never match another
+      // account). Both keep baseUid and syncedCid. Frozen (unsupported-schema) data, or a
+      // later-schema sync record, writes the auth record only.
       const data = read[KEYS.data];
-      const dataFrozen = R.isValidDataRecord(data) && data.schema > R.SCHEMA;
+      const dataFrozen = (R.isValidDataRecord(data) && data.schema > R.SCHEMA) || R.isUnsupportedSyncRecord(read[KEYS.sync]);
       const uidChanged = !signedOut && (!prev || prev.signedOut === true || prev.uid !== record.uid);
       if ((signedOut || uidChanged) && !dataFrozen) {
-        Object.assign(set, M.syncViewWrites({ ...M.syncViewFromRead(read), baseline: { kind: 'unknown' } }, read[KEYS.transit]));
-        ctx.events.noteOwnSyncWrites(set);
+        const cleared = signedOut ? { pending: null, hold: null, inflight: null } : {};
+        Object.assign(set, M.syncViewWrites(
+          { ...M.syncViewFromRead(read), baseline: { kind: 'unknown' }, ...cleared }, read[KEYS.sync], { pageId: PAGE_ID },
+        ));
       }
 
       const own = noteOwnWrite(record);
+      const ownSync = ctx.sync.noteOwnWrite(set);
       let w = await W.writeLocked([grant], () => area.set(set), { gated: false });
       if (w === 'uncertain') w = await settleUncertainAuth(area, record);
       if (w !== 'ok') {
         own.revoke();
+        ownSync.revoke();
         return W.writeStatus(w);
       }
+      if (set[KEYS.sync]) ctx.sync.adoptRead({ ...read, ...set });
       // Its own event (D17), always sent: an unlocked refresh may have adopted the record already.
       const events = adopt(record, 'self', { force: true });
       if (signedOut) {

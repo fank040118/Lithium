@@ -1,7 +1,8 @@
 import { createMockChromeStorage } from './mockChromeStorage.js';
 import { createRoutedFetch, jsonResponse } from './mockFetch.js';
 import { installGlobalsStore } from './globalsStore.js';
-import { authRecord } from './seedStoreRecords.js';
+import { authRecord, syncRecord } from './seedStoreRecords.js';
+import { granted } from './syncLockWrites.js';
 
 export const TEST_UID = 'test-uid';
 const FIRESTORE_DOC_URL_PART = `/documents/users/${TEST_UID}/data/settings`;
@@ -70,12 +71,12 @@ export function firestorePatchRoute(responder, { requirePrecondition = true } = 
 export const SEED_UPDATE_TIME = '2024-01-01T00:00:00.000000Z';
 export const SEED_UPDATE_MS = Date.parse('2024-01-01T00:00:00Z');
 
+// The sync record (stage 3b: lithium_sync) of the baseline account TEST_UID.
 function baselineSeed(baseline) {
-  if (baseline === null) return {}; // Unknown: neither key present
-  if (baseline === 'absent') return { _fb_cloud_update_time: 'absent', _fb_cloud_sync_ts: 0 };
-  // Truncate to milliseconds the way the production ms key is derived.
-  const ms = Date.parse(baseline.replace(/\.(\d{1,3})\d*Z$/, (_, d) => `.${d.padEnd(3, '0')}Z`));
-  return { _fb_cloud_update_time: baseline, _fb_cloud_sync_ts: ms };
+  let kind = { kind: 'unknown' };
+  if (baseline === 'absent') kind = { kind: 'absent' };
+  else if (baseline !== null) kind = { kind: 'known', raw: baseline };
+  return { lithium_sync: syncRecord({ baseline: kind, baseUid: TEST_UID }) };
 }
 
 // baseline: raw updateTime string (Known), 'absent', or null (Unknown).
@@ -88,9 +89,8 @@ export async function setupSignedInFirebase(fb, { extraRoutes = [], baseline = S
   const storage = createMockChromeStorage({
     // Stage 3a Task 2: the auth record the store migrated the legacy keys into.
     lithium_auth: authRecord({ uid: TEST_UID }),
-    // The baseline account of a signed-in install: the stage-2 migration seeds it from _fb_uid
-    // (review I7); _loadAuth no longer does (stage 2 Task 14).
-    _fb_sync_baseline_uid: TEST_UID,
+    // The sync record of a signed-in install (baseline account TEST_UID; the stage-2 migration seeds
+    // it from _fb_uid, review I7; _loadAuth no longer does, stage 2 Task 14).
     ...baselineSeed(baseline),
   });
   globalThis.chrome = storage;
@@ -119,7 +119,7 @@ export async function setupSignedInFirebase(fb, { extraRoutes = [], baseline = S
 
 // Stage 2 Task 13 (dirtiness is cid vs syncedCid): the synced cid in storage, and whether it is the
 // current record's (the globals store double's cid of the globals).
-export const storedSyncedCid = (storage) => storage._data.lithium_sync_transit?.syncedCid ?? null;
+export const storedSyncedCid = (storage) => storage._data.lithium_sync?.syncedCid ?? null;
 export const isSyncedNow = (storage) => storedSyncedCid(storage) === globalThis.LithiumStore.snapshot().cid;
 
 // A local edit as a page's commit makes it: the globals change (a new cid, dirty) and the upload is
@@ -140,7 +140,36 @@ export async function markSynced(fb) {
 // F8; replaces the removed _setCloudBaseline) and loads it into fb's memory.
 export async function setBaseline(fb, raw) {
   const store = globalThis.LithiumStore;
-  const r = await store.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw } }), { sessionId: store.readAuth().sessionId });
+  // As a sync task would: under the sync lock, with its grant (stage 3b A2-4).
+  const r = await granted(store).updateSync((view) => ({ ...view, baseline: { kind: 'known', raw } }), { sessionId: store.readAuth().sessionId });
   if (r.status !== 'ok') throw new Error(`setBaseline: ${r.status}`);
   await fb._loadCloudBaseline();
+}
+
+// ---- the stored sync record (stage 3b: lithium_sync replaces the v1 baseline keys and the transit
+// record) as the tests read and patch it directly ----------------------------------------------------
+
+export const storedSync = (storage) => storage._data.lithium_sync;
+export const storedBaseUid = (storage) => storage._data.lithium_sync?.baseUid ?? null;
+
+// The stored baseline in the v1 key's form: the Known raw, 'absent', or undefined (Unknown).
+export function storedBaselineRaw(storage) {
+  const b = storage._data.lithium_sync?.baseline;
+  if (!b || b.kind === 'unknown') return undefined;
+  return b.kind === 'absent' ? 'absent' : b.raw;
+}
+
+// Patches the stored sync record in place, as another page's write would (a later seq of its inc;
+// no storage event).
+export function patchStoredSync(storage, patch) {
+  const prev = storage._data.lithium_sync || syncRecord();
+  storage._data.lithium_sync = { ...prev, seq: prev.seq + 1, ...patch };
+}
+
+// Sets the stored baseline: a raw (Known), 'absent', or null (Unknown).
+export function storeBaseline(storage, raw) {
+  let baseline = { kind: 'known', raw };
+  if (raw === null) baseline = { kind: 'unknown' };
+  else if (raw === 'absent') baseline = { kind: 'absent' };
+  patchStoredSync(storage, { baseline });
 }

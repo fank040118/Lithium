@@ -160,7 +160,7 @@ async function signedInPages(n) {
   const doc = world.cloud.setDoc(S.UID, S.docFields([L1, L2]));
   world.storage.seed({
     ...S.signedInSeed({ items: [L1, L2], baselineTime: doc.updateTime }),
-    ...seedStoreRecords(S.docFields([L1, L2]), { syncedCid: true }),
+    ...seedStoreRecords(S.docFields([L1, L2]), { syncedCid: true, baseline: doc.updateTime, baseUid: S.UID }),
   });
   const pages = [];
   for (let i = 0; i < n; i += 1) pages.push(watch(await world.openPage()));
@@ -209,11 +209,14 @@ describe('A3: a write landing later than Q after the lease ran out (spec §10.3,
 
     // B's upload (scheduled by its own commit) runs after the fork: it is compared with the cloud
     // (GET) instead of PATCHed, and the differing content goes to the user as a conflict (D7, D29).
+    // Stage 3b A4-3: C schedules an upload of the dirty record too; its own fork event makes it
+    // compare first as well (pending conflicts are per page in 3b, S6). Nothing is PATCHed.
     const cloudBefore = world.cloud.getDoc(S.UID);
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     const ops = world.cloud.requests.slice(requestsAtFork).map((r) => r.op);
-    expect(ops).toEqual(['GET']);
+    expect(ops).toEqual(['GET', 'GET']);
     expect(json(b, 'fbGetSyncConflict()')).toMatchObject({ trigger: 'upload-compare' });
+    expect(json(c, 'fbGetSyncConflict()')).toMatchObject({ trigger: 'upload-compare' });
     expect(world.cloud.getDoc(S.UID)).toEqual(cloudBefore);
 
     // A wakes up: its write did land (its cid is the current record), so its verdict is ok.
@@ -275,7 +278,7 @@ describe('R4-I5: one page\'s commit and its sync task (different holderIds) run 
     expect(json(a, '__portIn').filter((t) => t === 'grant')).toHaveLength(3);
     expect(json(b, '__portIn').filter((t) => t === 'grant')).toHaveLength(1);
     expect(stored(world).fields.items.map((i) => i.id).sort()).toEqual(['a1', 'b1', 'l1']);
-    expect(world.storage.dump().lithium_sync_transit.syncedCid).toBeNull();
+    expect(world.storage.dump().lithium_sync.syncedCid).toBeNull();
   });
 });
 
@@ -417,9 +420,9 @@ describe('resetToDefaults across pages (addendum B 0.9)', () => {
     const { world, pages: [a, b] } = await newtabPages();
     world.storage.seed({ lithium_auth: authRecord({ uid: 'new-uid' }) });
     const prev = stored(world);
-    const [r] = await settle(world, [a.run(`LithiumStore.readSyncView().then(({ view }) => LithiumStore.resetToDefaults({
-      expectedCid: LithiumStore.snapshot().cid, expectedView: view, sessionId: 'seed-session', uid: 'new-uid', baseline: { kind: 'absent' },
-    }))`)]);
+    const [r] = await settle(world, [a.run(`LithiumStore.withSyncLock((syncGrant) => LithiumStore.readSyncView().then(({ view }) => LithiumStore.resetToDefaults({
+      expectedCid: LithiumStore.snapshot().cid, expectedView: view, sessionId: 'seed-session', uid: 'new-uid', baseline: { kind: 'absent' }, syncGrant,
+    }))).then((out) => out.value)`)]);
     await world.clock.advance(100);
 
     expect(r).toMatchObject({ status: 'ok' });

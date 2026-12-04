@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
 import { jsonResponse } from './helpers/mockFetch.js';
-import { setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute, TEST_UID } from './helpers/setupSignedInFirebase.js';
+import { setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute, TEST_UID, storedBaselineRaw, patchStoredSync } from './helpers/setupSignedInFirebase.js';
 import { canonLink } from './helpers/canonicalItems.js';
 import { bootRealStore, realSetTimeout, realClearTimeout } from './helpers/firebaseRealStore.js';
 import { unloadStoreModule } from './helpers/loadStoreModule.js';
@@ -32,27 +32,26 @@ function otherPageWrites(storage, f, { synced = false } = {}) {
   otherSeq += 1;
   const seed = seedStoreRecords({ ...defaultFields(), ...f }, { record: { cid: `other-${otherSeq}`, anc: [`other-${otherSeq}`], writer: 'other-page' } });
   storage._data.lithium_data = seed.lithium_data;
-  if (synced) storage._data.lithium_sync_transit = { schema: 1, syncedCid: seed.lithium_data.cid, baselineInvalid: false };
+  if (synced) patchStoredSync(storage, { syncedCid: seed.lithium_data.cid });
   return seed.lithium_data.cid;
 }
 
 // Signed in, clean, the real store loaded over LOCAL_ITEMS (synced: syncedCid is its cid). `onGet(n)`
-// runs before the n-th GET answers. `onDecide(n)` runs right after the n-th pull's fresh read of the
-// sync view, i.e. after its store refresh and before its snapshot (stage 2 Task 13): a write made
-// there is one this page has not seen when it judges, so its replace() is local-changed. Since Task 14
-// the §8 re-read before the refresh is a sync view read too, so the hook waits for the first sync
-// view read that follows the refresh's lithium_data read.
+// runs before the n-th GET answers. `onDecide(n)` runs right after the n-th pull's landing read (stage
+// 3b A2-6: one readConsistent of lithium_data and the sync view; the second such read after the GET,
+// the first being the §8 re-read): a write made there is one this page has not seen when it judges,
+// so its replace() is local-changed.
 async function boot(fb, { docFields = fields(CLOUD_ITEMS), onGet = () => {}, onDecide = null, patch, lockClient } = {}) {
   const net = { gets: 0, patches: [] };
   let decideArmed = false;
-  let refreshed = false;
+  let consistentReads = 0;
   const { storage } = await setupSignedInFirebase(fb, {
     store: false,
     extraRoutes: [
       firestoreGetRoute(async () => {
         net.gets += 1;
         decideArmed = true;
-        refreshed = false;
+        consistentReads = 0;
         await onGet(net.gets);
         return jsonResponse(200, firestoreDoc(fb, docFields));
       }),
@@ -69,10 +68,8 @@ async function boot(fb, { docFields = fields(CLOUD_ITEMS), onGet = () => {}, onD
     const realGet = local.get;
     local.get = async (keys) => {
       const read = await realGet(keys);
-      const dataRead = Array.isArray(keys) ? keys.includes('lithium_data') : keys === 'lithium_data';
-      const syncViewRead = Array.isArray(keys) && keys.includes('lithium_sync_transit') && !dataRead;
-      if (decideArmed && dataRead) refreshed = true;
-      if (decideArmed && refreshed && syncViewRead) {
+      const landingRead = Array.isArray(keys) && keys.includes('lithium_data') && keys.includes('lithium_sync');
+      if (decideArmed && landingRead && (consistentReads += 1) === 2) {
         decideArmed = false;
         await onDecide(net.gets);
       }
@@ -104,8 +101,8 @@ describe('local-changed re-judge (_afterLocalChanged; review #2 m8, #3 m6)', () 
     expect(await fb._runPullTask({ mode: 'forced' })).toEqual({ applied: true, outcome: 'adopted' });
 
     expect(storage._data.lithium_data.cid).toBe(otherCid);
-    expect(storage._data.lithium_sync_transit.syncedCid).toBe(otherCid);
-    expect(storage._data._fb_cloud_update_time).toBe(CLOUD_TIME);
+    expect(storage._data.lithium_sync.syncedCid).toBe(otherCid);
+    expect(storedBaselineRaw(storage)).toBe(CLOUD_TIME);
     expect(fb.fbGetSyncConflict()).toBeNull();
     expect(net.gets).toBe(1);
     expect(globalThis.items).toEqual(CLOUD_ITEMS);
@@ -170,7 +167,7 @@ describe('local-changed re-judge (_afterLocalChanged; review #2 m8, #3 m6)', () 
     expect(record.base).toBe(otherCid);
     expect(record.fields.clocks).toEqual(localClocks);
     expect(fb._isDirty()).toBe(true);
-    const { syncedCid } = storage._data.lithium_sync_transit;
+    const { syncedCid } = storage._data.lithium_sync;
     expect(syncedCid).not.toBe(record.cid);
     expect(record.anc).toContain(syncedCid);
   });
@@ -186,7 +183,7 @@ describe('local-changed re-judge (_afterLocalChanged; review #2 m8, #3 m6)', () 
     expect(await fb._runPullTask({ mode: 'forced' })).toEqual({ applied: true, outcome: 'adopted' });
 
     expect(fb._isDirty()).toBe(true);
-    expect(storage._data.lithium_sync_transit.syncedCid).not.toBe(otherCid);
+    expect(storage._data.lithium_sync.syncedCid).not.toBe(otherCid);
   });
 });
 
@@ -203,7 +200,7 @@ describe('a landing that is not written (_landingNotWritten; addendum A row 1)',
     await expect(fb._runPullTask({ mode: 'forced' })).rejects.toMatchObject({ code: 'storage-unavailable' });
 
     expect(storage._data.lithium_data).toBe(before);
-    expect(storage._data._fb_cloud_update_time).not.toBe(CLOUD_TIME);
+    expect(storedBaselineRaw(storage)).not.toBe(CLOUD_TIME);
   });
 
   it('lock-unavailable: storage-read-only, nothing written', async () => {
@@ -215,7 +212,7 @@ describe('a landing that is not written (_landingNotWritten; addendum A row 1)',
     expect(await fb._runPullTask({ mode: 'forced' })).toEqual({ applied: false, outcome: 'storage-read-only' });
 
     expect(storage._data.lithium_data).toBe(before);
-    expect(storage._data._fb_cloud_update_time).not.toBe(CLOUD_TIME);
+    expect(storedBaselineRaw(storage)).not.toBe(CLOUD_TIME);
   });
 
   it('a page that failed closed during the GET: storage-read-only, nothing written', async () => {
@@ -244,13 +241,13 @@ describe('a landing that is not written (_landingNotWritten; addendum A row 1)',
       extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, firestoreDoc(fb, fields(CLOUD_ITEMS))))],
     });
     globalThis.LithiumStore.nextReplaceResult = result;
-    const baseline = storage._data._fb_cloud_update_time;
+    const baseline = storedBaselineRaw(storage);
 
     const pull = fb._runPullTask({ mode: 'forced' });
     if (expected.code) await expect(pull).rejects.toMatchObject(expected);
     else expect(await pull).toEqual({ applied: false, ...expected });
 
-    expect(storage._data._fb_cloud_update_time).toBe(baseline);
+    expect(storedBaselineRaw(storage)).toBe(baseline);
     expect(storage._data).not.toHaveProperty('lithium_data');
   });
 });
@@ -266,10 +263,12 @@ describe('the landing write (R-T11d retired by Task 13 / F8, D5a)', () => {
     expect(await fb._runPullTask({ mode: 'forced' })).toMatchObject({ applied: true });
 
     const landing = sets.find((obj) => 'lithium_data' in obj);
-    expect(landing).toMatchObject({ _fb_cloud_update_time: CLOUD_TIME, _fb_sync_baseline_uid: TEST_UID });
-    expect(sets.filter((obj) => '_fb_cloud_update_time' in obj)).toEqual([landing]);
+    expect(landing.lithium_sync).toMatchObject({
+      baseline: { kind: 'known', raw: CLOUD_TIME }, baseUid: TEST_UID, syncedCid: landing.lithium_data.cid,
+    });
+    expect(sets.filter((obj) => 'lithium_sync' in obj)).toEqual([landing]);
+    for (const k of ['_fb_cloud_update_time', '_fb_sync_baseline_uid', 'lithium_sync_transit']) expect(landing).not.toHaveProperty(k);
     expect(fb._getCloudBaseline().baseline).toMatchObject({ kind: 'known', raw: CLOUD_TIME });
-    expect(landing.lithium_sync_transit).toMatchObject({ baselineInvalid: false, syncedCid: landing.lithium_data.cid });
   });
 
   it('a reshaped cloud lands as a dirty descendant and its canonical form is uploaded', async () => {
@@ -282,12 +281,16 @@ describe('the landing write (R-T11d retired by Task 13 / F8, D5a)', () => {
     expect(await fb._runPullTask({ mode: 'forced' })).toMatchObject({ applied: true });
 
     const record = storage._data.lithium_data;
-    const { syncedCid } = storage._data.lithium_sync_transit;
+    const { syncedCid } = storage._data.lithium_sync;
     expect(syncedCid).not.toBe(record.cid);
     expect(record.anc).toEqual([record.cid, syncedCid]);
     expect(fb._isDirty()).toBe(true);
 
-    for (let i = 0; i < 50 && net.patches.length === 0; i += 1) await vi.advanceTimersByTimeAsync(100);
+    // The lock double runs on real timers (the upload now waits for the sync lock, stage 3b A2-1).
+    for (let i = 0; i < 50 && net.patches.length === 0; i += 1) {
+      await vi.advanceTimersByTimeAsync(100);
+      await new Promise((resolve) => { realSetTimeout(resolve, 2); });
+    }
     expect(net.patches).toHaveLength(1);
     expect(JSON.parse(net.patches[0].fields.items.stringValue)).toEqual(record.fields.items);
     expect(Number(net.patches[0].fields.grid_columns.integerValue ?? net.patches[0].fields.grid_columns.stringValue)).toBe(12);

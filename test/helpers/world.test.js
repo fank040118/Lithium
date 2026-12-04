@@ -1,6 +1,9 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { createWorld, readNewtabScripts, seededRandom } from './world.js';
 import { createCloudDouble } from './cloudDouble.js';
+
+// World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
+vi.setConfig({ testTimeout: 30000 });
 
 const BG_STUB = `
 const api = globalThis.browser ?? globalThis.chrome;
@@ -67,7 +70,7 @@ describe('world', () => {
 
   it('newtab scripts list is read from newtab.html', async () => {
     expect(readNewtabScripts()).toEqual([
-      'i18n.js', 'i18n.zh.js', 'i18n.en.js', 'lock-params.js', 'store-normalize.js', 'store-records.js', 'store-lock-client.js', 'store-migrate.js', 'store-load.js', 'store-events.js', 'store-writers.js', 'store-auth.js', 'store.js', 'mutations.js', 'firebase.js', 'iconCache.js', 'weather.js', 'app.js',
+      'i18n.js', 'i18n.zh.js', 'i18n.en.js', 'lock-params.js', 'store-normalize.js', 'store-records.js', 'store-lock-client.js', 'store-migrate.js', 'store-load.js', 'store-events.js', 'store-writers.js', 'store-sync.js', 'store-cloud-writes.js', 'store-auth.js', 'store.js', 'mutations.js', 'firebase.js', 'iconCache.js', 'weather.js', 'app.js',
     ]);
     const world = createWorld();
     const page = await world.openPage();

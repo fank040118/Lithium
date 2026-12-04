@@ -69,7 +69,12 @@ describe('planFromLegacy: trust v1 (spec 8.2)', () => {
     const p = plan(signedIn());
     expect(p.syncedCid).toBe(p.set.lithium_data.cid);
     expect(p.set.lithium_data.anc).toEqual([p.syncedCid]);
-    expect(p.set.lithium_sync_transit).toEqual({ schema: 1, syncedCid: p.syncedCid, baselineInvalid: false });
+    // Stage 3b (A0-2): the sync record at level 3 in the same set, not the transit record.
+    expect(p.set.lithium_sync).toEqual({
+      schema: 1, inc: expect.any(String), seq: 1, baseUid: 'u1', baseline: { kind: 'known', raw: RAW_TIME }, syncedCid: p.syncedCid,
+      pending: null, hold: null, inflight: null, writer: 'page',
+    });
+    expect(p.set.lithium_migration.to).toBe(3);
   });
 
   it('dirty v1: a synthetic syncedCid that is the new record\'s parent', () => {
@@ -77,7 +82,7 @@ describe('planFromLegacy: trust v1 (spec 8.2)', () => {
     const rec = p.set.lithium_data;
     expect(p.syncedCid).not.toBe(rec.cid);
     expect(rec.anc).toEqual([rec.cid, p.syncedCid]);
-    expect(p.set.lithium_sync_transit.syncedCid).toBe(p.syncedCid);
+    expect(p.set.lithium_sync.syncedCid).toBe(p.syncedCid);
   });
 
   it.each([
@@ -90,7 +95,7 @@ describe('planFromLegacy: trust v1 (spec 8.2)', () => {
     const p = plan(signedIn(over));
     expect(p.syncedCid).toBeNull();
     expect(p.set.lithium_data.anc).toEqual([p.set.lithium_data.cid]);
-    expect(p.set.lithium_sync_transit.syncedCid).toBeNull();
+    expect(p.set.lithium_sync.syncedCid).toBeNull();
   });
 
   it('an absent baseline is trusted like a known one', () => {
@@ -98,9 +103,9 @@ describe('planFromLegacy: trust v1 (spec 8.2)', () => {
     expect(p.syncedCid).toBe(p.set.lithium_data.cid);
   });
 
-  it('ms-only baseline marks the baseline invalid', () => {
+  it('ms-only baseline migrates to an Unknown baseline', () => {
     const p = plan(signedIn({ _fb_cloud_update_time: undefined }));
-    expect(p.set.lithium_sync_transit).toEqual({ schema: 1, syncedCid: null, baselineInvalid: true });
+    expect(p.set.lithium_sync).toMatchObject({ baseline: { kind: 'unknown' }, syncedCid: null });
     // The legacy baseline keys are left alone (a set cannot delete them).
     expect(Object.keys(p.set)).not.toContain('_fb_cloud_sync_ts');
   });
@@ -150,7 +155,7 @@ describe('planFromLegacy: what it writes', () => {
     const legacy = Object.keys(read);
     // Only the three records go into the set: no legacy key is rewritten, nothing is removed.
     expect(Object.keys(p.set).filter((k) => legacy.includes(k))).toEqual([]);
-    expect(Object.keys(p.set).sort()).toEqual(['lithium_data', 'lithium_migration', 'lithium_sync_transit']);
+    expect(Object.keys(p.set).sort()).toEqual(['lithium_data', 'lithium_migration', 'lithium_sync']);
     expect(p).not.toHaveProperty('remove');
   });
 
@@ -163,20 +168,30 @@ describe('planFromLegacy: what it writes', () => {
     expect(p.fields.items).toEqual([link()]);
   });
 
-  it('baseline uid seed is planned when _fb_uid exists without a baseline uid (review I7)', () => {
+  it('baseline uid seed is planned into lithium_sync.baseUid when _fb_uid exists without a baseline uid (review I7, A0-2)', () => {
     const p = plan(signedIn({ _fb_sync_baseline_uid: undefined }));
-    expect(p.set._fb_sync_baseline_uid).toBe('u1');
-    expect(plan(signedIn()).set).not.toHaveProperty('_fb_sync_baseline_uid');
-    expect(plan({ startpage_items: [link()] }).set).not.toHaveProperty('_fb_sync_baseline_uid');
+    expect(p.set.lithium_sync.baseUid).toBe('u1');
+    expect(p.set).not.toHaveProperty('_fb_sync_baseline_uid');
+    expect(plan(signedIn()).set.lithium_sync.baseUid).toBe('u1');
+    expect(plan({ startpage_items: [link()] }).set.lithium_sync.baseUid).toBeNull();
+    // An existing lithium_auth: no seed (the stored auth decides, as in stage 2).
+    expect(plan({ ...signedIn({ _fb_sync_baseline_uid: undefined }), lithium_auth: { schema: 1 } }).set.lithium_sync.baseUid).toBeNull();
   });
 
-  it('keeps an existing transit or auth record: only missing records are added', () => {
-    const transit = { schema: 1, syncedCid: 'x', baselineInvalid: false };
-    const p = plan({ ...signedIn({ _fb_sync_baseline_uid: undefined }), lithium_sync_transit: transit, lithium_auth: { schema: 1 } });
-    expect(p.set).not.toHaveProperty('lithium_sync_transit');
+  it('keeps an existing sync or auth record: only missing records are added', () => {
+    const sync = { schema: 1, junk: true };
+    const p = plan({ ...signedIn({ _fb_sync_baseline_uid: undefined }), lithium_sync: sync, lithium_auth: { schema: 1 } });
+    expect(p.set).not.toHaveProperty('lithium_sync');
     expect(p.set).not.toHaveProperty('lithium_auth');
     expect(p.set).not.toHaveProperty('_fb_sync_baseline_uid');
     expect(p.set.lithium_data.fields.items).toEqual([link()]);
+  });
+
+  it('a transit record (stage 2) is the sync record\'s source, as in the level-3 completion', () => {
+    const transit = { schema: 1, syncedCid: 'x', baselineInvalid: true };
+    const p = plan({ ...signedIn(), lithium_sync_transit: transit });
+    expect(p.set).not.toHaveProperty('lithium_sync_transit');
+    expect(p.set.lithium_sync).toMatchObject({ baseline: { kind: 'unknown' }, baseUid: 'u1', syncedCid: 'x' });
   });
 
   it('sp_ values join only where extension storage lacks the key, and are listed for removal', () => {
@@ -214,7 +229,7 @@ describe('Review Focus 1: half-present v1 keys', () => {
     expect(b.fields.items).toEqual([link()]);
     expect(b.fields.engines).toEqual([{ id: 'e', name: 'E', url: 'https://e.test/?q=%s' }]);
     expect(b.syncedCid).toBeNull();
-    expect(b.set.lithium_sync_transit.baselineInvalid).toBe(true);
+    expect(b.set.lithium_sync.baseline).toEqual({ kind: 'unknown' });
 
     // _fb_uid without _fb_refresh: data kept, still trusted on the baseline (uid matches).
     const c = plan(signedIn({ _fb_refresh: undefined, startpage_selected_engine: 'bing', startpage_grid_columns: 6 }));

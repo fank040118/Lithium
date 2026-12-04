@@ -6,7 +6,8 @@ import * as S from './characterization/support.js';
 
 // Stage 3a: the auth record across pages, against the real lock broker (stage-0 world, store
 // scripts only). Task 1 (addendum A1 tests, review m6): two pages completing the auth level at
-// once converge on one sessionId.
+// once converge on one sessionId. Stage 3b Task 1 (A1 tests): two pages completing level 3 at once
+// converge on one lithium_sync.
 
 vi.setConfig({ testTimeout: 30000 });
 
@@ -46,9 +47,44 @@ describe('the auth level completion on two pages (A1-2, m6)', () => {
     expect(authWrites).toHaveLength(1);
     const stored = world.storage.dump().lithium_auth;
     expect(stored).toMatchObject({ uid: 'u1', seq: 1 });
-    expect(world.storage.dump().lithium_migration).toMatchObject({ to: 2 });
+    expect(world.storage.dump().lithium_migration).toMatchObject({ to: 3 });
     expect(a.run('LithiumStore.readAuth().sessionId')).toBe(stored.sessionId);
     expect(b.run('LithiumStore.readAuth().sessionId')).toBe(stored.sessionId);
+  });
+});
+
+describe('the level-3 completion on two pages (stage 3b A0-2, A1-1b)', () => {
+  it('two pages completing level 3 at once converge on one lithium_sync', async () => {
+    const world = createWorld({ seed: 'two-page-sync-level' });
+    worlds.push(world);
+    world.startBackground();
+    const raw = '2024-05-01T10:00:00.123456Z';
+    const seed = seedStoreRecords({}, { auth: { uid: 'u1', sessionId: 's1' } });
+    seed.lithium_migration = { from: 'v1', to: 2, at: 0 };
+    world.storage.seed({
+      ...seed,
+      _fb_cloud_update_time: raw, _fb_cloud_sync_ts: Date.parse('2024-05-01T10:00:00.123Z'), _fb_sync_baseline_uid: 'u1',
+      lithium_sync_transit: { schema: 1, syncedCid: 'synced-1', baselineInvalid: false },
+    });
+    const a = await storePage(world);
+    const b = await storePage(world);
+    a.run('LithiumStore.load().then((s) => { globalThis.S = s; })');
+    b.run('LithiumStore.load().then((s) => { globalThis.S = s; })');
+    await world.clock.advance(5000);
+
+    expect(json(a, 'S')).toMatchObject({ load: 'ok', pendingInit: null, canWrite: true });
+    expect(json(b, 'S')).toMatchObject({ load: 'ok', pendingInit: null, canWrite: true });
+    const syncWrites = world.storage.writes.filter((w) => w.area === 'local' && w.op === 'set' && w.keys.includes('lithium_sync'));
+    expect(syncWrites).toHaveLength(1);
+    expect(syncWrites[0].keys.sort()).toEqual(['lithium_migration', 'lithium_sync']);
+    const view = { baseline: { kind: 'known', raw }, baseUid: 'u1', syncedCid: 'synced-1', pending: null, hold: null, inflight: null };
+    expect(world.storage.dump().lithium_sync).toMatchObject({ seq: 1, ...view });
+    expect(world.storage.dump().lithium_migration).toMatchObject({ to: 3 });
+    for (const page of [a, b]) {
+      page.run('LithiumStore.readSyncView().then((r) => { globalThis.V = r.view; })');
+      await world.clock.advance(100);
+      expect(json(page, 'V')).toEqual(view);
+    }
   });
 });
 
@@ -84,7 +120,8 @@ async function holdDataLock(world, page) {
   return () => page.run('__busy.release()');
 }
 
-const SYNC_KEYS = ['lithium_data', 'lithium_sync_transit', '_fb_cloud_update_time', '_fb_cloud_sync_ts', '_fb_sync_baseline_uid'];
+// lithium_sync (stage 3b) and the frozen stage-2 keys, which nothing writes past level 3.
+const SYNC_KEYS = ['lithium_data', 'lithium_sync', 'lithium_sync_transit', '_fb_cloud_update_time', '_fb_cloud_sync_ts', '_fb_sync_baseline_uid'];
 const syncWritesBy = (world, page, from) => world.storage.writes.slice(from)
   .filter((w) => w.area === 'local' && w.ctxId === page.id && w.keys.some((k) => SYNC_KEYS.includes(k)));
 

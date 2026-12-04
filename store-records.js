@@ -7,7 +7,9 @@
 //    synthetic cloud cid for landing and migration (spec 4.6 落地行, 8.2 信任 v1);
 //  - the classification of a lithium_data onChanged event (spec 4.4 通知, D29, R5-I2);
 //  - the auth record (lithium_auth, spec 4.2; stage 3a Task 1): its two shells, how the next one
-//    is derived (inc / seq by D21, sessionId by D8) and the ordering of its onChanged events.
+//    is derived (inc / seq by D21, sessionId by D8) and the ordering of its onChanged events;
+//  - the sync record (lithium_sync, spec 4.2): its shell, how the next one is
+//    derived from a sync view (inc / seq as the auth record) and the ordering of its events.
 // Callers (store-migrate.js, store.js and its parts) normalize the fields and own every storage
 // access.
 //
@@ -18,10 +20,16 @@
 
   const SCHEMA = 1;
   // The migration level written to lithium_migration.to (addendum A0-1): a separate number from the
-  // data schema. 2 = the auth record exists (stage 3a); 3b raises it to 3.
-  const MIGRATION_LEVEL = 2;
+  // data schema. 2 = the auth record exists (stage 3a); 3 = lithium_sync is written, or not needed
+  // (a fresh store).
+  const MIGRATION_LEVEL = 3;
   // The lithium_auth schema this code reads and writes; a higher one is 'unsupported' (spec 4.3).
   const AUTH_SCHEMA = 1;
+  // The lithium_sync schema this code reads and writes; a later or non-integer one is unsupported,
+  // any other value an invalid sync record.
+  const SYNC_SCHEMA = 1;
+  // The most entries lithium_sync.inflight holds.
+  const INFLIGHT_MAX = 3;
   const KEYS = Object.freeze({
     data: 'lithium_data',
     sync: 'lithium_sync',
@@ -182,12 +190,20 @@
     return knownCids.has(next.cid) ? 'drop' : 'refresh';
   }
 
+  // A record's schema this build cannot have written and must not overwrite: a later integer, or
+  // a value that is not an integer at all (e.g. 1.5 or "2"). A missing or null schema is not a
+  // version, only a broken shell: that record is invalid and recoverable, not unsupported.
+  function isUnsupportedSchema(schema, current) {
+    if (schema === undefined || schema === null) return false;
+    return !Number.isSafeInteger(schema) || schema > current;
+  }
+
   // ---- the auth record (spec 4.2 lithium_auth row) ---------------------------------------------
 
   // A stored value whose schema this code does not know (spec 4.3: read as signed out, never
   // written). Checked before the shell, whose shape a newer schema may have changed.
   function isUnsupportedAuthRecord(raw) {
-    return isObject(raw) && Number.isSafeInteger(raw.schema) && raw.schema > AUTH_SCHEMA;
+    return isObject(raw) && isUnsupportedSchema(raw.schema, AUTH_SCHEMA);
   }
 
   // Shell check of the two shapes: signed in { schema, inc, seq, sessionId, uid, refresh, email,
@@ -253,16 +269,100 @@
   //    -> refresh: re-read the auth key, whose result is accepted (D9).
   // `ownKeys` holds `${inc}:${seq}` of this page's writes: source 'self' (D17).
   function classifyAuthEvent(oldValue, newValue, { cache, ownKeys }) {
+    const sameSession = isObject(oldValue) && isObject(newValue) && oldValue.sessionId === newValue.sessionId;
+    return classifySeqEvent(oldValue, newValue, { cache, ownKeys, usable: usableAuthRecord, same: sameSession });
+  }
+
+  // The (inc, seq) ordering shared by the auth and the sync record. `same`: whatever else must match
+  // for an event with the overwritten value's (inc, seq) to be an unchanged write.
+  function classifySeqEvent(oldValue, newValue, { cache, ownKeys, usable, same = true }) {
     const key = isObject(newValue) ? `${newValue.inc}:${newValue.seq}` : null;
     const source = key !== null && ownKeys.has(key) ? 'self' : 'other-page';
-    if (isObject(oldValue) && isObject(newValue) && oldValue.inc === newValue.inc && oldValue.seq === newValue.seq
-      && oldValue.sessionId === newValue.sessionId) {
+    if (isObject(oldValue) && isObject(newValue) && oldValue.inc === newValue.inc && oldValue.seq === newValue.seq && same) {
       return { drop: true, action: 'drop', source };
     }
-    const next = usableAuthRecord(newValue);
-    const current = usableAuthRecord(cache);
+    const next = usable(newValue);
+    const current = usable(cache);
     if (next && current && next.inc === current.inc && next.seq > current.seq) return { drop: false, action: 'accept', source };
     return { drop: false, action: 'refresh', source };
+  }
+
+  // ---- the sync record (spec 4.2 lithium_sync row) ----------------------------------------------
+
+  function isValidBaseline(b) {
+    if (!isObject(b)) return false;
+    if (b.kind === 'unknown' || b.kind === 'absent') return true;
+    return b.kind === 'known' && isNonEmptyString(b.raw);
+  }
+
+  function isInflightEntry(e) {
+    return isObject(e) && isNonEmptyString(e.uid) && isNonEmptyString(e.payloadHash) && isNonEmptyString(e.cidAtStart);
+  }
+
+  // The view fields of a sync record (and of a SyncView): baseUid / syncedCid a non-empty string or
+  // null; pending / hold null or an object (always null before stage 4); inflight null or a list of
+  // at most INFLIGHT_MAX { uid, payloadHash, cidAtStart } (an empty list is written
+  // as null). A Known baseline's raw is
+  // only checked to be a string here; whether it parses is LithiumMigrate's (an unparsable one reads
+  // as Unknown).
+  function isValidSyncFields(v) {
+    if (!isValidBaseline(v.baseline)) return false;
+    if (!(v.baseUid === null || isNonEmptyString(v.baseUid))) return false;
+    if (!(v.syncedCid === null || isNonEmptyString(v.syncedCid))) return false;
+    if (!(v.pending === null || isObject(v.pending))) return false;
+    if (!(v.hold === null || isObject(v.hold))) return false;
+    if (v.inflight === null) return true;
+    return Array.isArray(v.inflight) && v.inflight.length <= INFLIGHT_MAX && v.inflight.every(isInflightEntry);
+  }
+
+  // Shell check of { schema, inc, seq, baseUid, baseline, syncedCid, pending, hold, inflight, writer }
+  // (`writer` is diagnostics only). Any schema other than SYNC_SCHEMA is invalid: it reads as an
+  // Unknown baseline with no syncedCid (spec 4.3 同步记录非法); an unsupported one
+  // (isUnsupportedSyncRecord) is in addition never rewritten.
+  function isValidSyncRecord(raw) {
+    if (!isObject(raw)) return false;
+    if (raw.schema !== SYNC_SCHEMA) return false;
+    if (!isNonEmptyString(raw.inc)) return false;
+    if (!(Number.isSafeInteger(raw.seq) && raw.seq > 0)) return false;
+    return isValidSyncFields(raw);
+  }
+
+  // A lithium_sync of a schema this build does not know (isUnsupportedSchema; as D11 for the data
+  // and auth records): read as the default view, never rewritten: the sync writes are read-only and
+  // updateAuth writes lithium_auth only.
+  function isUnsupportedSyncRecord(raw) {
+    return isObject(raw) && isUnsupportedSchema(raw.schema, SYNC_SCHEMA);
+  }
+
+  function usableSyncRecord(raw) {
+    return isValidSyncRecord(raw) ? raw : null;
+  }
+
+  // Derives the sync record to write from `prev`, the value read under the data lock, and `view`, a
+  // SyncView. D21 as nextAuthRecord: seq is the read seq + 1 on the read inc; without a usable prev,
+  // a new inc and seq 1. Throws TypeError for a view of another shape.
+  function nextSyncRecord(prev, view, { pageId } = {}) {
+    if (!isObject(view) || !isValidSyncFields(view)) throw new TypeError('sync record: invalid sync view');
+    const base = usableSyncRecord(prev);
+    return {
+      schema: SYNC_SCHEMA,
+      inc: base ? base.inc : newId(),
+      seq: base ? base.seq + 1 : 1,
+      baseUid: view.baseUid,
+      baseline: view.baseline.kind === 'known' ? { kind: 'known', raw: view.baseline.raw } : { kind: view.baseline.kind },
+      syncedCid: view.syncedCid,
+      pending: view.pending,
+      hold: view.hold,
+      inflight: view.inflight === null || view.inflight.length === 0 ? null : view.inflight.map(({ uid, payloadHash, cidAtStart }) => ({ uid, payloadHash, cidAtStart })),
+      writer: pageId,
+    };
+  }
+
+  // Ordering of a lithium_sync onChanged event against the cached record, as classifyAuthEvent:
+  // drop an unchanged write, accept a later seq of the cached inc, else refresh.
+  // `ownKeys` holds `${inc}:${seq}` of this page's sync writes: source 'self'.
+  function classifySyncEvent(oldValue, newValue, { cache, ownKeys }) {
+    return classifySeqEvent(oldValue, newValue, { cache, ownKeys, usable: usableSyncRecord });
   }
 
   // The migration level a read is at: lithium_migration.to, 0 when missing or malformed.
@@ -290,5 +390,13 @@
     usableAuthRecord,
     nextAuthRecord,
     classifyAuthEvent,
+    SYNC_SCHEMA,
+    INFLIGHT_MAX,
+    isValidSyncRecord,
+    isUnsupportedSyncRecord,
+    usableSyncRecord,
+    isValidSyncFields,
+    nextSyncRecord,
+    classifySyncEvent,
   });
 })(globalThis);

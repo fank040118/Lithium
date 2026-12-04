@@ -4,7 +4,7 @@ import { jsonResponse, createRoutedFetch } from './helpers/mockFetch.js';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { installUiMocks } from './helpers/uiMocks.js';
 import { installGlobalsStore } from './helpers/globalsStore.js';
-import { TEST_UID, setupSignedInFirebase as setupSignedInFirebaseBase, firestoreGetRoute, firestorePatchRoute, preconditionOf, setBaseline, markSynced } from './helpers/setupSignedInFirebase.js';
+import { TEST_UID, setupSignedInFirebase as setupSignedInFirebaseBase, firestoreGetRoute, firestorePatchRoute, preconditionOf, setBaseline, markSynced, patchStoredSync, storedBaseUid } from './helpers/setupSignedInFirebase.js';
 import { canonLink } from './helpers/canonicalItems.js';
 
 // Canonical fixtures (canonLink items, grid 8 on both sides): since stage 1 Task 5 firebase.js
@@ -295,7 +295,8 @@ describe('syncToCloud payload equivalence', () => {
       })],
     });
 
-    globalThis.items = [{ id: 'a', type: 'folder', name: 'Folder', children: [] }];
+    // Canonical (normalized) items: the payload is the stored record's normalized fields (A2-7).
+    globalThis.items = [{ id: 'a', type: 'folder', name: 'Folder', children: [], size: '1x1' }];
     globalThis.customEngines = [{ id: 'e1', name: 'Engine', url: 'https://e' }];
     globalThis.selectedEngineId = 'e1';
     globalThis.clocks = [{ id: 'c1', tz: 'UTC' }];
@@ -422,7 +423,7 @@ describe('syncFromCloud conflict detection', () => {
       expect(fb.fbGetSyncConflict()).toBeNull();
       expect(globalThis.items).toEqual(cloudItems);
       expect(fb._isDirty()).toBe(false);
-      expect(storage._data._fb_sync_baseline_uid).toBe(uid);
+      expect(storedBaseUid(storage)).toBe(uid);
       expect(vi.getTimerCount()).toBe(0);   // clean apply queues no re-upload
       expect(patchCalls).toBe(0);
     } finally {
@@ -675,9 +676,9 @@ describe('syncFromCloud conflict detection', () => {
     expect(conflictHook).not.toHaveBeenCalled();
     expect(globalThis.items).toEqual([canonLink('local-only')]);
     // 迟到的响应不得复活云端时间戳，也不得改写基线（阶段 2 Task 14：登出把存储的基线置为 Unknown，规格 §17 第 10 条）
-    expect(storage._data.lithium_sync_transit.baselineInvalid).toBe(true);
+    expect(storage._data.lithium_sync.baseline).toEqual({ kind: 'unknown' });
     expect((await globalThis.LithiumStore.readSyncView()).view.baseline).toEqual({ kind: 'unknown' });
-    expect(storage._data._fb_sync_baseline_uid).toBe(TEST_UID);
+    expect(storedBaseUid(storage)).toBe(TEST_UID);
   });
 
   it('re-uploads a skipped local field after an equal apply (I8)', async () => {
@@ -824,7 +825,7 @@ describe('fbResolveSyncConflict', () => {
       expect(globalThis.items).toEqual(cloudItems);
       expect(fb._isDirty()).toBe(false);
       expect(fb.fbGetSyncConflict()).toBeNull();
-      expect(storage._data._fb_sync_baseline_uid).toBe(TEST_UID);
+      expect(storedBaseUid(storage)).toBe(TEST_UID);
 
       // Auto-upload resumes after resolution: a later edit is re-uploaded.
       globalThis.items = [...globalThis.items, canonLink('later-edit')];
@@ -868,7 +869,7 @@ describe('fbResolveSyncConflict', () => {
       // pending conflict at enqueue — not the in-memory baseline.
       expect(preconditionOf(capturedUrl)).toEqual({ updateTime: CLOUD_TS });
       expect(fb.fbGetSyncConflict()).toBeNull();
-      expect(storage._data._fb_sync_baseline_uid).toBe(TEST_UID);
+      expect(storedBaseUid(storage)).toBe(TEST_UID);
     } finally {
       vi.useRealTimers();
     }
@@ -931,7 +932,7 @@ describe('fbResolveSyncConflict', () => {
 
       expect(result).toEqual({ ok: true, code: 'no-cloud-data' });
       expect(fb.fbGetSyncConflict()).toBeNull();
-      expect(storage._data._fb_sync_baseline_uid).toBe(TEST_UID);
+      expect(storedBaseUid(storage)).toBe(TEST_UID);
       // The import went out in the same executor hold, before the resolution
       // returned — no debounce timer is involved.
       expect(patchCalls).toBe(1);
@@ -1281,7 +1282,7 @@ describe('account switch end-to-end', () => {
     if (patchResponder) routes.push(firestorePatchRoute(patchResponder));
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes });
     // 持久化基线仍指向上一次成功同步的账号 → 切号未解决
-    storage._data._fb_sync_baseline_uid = 'account-a';
+    patchStoredSync(storage, { baseUid: 'account-a' });
     await fb._loadCloudBaseline();
     return storage;
   }
@@ -1322,7 +1323,7 @@ describe('account switch end-to-end', () => {
 
       expect(result).toEqual({ ok: true });
       expect(globalThis.items).toEqual(cloudItems);
-      expect(storage._data._fb_sync_baseline_uid).toBe(TEST_UID);
+      expect(storedBaseUid(storage)).toBe(TEST_UID);
       expect(fb._needsSwitchPull()).toBe(false);
       expect(fb.fbGetSyncConflict()).toBeNull();
       expect(patchCalls).toBe(0);   // resolve cloud never PATCHes
@@ -1362,7 +1363,7 @@ describe('account switch end-to-end', () => {
       expect(result).toEqual({ ok: true });
       expect(patchCalls).toBe(1);
       expect(JSON.parse(capturedBody.fields.items.stringValue)).toEqual(localItems);
-      expect(storage._data._fb_sync_baseline_uid).toBe(TEST_UID);
+      expect(storedBaseUid(storage)).toBe(TEST_UID);
       expect(fb.fbGetSyncConflict()).toBeNull();
     } finally {
       delete globalThis.onSyncConflict;
@@ -1396,7 +1397,7 @@ describe('account switch end-to-end', () => {
       expect(fb.fbGetSyncConflict()).toBeNull();
       expect(globalThis.items).toEqual(cloudItems);
       expect(fb._isDirty()).toBe(false);
-      expect(storage._data._fb_sync_baseline_uid).toBe(TEST_UID);
+      expect(storedBaseUid(storage)).toBe(TEST_UID);
       expect(patchCalls).toBe(0);
     } finally {
       delete globalThis.onSyncConflict;
@@ -1423,7 +1424,7 @@ describe('account switch end-to-end', () => {
           }),
         ],
       });
-      storage._data._fb_sync_baseline_uid = 'account-a';
+      patchStoredSync(storage, { baseUid: 'account-a' });
       await fb._loadCloudBaseline();
 
       globalThis.items = [canonLink('A-secret-leftover')];
@@ -1437,7 +1438,7 @@ describe('account switch end-to-end', () => {
       expect(vi.getTimerCount()).toBe(0);
       await vi.advanceTimersByTimeAsync(2000);
       expect(patchCalls).toBe(0);
-      expect(storage._data._fb_sync_baseline_uid).toBe('account-a');
+      expect(storedBaseUid(storage)).toBe('account-a');
     } finally {
       delete globalThis.onSyncConflict;
       vi.useRealTimers();
@@ -1473,7 +1474,8 @@ describe('account switch end-to-end', () => {
       conflictHook.mockClear();
 
       cloudDeleted = true;
-      await fb._pullAfterSignIn({ trigger: 'sign-in' });
+      // A startup pull: a sign-in would have reset the session and its conflict (stage 3b A4-4).
+      await fb._pullAfterSignIn({ trigger: 'startup' });
 
       // Spec §7.3: a pull never resolves a pending conflict by an absent
       // cloud. The pending is marked not-found and the dialog refreshed; only
@@ -1569,7 +1571,7 @@ describe('same-account re-login', () => {
       expect(fb.fbGetSyncConflict()).toBeNull();
       expect(globalThis.items).toEqual([canonLink('same')]);
       expect(fb._isDirty()).toBe(false);
-      expect(storage._data._fb_sync_baseline_uid).toBe(TEST_UID);
+      expect(storedBaseUid(storage)).toBe(TEST_UID);
       expect(patchCalls.count).toBe(0);
     } finally {
       delete globalThis.onSyncConflict;

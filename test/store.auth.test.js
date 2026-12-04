@@ -50,9 +50,14 @@ const legacyAuth = (over = {}) => ({
 const LEGACY_KEYS = ['_fb_refresh', '_fb_uid', '_fb_email', '_fb_email_verified'];
 const RAW = '2024-05-01T10:00:00.123456Z';
 const baselineKeys = () => ({ _fb_cloud_update_time: RAW, _fb_cloud_sync_ts: Date.parse('2024-05-01T10:00:00.123Z') });
-const syncKeys = () => ({
-  ...baselineKeys(), _fb_sync_baseline_uid: 'u1', lithium_sync_transit: { schema: 1, syncedCid: 'c3', baselineInvalid: false },
+// The sync record of a level-3 store (stage 3b): a Known baseline of u1, synced at c3.
+const SYNC = Object.freeze({
+  schema: 1, inc: 'si', seq: 1, baseUid: 'u1', baseline: { kind: 'known', raw: RAW }, syncedCid: 'c3',
+  pending: null, hold: null, inflight: null, writer: 'p',
 });
+const syncKeys = () => ({ lithium_sync: { ...SYNC, baseline: { ...SYNC.baseline } } });
+// The same view in the stage-2 representation (the v1 keys a v1 migration reads).
+const legacySyncKeys = () => ({ ...baselineKeys(), _fb_sync_baseline_uid: 'u1' });
 
 // A loaded store (at the current migration level unless `initial` says otherwise), with a storage
 // event hub; the load's writes and events are cleared.
@@ -184,7 +189,7 @@ describe('load: the auth completion (A1-2, A0-1, D20)', () => {
     expect(h.setSpy).toHaveBeenCalledTimes(1);
     let set = h.setSpy.mock.calls[0][0];
     expect(set).toHaveProperty('lithium_auth');
-    expect(set.lithium_sync_transit).toMatchObject({ syncedCid: set.lithium_data.cid });
+    expect(set.lithium_sync).toMatchObject({ syncedCid: set.lithium_data.cid });
     expect(h.store.snapshot().cid).toBe(set.lithium_data.cid);
 
     // No baseline uid yet (a pre-baseline-uid install): the signed-in uid is seeded with the auth.
@@ -195,11 +200,12 @@ describe('load: the auth completion (A1-2, A0-1, D20)', () => {
     expect(h.setSpy).toHaveBeenCalledTimes(1);
     set = h.setSpy.mock.calls[0][0];
     expect(set).toHaveProperty('lithium_auth');
-    expect(set._fb_sync_baseline_uid).toBe('u1');
+    expect(set.lithium_sync.baseUid).toBe('u1'); // stage 3b: the seed goes into lithium_sync (A0-2)
+    expect(set).not.toHaveProperty('_fb_sync_baseline_uid');
   });
 
   it('migration level is MIGRATION_LEVEL while the data schema stays 1', async () => {
-    expect(R().MIGRATION_LEVEL).toBe(2);
+    expect(R().MIGRATION_LEVEL).toBe(3); // stage 3b: lithium_sync (A0-2)
     expect(R().SCHEMA).toBe(1);
     h = bootV2({ startpage_items: [link()] });
     await h.store.load();
@@ -217,8 +223,9 @@ describe('load: the auth completion (A1-2, A0-1, D20)', () => {
     h = bootV2({ lithium_data: record(), lithium_migration: { from: 'v1', to: 1, at: 1 }, ...legacyAuth() }, { onChanged: 'chrome' });
     expect(await h.store.load()).toMatchObject({ load: 'ok', canWrite: true, pendingInit: null });
     expect(h.setSpy).toHaveBeenCalledTimes(1);
-    expect(h.setKeys()).toEqual(['lithium_auth', 'lithium_migration']); // the data record is not rewritten
-    expect(h.cs._data.lithium_migration).toEqual({ from: 'v1', to: 2, at: expect.any(Number) });
+    // The data record is not rewritten; lithium_sync is completed in the same set (stage 3b A0-2).
+    expect(h.setKeys()).toEqual(['lithium_auth', 'lithium_migration', 'lithium_sync']);
+    expect(h.cs._data.lithium_migration).toEqual({ from: 'v1', to: 3, at: expect.any(Number) });
     expect(h.cs._data.lithium_data).toEqual(record());
     expect(h.store.snapshot().cid).toBe('c3');
     expect(h.store.readAuth()).toMatchObject({ state: 'signed-in', uid: 'u1', sessionId: h.cs._data.lithium_auth.sessionId });
@@ -232,15 +239,15 @@ describe('load: the auth completion (A1-2, A0-1, D20)', () => {
     h = bootV2({ lithium_data: lossy, lithium_migration: { from: 'v1', to: 1, at: 1 }, ...legacyAuth() });
     expect(await h.store.load()).toMatchObject({ load: 'ok', quarantined: true });
     expect(h.setSpy).toHaveBeenCalledTimes(1);
-    expect(h.setKeys()).toEqual(expect.arrayContaining(['lithium_auth', 'lithium_data', 'lithium_migration', 'lithium_quarantine']));
-    expect(h.cs._data.lithium_migration).toMatchObject({ to: 2 });
+    expect(h.setKeys()).toEqual(expect.arrayContaining(['lithium_auth', 'lithium_data', 'lithium_migration', 'lithium_quarantine', 'lithium_sync']));
+    expect(h.cs._data.lithium_migration).toMatchObject({ to: 3 });
     expect(h.cs._data.lithium_auth).toMatchObject({ uid: 'u1', seq: 1 });
   });
 
   it('an existing lithium_auth at level 1 is kept: the completion only raises the level', async () => {
     h = bootV2({ lithium_data: record(), lithium_migration: { from: 'v1', to: 1, at: 1 }, lithium_auth: signedOutRecord(), ...legacyAuth() });
     await h.store.load();
-    expect(h.setKeys()).toEqual(['lithium_migration']);
+    expect(h.setKeys()).toEqual(['lithium_migration', 'lithium_sync']);
     expect(h.cs._data.lithium_auth).toEqual(signedOutRecord());
     expect(h.store.readAuth()).toEqual({ state: 'signed-out', sessionId: 's0', unsupported: false });
   });
@@ -280,6 +287,16 @@ describe('load: the auth completion (A1-2, A0-1, D20)', () => {
     expect(h.store.readAuth().unsupported).toBe(true);
   });
 
+  it.each([1.5, '1', '2'])('a non-integer auth schema %j is unsupported too: signed out, never written', async (schema) => {
+    const odd = { ...signedInRecord(), schema };
+    expect(globalThis.LithiumRecords.isUnsupportedAuthRecord(odd)).toBe(true);
+    const store = await loaded({ lithium_auth: odd, ...syncKeys() });
+    expect(store.readAuth()).toEqual({ state: 'signed-out', sessionId: null, unsupported: true });
+    expect(await store.updateAuth(ACCOUNT, { expectSessionId: null, newSession: true })).toMatchObject({ status: 'read-only' });
+    expect(h.writes()).toBe(0);
+    expect(h.cs._data.lithium_auth).toEqual(odd);
+  });
+
   it('invalid auth record reads as signed out without a write-back', async () => {
     const store = await loaded({ lithium_auth: { schema: 1, uid: 'u1' } });
     expect(store.readAuth()).toEqual({ state: 'signed-out', sessionId: null, unsupported: false });
@@ -308,7 +325,7 @@ describe('load: lock outcomes of the auth completion (A1-4, A1-9)', () => {
 
   it('lock-timeout during the auth completion keeps the planned sessionId across retries', async () => {
     const status = await bootBusy({ lithium_data: record(), lithium_migration: { from: 'v1', to: 1, at: 1 }, ...legacyAuth() });
-    expect(status).toMatchObject({ load: 'initializing', pendingInit: 'auth', canWrite: true });
+    expect(status).toMatchObject({ load: 'initializing', pendingInit: 'complete', canWrite: true });
     const planned = h.store.readAuth();
     expect(planned).toMatchObject({ state: 'signed-in', uid: 'u1' });
     expect(h.store.snapshot().fields.items).toEqual([link()]);
@@ -316,7 +333,7 @@ describe('load: lock outcomes of the auth completion (A1-4, A1-9)', () => {
     // A token rotation through the legacy keys meanwhile keeps the planned session (same account).
     h.cs._data._fb_refresh = 'fake-refresh-1b';
     await vi.advanceTimersByTimeAsync(1000 + 10); // first retry: still busy
-    expect(h.store.status().pendingInit).toBe('auth');
+    expect(h.store.status().pendingInit).toBe('complete');
     expect(h.store.readAuth().sessionId).toBe(planned.sessionId);
     other.release();
     await vi.advanceTimersByTimeAsync(10000);
@@ -339,7 +356,7 @@ describe('load: lock outcomes of the auth completion (A1-4, A1-9)', () => {
     const out = h.store.updateAuth({ signedOut: true }, { expectSessionId: planned, newSession: true });
     await vi.advanceTimersByTimeAsync(50);
     expect(await out).toMatchObject({ status: 'ok' });
-    expect(h.cs._data.lithium_migration).toMatchObject({ to: 2 });
+    expect(h.cs._data.lithium_migration).toMatchObject({ to: 3 });
     expect(h.cs._data.lithium_auth).toMatchObject({ signedOut: true, seq: 2 });
     for (const key of LEGACY_KEYS) expect(h.cs._data).not.toHaveProperty(key);
   });
@@ -396,20 +413,18 @@ describe('updateAuth (A1-6; D8, D22, §4.5)', () => {
     expect(out.status).toBe('ok');
     expect(out.sessionId).not.toBe('s1');
     expect(h.setSpy).toHaveBeenCalledTimes(1);
-    expect(h.setKeys()).toEqual(['_fb_sync_baseline_uid', 'lithium_auth', 'lithium_sync_transit']);
+    expect(h.setKeys()).toEqual(['lithium_auth', 'lithium_sync']);
     expect(h.cs._data.lithium_auth).toMatchObject({ uid: 'u2', sessionId: out.sessionId, seq: 4 });
     expect((await store.readSyncView()).view.baseline).toEqual({ kind: 'unknown' });
     expect(h.removeSpy).not.toHaveBeenCalled(); // the legacy keys go only on sign-out
   });
 
-  it('a uid change flags the baseline invalid and keeps baseUid and syncedCid', async () => {
+  it('a uid change makes the stored baseline Unknown and keeps baseUid and syncedCid', async () => {
     const store = await loaded({ lithium_auth: signedOutRecord(), ...syncKeys() });
     expect((await store.updateAuth(OTHER, { expectSessionId: 's0', newSession: true })).status).toBe('ok');
-    expect(h.cs._data.lithium_sync_transit).toEqual({ schema: 1, syncedCid: 'c3', baselineInvalid: true });
-    expect(h.cs._data._fb_sync_baseline_uid).toBe('u1');
-    expect(h.cs._data).toMatchObject(baselineKeys()); // a set cannot delete: the flag is the invalidation
+    expect(h.cs._data.lithium_sync).toEqual({ ...SYNC, seq: 2, writer: expect.any(String), baseline: { kind: 'unknown' } });
     await flush();
-    // The sync keys are this page's own write.
+    // The sync record is this page's own write.
     expect(h.events.filter((e) => e.type === 'sync').map((e) => e.source)).toEqual(['self']);
   });
 
@@ -422,12 +437,11 @@ describe('updateAuth (A1-6; D8, D22, §4.5)', () => {
     expect(out.status).toBe('ok');
     expect(out.sessionId).not.toBe('s1');
     expect(calls).toEqual([
-      ['set', ['_fb_sync_baseline_uid', 'lithium_auth', 'lithium_sync_transit']],
+      ['set', ['lithium_auth', 'lithium_sync']],
       ['remove', [...LEGACY_KEYS].sort()],
     ]);
     expect(h.cs._data.lithium_auth).toEqual({ schema: 1, inc: 'ai', seq: 4, sessionId: out.sessionId, signedOut: true });
-    expect(h.cs._data.lithium_sync_transit).toEqual({ schema: 1, syncedCid: 'c3', baselineInvalid: true });
-    expect(h.cs._data._fb_sync_baseline_uid).toBe('u1');
+    expect(h.cs._data.lithium_sync).toMatchObject({ seq: 2, baseUid: 'u1', syncedCid: 'c3', baseline: { kind: 'unknown' } });
     for (const key of LEGACY_KEYS) expect(h.cs._data).not.toHaveProperty(key);
     expect(store.readAuth()).toEqual({ state: 'signed-out', sessionId: out.sessionId, unsupported: false });
     expect(h.client.grants()).toEqual([]);
@@ -448,8 +462,7 @@ describe('updateAuth (A1-6; D8, D22, §4.5)', () => {
     const back = await store.updateAuth(ACCOUNT, { expectSessionId: out.sessionId, newSession: true });
     expect(back.status).toBe('ok');
     expect(h.cs._data.lithium_auth).toMatchObject({ uid: 'u1', seq: 5, sessionId: back.sessionId });
-    expect(h.cs._data._fb_sync_baseline_uid).toBe('u1');
-    expect(h.cs._data.lithium_sync_transit).toMatchObject({ syncedCid: 'c3', baselineInvalid: true });
+    expect(h.cs._data.lithium_sync).toMatchObject({ baseUid: 'u1', syncedCid: 'c3', baseline: { kind: 'unknown' } });
   });
 
   it('sign-in and token refresh need a writable store', async () => {
@@ -472,7 +485,7 @@ describe('updateAuth (A1-6; D8, D22, §4.5)', () => {
     await store.updateAuth({ signedOut: true }, { expectSessionId: 's1', newSession: true });
     expect(h.setSpy).toHaveBeenCalledTimes(1);
     expect(h.setKeys()).toEqual(['lithium_auth']);
-    expect(h.cs._data.lithium_sync_transit).toEqual(syncKeys().lithium_sync_transit); // frozen
+    expect(h.cs._data.lithium_sync).toEqual(syncKeys().lithium_sync); // frozen data: untouched
     for (const key of LEGACY_KEYS) expect(h.cs._data).not.toHaveProperty(key);
   });
 
@@ -512,8 +525,7 @@ describe('updateAuth (A1-6; D8, D22, §4.5)', () => {
     // A v1 device whose first load could not read: the page is read-failed and signed out with
     // sessionId null, and storage is still unmigrated (no lithium_migration).
     let failGet = true;
-    const v1 = { startpage_items: [link()], ...syncKeys(), _fb_edit_rev: 3, _fb_synced_rev: 3, ...legacyAuth() };
-    delete v1.lithium_sync_transit;
+    const v1 = { startpage_items: [link()], ...legacySyncKeys(), _fb_edit_rev: 3, _fb_synced_rev: 3, ...legacyAuth() };
     h = bootV2(v1, {
       onChanged: 'chrome',
       failures: { get: (keys, real) => (failGet ? Promise.reject(new Error('boom')) : real(keys)) },
@@ -526,14 +538,14 @@ describe('updateAuth (A1-6; D8, D22, §4.5)', () => {
       .toMatchObject({ status: 'read-only' });
     expect(h.writes()).toBe(0);
     expect(h.cs._data).not.toHaveProperty('lithium_auth');
-    expect(h.cs._data).not.toHaveProperty('lithium_sync_transit');
+    expect(h.cs._data).not.toHaveProperty('lithium_sync');
     expect(h.cs._data).toMatchObject(legacyAuth());
     // The next load still migrates with the trusted seed.
     const cs = h.cs;
     unloadStoreModule();
     h = bootV2(cs._data, { onChanged: 'chrome' });
     await h.store.load();
-    expect(h.cs._data.lithium_sync_transit).toMatchObject({ syncedCid: h.cs._data.lithium_data.cid });
+    expect(h.cs._data.lithium_sync).toMatchObject({ syncedCid: h.cs._data.lithium_data.cid, baseUid: 'u1' });
     expect(h.store.readAuth()).toMatchObject({ state: 'signed-in', uid: 'u1' });
   });
 
@@ -552,7 +564,7 @@ describe('updateAuth (A1-6; D8, D22, §4.5)', () => {
     const other = await held;
     const loading = h.store.load();
     await vi.advanceTimersByTimeAsync(100);
-    expect(await loading).toMatchObject({ pendingInit: 'auth' });
+    expect(await loading).toMatchObject({ pendingInit: 'complete' });
     const planned = h.store.readAuth().sessionId;
     h.store.failClosed();
     other.release();
@@ -643,7 +655,7 @@ describe('updateAuth (A1-6; D8, D22, §4.5)', () => {
     expect(h.cs._data.lithium_auth).toMatchObject({ uid: 'u1' });
     expect(h.cs._data.lithium_auth).not.toHaveProperty('signedOut');
     expect(h.cs._data._fb_refresh).toBe(ACCOUNT.refresh);
-    expect(h.cs._data.lithium_sync_transit.syncedCid).toBe(h.cs._data.lithium_data.cid); // trusted v1 seed
+    expect(h.cs._data.lithium_sync.syncedCid).toBe(h.cs._data.lithium_data.cid); // trusted v1 seed
   });
 
   it('rejects malformed arguments', async () => {
@@ -720,7 +732,7 @@ describe('auth events and refresh (A1-8; D9, D17, D21)', () => {
     const other = await held;
     const loading = h.store.load();
     await vi.advanceTimersByTimeAsync(100);
-    expect(await loading).toMatchObject({ pendingInit: 'auth' });
+    expect(await loading).toMatchObject({ pendingInit: 'complete' });
     // The other page completes the level first, with its own session.
     const theirs = signedInRecord({ inc: 'theirs', seq: 1, sessionId: 'their-session' });
     h.cs._data.lithium_auth = theirs;

@@ -2,10 +2,10 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { createRoutedFetch, jsonResponse } from './helpers/mockFetch.js';
-import { setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute, tokenRoute } from './helpers/setupSignedInFirebase.js';
+import { setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute, tokenRoute, storedBaseUid } from './helpers/setupSignedInFirebase.js';
 import { mountAuthDom } from './helpers/authDomFixture.js';
 import { installGlobalsStore } from './helpers/globalsStore.js';
-import { authRecord } from './helpers/seedStoreRecords.js';
+import { authRecord, syncRecord } from './helpers/seedStoreRecords.js';
 
 // Stage 3a Task 2: auth lives in lithium_auth, read through the store (here the globals store
 // double's readAuth / updateAuth). A mock storage holding that record, installed with the double.
@@ -203,13 +203,13 @@ describe('_loadAuth', () => {
 
   it('the baseline account comes from the store\'s sync view, not from _loadAuth', async () => {
     const fb = loadFirebaseModule();
-    const storage = authStorage({ uid: 'account-a' }, { _fb_sync_baseline_uid: 'account-x' });
+    const storage = authStorage({ uid: 'account-a' }, { lithium_sync: syncRecord({ baseUid: 'account-x' }) });
 
     await fb._loadAuth();
     expect(fb._needsSwitchPull()).toBe(false);
     await fb._loadCloudBaseline();
 
-    expect(storage._data._fb_sync_baseline_uid).toBe('account-x');
+    expect(storedBaseUid(storage)).toBe('account-x');
     expect(fb._needsSwitchPull()).toBe(true);
   });
 });
@@ -239,7 +239,7 @@ describe('_clearAuth', () => {
     expect(mock._data.lithium_auth).toMatchObject({ signedOut: true });
     expect(mock._data.lithium_auth.sessionId).not.toBe('s1');
     expect(mock._data).not.toHaveProperty('_fb_refresh');
-    expect(mock._data.lithium_sync_transit).toMatchObject({ baselineInvalid: true });
+    expect(mock._data.lithium_sync).toMatchObject({ baseline: { kind: 'unknown' } });
     expect((await globalThis.LithiumStore.readSyncView()).view.baseline).toEqual({ kind: 'unknown' });
   });
 
@@ -1006,6 +1006,8 @@ describe('_fsSet', () => {
       clocks: fb._toFV(JSON.stringify(snap.clocks)),
       grid_columns: fb._toFV(5),
       updated_at: fb._toFV(123),
+      // Stage 3b Task 5 (D25, §8.4): an integer, so the rules' `is int` check passes (appendix A).
+      format_version: { integerValue: '1' },
     });
   });
 });

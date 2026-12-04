@@ -783,7 +783,7 @@ describe('real sign-out from the conflict dialog', () => {
     expect(fb.fbGetSyncConflict()).not.toBeNull();
     expect($('sync-conflict-overlay').classList.contains('hidden')).toBe(false);
 
-    const before = { cid: globalThis.LithiumStore.snapshot().cid, synced: storage._data.lithium_sync_transit };
+    const before = { cid: globalThis.LithiumStore.snapshot().cid, synced: storage._data.lithium_sync };
 
     // Reveal the sign-out link (account-switch variant only) and click it.
     $('sync-conflict-signout-row').classList.remove('hidden');
@@ -797,7 +797,9 @@ describe('real sign-out from the conflict dialog', () => {
     expect(globalThis.items).toEqual([{ id: 'local-only' }]);
     expect(globalThis.LithiumStore.snapshot().cid).toBe(before.cid);
     // The synced cid survives sign-out; the stored baseline goes Unknown (stage 2 Task 14, spec §17 row 10).
-    expect(storage._data.lithium_sync_transit).toEqual({ ...before.synced, baselineInvalid: true });
+    expect(storage._data.lithium_sync).toMatchObject({
+      baseline: { kind: 'unknown' }, baseUid: before.synced.baseUid, syncedCid: before.synced.syncedCid,
+    });
   });
 });
 

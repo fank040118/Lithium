@@ -68,7 +68,7 @@ function holdLandingWrite(storage) {
 
 async function editDuringLanding(fb, hold) {
   await hold.reached;
-  globalThis.items = [...globalThis.items, { id: 'edit-during-landing' }];
+  globalThis.items = [...globalThis.items, canonLink('edit-during-landing')];
   fb.scheduleSyncToCloud();
   hold.release();
 }
@@ -120,7 +120,7 @@ describe('an edit during a landing keeps its own cid (D16)', () => {
 
     await vi.advanceTimersByTimeAsync(2000);
     expect(patches).toHaveLength(1);
-    expect(patches[0].items).toEqual([canonLink('cloud'), { id: 'edit-during-landing' }]);
+    expect(patches[0].items).toEqual([canonLink('cloud'), canonLink('edit-during-landing')]);
     expect(fb._isDirty()).toBe(false);
   });
 
@@ -153,7 +153,7 @@ describe('an edit during a landing keeps its own cid (D16)', () => {
     // schedule was suppressed; the landing must re-queue the upload.
     await vi.advanceTimersByTimeAsync(2000);
     expect(patches).toHaveLength(1);
-    expect(patches[0].items).toEqual([canonLink('cloud'), { id: 'edit-during-landing' }]);
+    expect(patches[0].items).toEqual([canonLink('cloud'), canonLink('edit-during-landing')]);
   });
 
   // The cloud item is sparse on purpose: LithiumNormalize reshapes it (changed, not lossy),
@@ -172,7 +172,7 @@ describe('an edit during a landing keeps its own cid (D16)', () => {
       });
       await expect(fb.syncFromCloud({ mode: 'forced' })).resolves.toBe(true);
 
-      expect(storage._data.lithium_sync_transit.syncedCid).toBe(`synthetic:${globalThis.LithiumStore.snapshot().cid}`);
+      expect(storage._data.lithium_sync.syncedCid).toBe(`synthetic:${globalThis.LithiumStore.snapshot().cid}`);
       expect(fb._isDirty()).toBe(true);
       await vi.advanceTimersByTimeAsync(2000);
       expect(patches).toHaveLength(1);
@@ -202,7 +202,7 @@ describe('an edit during a landing keeps its own cid (D16)', () => {
       expect(patches).toHaveLength(1);
       expect(patches[0].items).toEqual([
         canonLink('cloud'),
-        { id: 'edit-during-landing' },
+        canonLink('edit-during-landing'),
       ]);
       expect(fb._isDirty()).toBe(false);
     });
@@ -243,8 +243,10 @@ describe('recovery pull (internal pull inside an upload task): an edit during it
     });
     const { storage } = await setupSignedInFirebase(fb, {
       extraRoutes: [
-        // Same content as the local state: the recovery pull lands it.
-        firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, [canonLink('local')]))),
+        // Same content as the local state, in a non-canonical (lossless) form, so the recovery
+        // pull lands it: the canonical form would be the rejected PATCH's own payload, which the
+        // stored in-flight list recognises without landing (stage 3b A3-2b item 3).
+        firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, [{ id: 'local', type: 'link', name: '' }]))),
         patchRoute,
       ],
     });
@@ -258,7 +260,7 @@ describe('recovery pull (internal pull inside an upload task): an edit during it
     // The landing did not mark the edit clean: the retry PATCH in the same
     // hold carried it.
     expect(patches).toHaveLength(1);
-    expect(patches[0].items).toEqual([canonLink('local'), { id: 'edit-during-landing' }]);
+    expect(patches[0].items).toEqual([canonLink('local'), canonLink('edit-during-landing')]);
     expect(fb._isDirty()).toBe(false);
     await vi.advanceTimersByTimeAsync(10000);
     expect(patches).toHaveLength(1);

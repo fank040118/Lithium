@@ -4,9 +4,11 @@
 // what firebase.js uses over them:
 //  - snapshot(): { fields, cid, anc, pristine: false, editTs (store.editTs) } of the globals now; the cid is their
 //    content, so a test that changes the globals makes the state dirty (cid vs syncedCid, Task 13)
-//    and, between a pull's snapshot and its landing, gets local-changed (D10). `anc` is
-//    [cid, syncedCid]: every edit descends from the synced record (the B2 non-descendant cases run
-//    against the real store);
+//    and, between a pull's snapshot and its landing, gets local-changed (D10). `anc` is the chain
+//    of the cids snapshot() has shown, newest first (stage 3b Task 3: an in-flight hit needs the
+//    upload's cidAtStart among the record's ancestors), plus the last synced cid when not among
+//    them: every edit descends from the synced record (the B2 non-descendant cases run against the
+//    real store). Content changed back to an earlier one moves that cid to the front;
 //  - replace(fields, { expectedCid, sessionId, sync, syntheticCloud, quarantine }): like the store
 //    (stage 3a Task 3, D8), sessionId is required (a non-empty string or null; anything else
 //    throws) and session-changed with nothing written when the stored lithium_auth has another
@@ -16,8 +18,14 @@
 //    nothing assigned;
 //  - readSyncView / updateSync(mutator, { sessionId }): the sync view in storage (updateSync with the
 //    same sessionId CAS as replace), through the store's own mapping
-//    (LithiumMigrate.syncViewFromRead / syncViewWrites: the v1 baseline keys, the baseline uid and
-//    lithium_sync_transit), so baseline seeds and assertions on those keys see the real shape;
+//    (LithiumMigrate.syncViewFromRead / syncViewWrites): lithium_sync, read below migration level 3
+//    from the v1 baseline keys, the baseline uid and lithium_sync_transit (stage 3b A1-1b), so
+//    baseline seeds of either shape and assertions on lithium_sync see the real shape;
+//  - readConsistent(): the store's I4 read (stage 3b A1-3) over the globals and the stored sync
+//    view, lithium_auth and statusPatch.quarantined (quarantine: store.quarantineRecord, null);
+//  - withSyncLock(body, { signal }) (stage 3b A0-5): a pass-through with a grant that never
+//    expires (`syncGrants` lists them; a test may set `invalidated` on one); an aborted signal is
+//    'aborted', `nextSyncLockResults` are returned instead of running the body, in order;
 //  - markSynced(): records the current globals as the synced record (syncedCid = cid), what a
 //    test's "clean" starting point is; setupSignedInFirebase calls it once by default;
 //  - emit(event): delivers a store event to the subscribers (subscribe);
@@ -28,6 +36,14 @@
 // The real store's replace semantics are covered by test/store.replace.test.js and the world tests
 // (test/app.commit-entries.test.js, test/characterization/*); test/firebase.sync-download.test.js
 // and test/firebase.cid-dirty.test.js run firebase.js against the real store.
+//
+// Known gaps against the real store (store-s3a-test-gaps.md; tests needing these use the real
+// store): no data lock and no sync grant (syncGrant is ignored, never lock-lost / lock-timeout);
+// no migration level check (updateSync / replace below level 3 write anyway); no recordProblem
+// check (the globals are always a usable record); no quarantine record or lossy landing (quarantine
+// is only recorded in calls.replace); no storage events (emit() delivers them by hand); readAuth()
+// has no cache (it reads the storage double directly); readConsistent().data is the globals'
+// snapshot, never null.
 
 const N = () => globalThis.LithiumNormalize;
 
@@ -55,9 +71,13 @@ async function readView() {
     view: M().syncViewFromRead(read),
     authPresent: !!auth && auth.signedOut !== true,
     authSessionId: auth ? auth.sessionId : null,
-    transit: read.lithium_sync_transit,
+    authUid: auth && auth.signedOut !== true ? auth.uid : null,
+    prevSync: read.lithium_sync,
   };
 }
+
+const PAGE_ID = 'globals-store';
+const syncWrites = (view, prevSync) => M().syncViewWrites(view, prevSync, { pageId: PAGE_ID });
 
 // The store's AuthView of a stored lithium_auth value (store-auth.js viewOf).
 function authViewOf(raw) {
@@ -72,6 +92,13 @@ function authViewOf(raw) {
 const LEGACY_AUTH_KEYS = ['_fb_refresh', '_fb_uid', '_fb_email_verified', '_fb_email'];
 
 // The store's sessionId argument rule and the sessionId of the stored lithium_auth (null when none).
+// As the store (stage 3b A2-4): a sync view write without the sync task's grant is a TypeError.
+function checkSyncGrant(name, syncGrant) {
+  if (!syncGrant || typeof syncGrant !== 'object') {
+    throw new TypeError(`LithiumStore.${name}: syncGrant (the sync task's sync lock grant) is required`);
+  }
+}
+
 function checkSessionId(name, sessionId) {
   if (!(sessionId === null || (typeof sessionId === 'string' && sessionId !== ''))) {
     throw new TypeError(`globalsStore.${name}: sessionId must be a non-empty string or null`);
@@ -84,11 +111,14 @@ async function storedSessionId() {
 }
 
 export function installGlobalsStore() {
+  // calls.updateSync: { mutator, sessionId } per call.
   const calls = { replace: [], updateSync: [], updateAuth: [] };
   const listeners = new Set();
   let statusPatch = {};
   // The last syncedCid this double read or wrote, for snapshot().anc (synchronous).
   let lastSyncedCid = null;
+  // The cids snapshot() has shown, newest first (snapshot().anc).
+  let chain = [];
   const store = {
     calls,
     status: () => ({ load: 'ok', readOnly: false, readOnlyReason: null, quarantined: false, pendingInit: null, canWrite: true, ...statusPatch }),
@@ -99,7 +129,9 @@ export function installGlobalsStore() {
     snapshot() {
       const fields = N().deepClone(globalsFields());
       const cid = cidOf(fields);
-      return { fields, cid, anc: lastSyncedCid && lastSyncedCid !== cid ? [cid, lastSyncedCid] : [cid], pristine: false, editTs: store.editTs };
+      if (chain[0] !== cid) chain = [cid, ...chain.filter((c) => c !== cid)].slice(0, 20);
+      const anc = lastSyncedCid && !chain.includes(lastSyncedCid) ? [...chain, lastSyncedCid] : [...chain];
+      return { fields, cid, anc, pristine: false, editTs: store.editTs };
     },
     subscribe(listener) {
       listeners.add(listener);
@@ -109,16 +141,18 @@ export function installGlobalsStore() {
       for (const listener of [...listeners]) listener(event);
     },
     async markSynced() {
-      const { transit } = await readView();
+      const { view, prevSync } = await readView();
       const syncedCid = cidOf(globalsFields());
-      // Only the synced cid: the baseline keys stay as the test seeded them.
-      await local().set({ lithium_sync_transit: { ...(transit || {}), schema: 1, syncedCid, baselineInvalid: !!(transit && transit.baselineInvalid) } });
+      // Only the synced cid: the baseline stays as the test seeded it.
+      await local().set(syncWrites({ ...view, syncedCid }, prevSync));
       lastSyncedCid = syncedCid;
+      if (chain[0] !== syncedCid) chain = [syncedCid, ...chain.filter((c) => c !== syncedCid)].slice(0, 20);
     },
     nextReplaceResult: null,
     // The record's editTs as snapshot() reports it (a test sets it, as a commit would stamp it).
     editTs: 0,
-    async replace(fields, { expectedCid, sessionId, sync, syntheticCloud = false, quarantine = null } = {}) {
+    async replace(fields, { expectedCid, sessionId, sync, syntheticCloud = false, quarantine = null, syncGrant } = {}) {
+      checkSyncGrant('replace', syncGrant);
       checkSessionId('replace', sessionId);
       calls.replace.push({ fields, expectedCid, sessionId, syntheticCloud, quarantine });
       if (store.nextReplaceResult) {
@@ -132,8 +166,8 @@ export function installGlobalsStore() {
       const cid = cidOf(landed);
       const syncedCid = syntheticCloud ? `synthetic:${cid}` : cid;
       try {
-        const { view, transit } = await readView();
-        await local().set({ ...M().syncViewWrites({ ...sync(view), syncedCid }, transit), lithium_data: { cid, fields: landed } });
+        const { view, prevSync } = await readView();
+        await local().set({ ...syncWrites({ ...sync(view), syncedCid }, prevSync), lithium_data: { cid, fields: landed } });
       } catch {
         return { status: 'write-failed' };
       }
@@ -150,14 +184,15 @@ export function installGlobalsStore() {
       if (engineName && typeof globalThis.getSelectedEngine === 'function') engineName.textContent = globalThis.getSelectedEngine().name;
       return { status: 'ok', cid };
     },
-    async updateSync(mutator, { sessionId } = {}) {
+    async updateSync(mutator, { sessionId, syncGrant } = {}) {
       checkSessionId('updateSync', sessionId);
-      calls.updateSync.push(mutator);
+      checkSyncGrant('updateSync', syncGrant);
+      calls.updateSync.push({ mutator, sessionId });
       if ((await storedSessionId()) !== sessionId) return { status: 'session-changed' };
       let set;
       try {
-        const { view: prev, transit } = await readView();
-        set = M().syncViewWrites(mutator(prev), transit);
+        const { view: prev, prevSync } = await readView();
+        set = syncWrites(mutator(prev), prevSync);
         await local().set(set);
       } catch {
         return { status: 'write-failed' };
@@ -171,12 +206,50 @@ export function installGlobalsStore() {
       lastSyncedCid = view.syncedCid;
       return { view, authPresent, authSessionId };
     },
+    syncGrants: [],
+    nextSyncLockResults: [],
+    async withSyncLock(body, { signal } = {}) {
+      if (store.nextSyncLockResults.length > 0) return store.nextSyncLockResults.shift();
+      if (signal && signal.aborted) return { status: 'aborted' };
+      const grant = { lock: 'sync', holderId: `sync-globals-${store.syncGrants.length + 1}`, invalidated: false, released: false };
+      grant.isValid = () => !grant.invalidated && !grant.released;
+      grant.release = () => { grant.released = true; };
+      grant.whenSettled = () => Promise.resolve();
+      store.syncGrants.push(grant);
+      try {
+        return { status: 'ok', value: await body(grant) };
+      } finally {
+        grant.release();
+      }
+    },
+    quarantineRecord: null,
+    async readConsistent() {
+      const { view: sync, authPresent, authSessionId, authUid } = await readView();
+      const data = store.snapshot();
+      return {
+        data,
+        sync,
+        quarantine: store.quarantineRecord,
+        auth: { state: authPresent ? 'signed-in' : 'signed-out', uid: authUid, sessionId: authSessionId },
+        authPresent,
+        authSessionId,
+        quarantined: store.status().quarantined === true,
+        // As the real store (D7): pristine data is clean too (the double's snapshot is never pristine).
+        clean: data.pristine === true || (sync.syncedCid !== null && data.cid === sync.syncedCid),
+        descends: sync.syncedCid !== null && data.anc.includes(sync.syncedCid),
+        baselineValid: authPresent && sync.baseUid === authUid && sync.baseline.kind !== 'unknown',
+        sessionOk: (sessionId) => sessionId === authSessionId,
+      };
+    },
     // The auth record (stage 3a Task 2): readAuth() is the stored lithium_auth as the store's view
     // (the double has no cache: it reads the storage double's data directly). updateAuth follows the
     // store's rules that firebase.js relies on: CAS on the sessionId (session-changed, nothing
-    // written), a sign-out or a uid change flags the baseline Unknown in the same set, a sign-out
-    // then removes the legacy auth keys. `nextAuthResults`: results the next calls return instead of
-    // writing, in order (a test of firebase.js's mapping of every non-ok status).
+    // written), equal content apart from seq / writer is 'unchanged' (nothing written), a sign-out
+    // or a uid change flags the baseline Unknown in the same set (a sign-out also clears pending,
+    // hold and inflight; stage 3b A1-4) unless the stored lithium_data has a newer schema (frozen
+    // data: the auth record only), a sign-out then removes the legacy auth keys. `nextAuthResults`:
+    // results the next calls return instead of writing, in order (a test of firebase.js's mapping
+    // of every non-ok status).
     readAuth() {
       return authViewOf(globalThis.chrome?._data?.lithium_auth);
     },
@@ -184,15 +257,20 @@ export function installGlobalsStore() {
     async updateAuth(next, { expectSessionId, newSession } = {}) {
       calls.updateAuth.push({ next, expectSessionId, newSession });
       if (store.nextAuthResults.length > 0) return store.nextAuthResults.shift();
-      const read = (await local().get(['lithium_auth', ...M().SYNC_VIEW_KEYS])) || {};
+      const read = (await local().get(['lithium_auth', 'lithium_data', ...M().SYNC_VIEW_KEYS])) || {};
       const prev = R().usableAuthRecord(read.lithium_auth);
       const current = prev ? prev.sessionId : null;
       if (current !== expectSessionId) return { status: 'session-changed', sessionId: current };
-      const record = R().nextAuthRecord(prev, next, { newSession, pageId: 'globals-store' });
+      const record = R().nextAuthRecord(prev, next, { newSession, pageId: PAGE_ID });
+      const strip = ({ seq, writer, ...rest }) => N().canonicalJson(rest);
+      if (prev && strip(prev) === strip(record)) return { status: 'unchanged', sessionId: current };
       const set = { lithium_auth: record };
       const signedOut = next.signedOut === true;
-      if (signedOut || !prev || prev.signedOut === true || prev.uid !== record.uid) {
-        Object.assign(set, M().syncViewWrites({ ...M().syncViewFromRead(read), baseline: { kind: 'unknown' } }, read.lithium_sync_transit));
+      const data = read.lithium_data;
+      const frozen = !!data && Number.isSafeInteger(data.schema) && data.schema > R().SCHEMA;
+      if ((signedOut || !prev || prev.signedOut === true || prev.uid !== record.uid) && !frozen) {
+        const cleared = signedOut ? { pending: null, hold: null, inflight: null } : {};
+        Object.assign(set, syncWrites({ ...M().syncViewFromRead(read), baseline: { kind: 'unknown' }, ...cleared }, read.lithium_sync));
       }
       try {
         await local().set(set);

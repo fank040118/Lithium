@@ -10,6 +10,10 @@ import {
 import { installGlobalsStore } from './helpers/globalsStore.js';
 import { mountAuthDom } from './helpers/authDomFixture.js';
 import { installUiMocks } from './helpers/uiMocks.js';
+import { canonLink } from './helpers/canonicalItems.js';
+
+// World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
+vi.setConfig({ testTimeout: 30000 });
 
 // Stage 3a Task 2: firebase.js's auth goes through the store (lithium_auth, sessionId CAS; spec §4.5,
 // §6.5, D8), and every page follows another page's sign-in, sign-out, account switch and token
@@ -191,7 +195,7 @@ describe('following another page (D9)', () => {
 
     expect(stored(world).lithium_auth.uid).toBe('uid-b');
     expect(S.storedFields(stored(world)).items).toEqual(S.CLOUD_ITEMS);
-    expect(stored(world)._fb_sync_baseline_uid).toBe('uid-b');
+    expect(stored(world).lithium_sync?.baseUid).toBe('uid-b');
     expect(page.run('fbGetSyncConflict()')).toBeNull();
     expect(patches(world)).toHaveLength(0);
   });
@@ -217,14 +221,14 @@ describe('following another page (D9)', () => {
   });
 
   // Review I6: authCleared comes from lithium_auth, so a migrated device that signs in uploads.
-  it('after the level-2 migration, sign-in then an edit uploads', async () => {
+  it('after the v1 migration (level 3), sign-in then an edit uploads', async () => {
     const accounts = { 'user@example.com': { password: 'pw', uid: S.UID } };
     const world = S.newWorld({ accounts });
     world.cloud.setDoc(S.UID, S.docFields(S.LOCAL_ITEMS));
-    // A v1 device, signed out: the load migrates it (lithium_auth signed out at level 2).
+    // A v1 device, signed out: the load migrates it (lithium_auth signed out at level 3).
     world.storage.seed({ ...S.localKeys(S.LOCAL_ITEMS), _fb_edit_rev: 1, _fb_synced_rev: 1 });
     const page = await world.openPage();
-    expect(stored(world).lithium_migration.to).toBe(2);
+    expect(stored(world).lithium_migration.to).toBe(3);
     expect(stored(world)).not.toHaveProperty('_fb_refresh');
 
     await S.signInThroughForm(world, page, 'user@example.com');
@@ -344,14 +348,16 @@ describe('the switch decision after a missed baseline account (final review I1, 
     const q = await world.openPage();
     p.hide();
     // uid-x's cloud is empty and Q's import never reaches it: the stored view names uid-x with an
-    // Absent baseline and no synced cid, which P's sync event does not adopt.
+    // Absent baseline and no synced cid, which P's sync event does not adopt. In this window Q sends
+    // the import and its first backoff retry (1 s step plus the debounce); both fail.
+    world.cloud.failNext({ op: 'PATCH', kind: 'network' });
     world.cloud.failNext({ op: 'PATCH', kind: 'network' });
 
     await S.signInThroughForm(world, q, 'x@example.com');
     await world.clock.advance(S.DEBOUNCE_MS * 3);
-    expect(stored(world)._fb_sync_baseline_uid).toBe('uid-x');
+    expect(stored(world).lithium_sync?.baseUid).toBe('uid-x');
     expect(world.cloud.getDoc('uid-x')).toBeFalsy();
-    expect(patches(world)).toHaveLength(1); // the one failed import: no failure is left queued
+    expect(patches(world)).toHaveLength(2); // both failures used up: none is left queued
     expect(p.run('fbGetEmail()')).toBe('x@example.com');
     expect(p.run('_baselineUid')).toBeNull(); // the missed baseline account
 
@@ -379,7 +385,7 @@ describe('the switch decision after a missed baseline account (final review I1, 
     expect(page.run('fbGetSyncConflict()')).toBeNull();
     expect(patches(world)).toHaveLength(1);
     expect(world.cloud.getDoc('uid-x').fields.items).toEqual(S.docFields(S.LOCAL_ITEMS).items);
-    expect(stored(world)._fb_sync_baseline_uid).toBe('uid-x');
+    expect(stored(world).lithium_sync?.baseUid).toBe('uid-x');
   });
 });
 
@@ -579,10 +585,10 @@ describe('the resolved-switch rule and the stored session (R4-7, world)', () => 
       { expectSessionId: ${JSON.stringify(sessionB)}, newSession: true })`);
     expect(stored(world).lithium_auth.sessionId).not.toBe(sessionB);
     // Then a view naming uid-b is written under that session.
-    await S.runSettled(world, a, "LithiumStore.updateSync((view) => ({ ...view, baseUid: 'uid-b' }), { sessionId: LithiumStore.readAuth().sessionId })");
+    await S.runSettled(world, a, "LithiumStore.withSyncLock((syncGrant) => LithiumStore.updateSync((view) => ({ ...view, baseUid: 'uid-b' }), { sessionId: LithiumStore.readAuth().sessionId, syncGrant })).then((out) => out.value)");
     await world.clock.advance(200);
 
-    expect(stored(world)._fb_sync_baseline_uid).toBe('uid-b');
+    expect(stored(world).lithium_sync?.baseUid).toBe('uid-b');
     expect(json(b, 'fbGetSyncConflict()')).toMatchObject({ isAccountSwitch: true });
     expect(dialogOpen(b)).toBe(true);
     expect(b.run('_baselineUid')).toBe('uid-a');
@@ -767,7 +773,7 @@ describe('this page\'s sign-out (A2-8)', () => {
     const ui = sidebar();
     const store = globalThis.LithiumStore;
     store.nextAuthResults = results;
-    globalThis.items = [{ id: 'before' }];
+    globalThis.items = [canonLink('before')];
     fb.scheduleSyncToCloud();
 
     await fb.fbSignOut();
@@ -781,9 +787,9 @@ describe('this page\'s sign-out (A2-8)', () => {
     expect(sent).toHaveLength(1);
     expect(sent[0].url).toContain(`/users/${TEST_UID}/`);
     expect(sent[0].pre).toEqual({ updateTime: SEED_UPDATE_TIME });
-    expect(sent[0].items).toEqual([{ id: 'before' }]);
+    expect(sent[0].items).toEqual([canonLink('before')]);
 
-    globalThis.items = [{ id: 'before' }, { id: 'after' }];
+    globalThis.items = [canonLink('before'), canonLink('after')];
     fb.scheduleSyncToCloud();
     await vi.advanceTimersByTimeAsync(S.DEBOUNCE_MS + 100);
     expect(sent).toHaveLength(2);

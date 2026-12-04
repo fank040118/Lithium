@@ -9,7 +9,7 @@ const read = (name) => readFileSync(path.join(ROOT, name), 'utf8');
 // Same order as newtab.html (stage 2 Global Constraints).
 export const STORE_SCRIPTS = Object.freeze([
   'i18n.js', 'i18n.zh.js', 'i18n.en.js', 'lock-params.js', 'store-normalize.js', 'store-records.js',
-  'store-lock-client.js', 'store-migrate.js', 'store-load.js', 'store-events.js', 'store-writers.js', 'store-auth.js', 'store.js',
+  'store-lock-client.js', 'store-migrate.js', 'store-load.js', 'store-events.js', 'store-writers.js', 'store-sync.js', 'store-cloud-writes.js', 'store-auth.js', 'store.js',
 ]);
 
 // Loads the real classic scripts the store needs into the current global
@@ -38,6 +38,8 @@ export function unloadStoreModule() {
   delete globalThis.LithiumStoreLoad;
   delete globalThis.LithiumStoreEvents;
   delete globalThis.LithiumStoreWriters;
+  delete globalThis.LithiumStoreSync;
+  delete globalThis.LithiumStoreCloudWrites;
   delete globalThis.LithiumStoreAuth;
   delete globalThis.LITHIUM_LOCK_PARAMS;
   delete globalThis.validateLockParams;

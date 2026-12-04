@@ -2,7 +2,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { createRoutedFetch, jsonResponse } from './helpers/mockFetch.js';
-import { TEST_UID, setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute, setBaseline, markSynced } from './helpers/setupSignedInFirebase.js';
+import { TEST_UID, setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute, setBaseline, markSynced, storedBaselineRaw, patchStoredSync, storedBaseUid } from './helpers/setupSignedInFirebase.js';
 import { canonLink } from './helpers/canonicalItems.js';
 import { bootRealStore } from './helpers/firebaseRealStore.js';
 import { installGlobalsStore } from './helpers/globalsStore.js';
@@ -308,12 +308,12 @@ describe('syncFromCloud', () => {
 
     await fb.syncFromCloud({ mode: 'forced' });
 
-    expect(storage._data._fb_sync_baseline_uid).toBe(uid);
+    expect(storedBaseUid(storage)).toBe(uid);
     // The sync view written with the landing, in the same set (D10).
-    expect(storage._data._fb_cloud_update_time).toBe('2024-06-02T00:00:00.000000000Z');
+    expect(storedBaselineRaw(storage)).toBe('2024-06-02T00:00:00.000000000Z');
     // The cloud item is reshaped by normalize, so the landed record is a dirty descendant of the
     // cloud version (syntheticCloud): its syncedCid is the record's synthetic parent.
-    expect(storage._data.lithium_data.anc).toContain(storage._data.lithium_sync_transit.syncedCid);
+    expect(storage._data.lithium_data.anc).toContain(storage._data.lithium_sync.syncedCid);
   });
 
   // §9 stage 1 / D11 (stage 1 Task 5): a read-only page never pulls, so a landing has no
@@ -433,7 +433,7 @@ describe('_pullAfterSignIn', () => {
       ],
     });
     // 持久化基线仍指向上一次成功同步的账号 → 切号未解决
-    storage._data._fb_sync_baseline_uid = 'account-a';
+    patchStoredSync(storage, { baseUid: 'account-a' });
     await fb._loadCloudBaseline();
     // 场景：残留的云端基线恰与新账号云文档同一版本（若走快路径会被跳过），但本地干净
     await setBaseline(fb, '2024-06-02T00:00:00.000000Z');
@@ -444,7 +444,7 @@ describe('_pullAfterSignIn', () => {
 
     // 本地干净 → 无冲突：云端快照静默落地，取代本地残留；不弹 hook、不 PATCH。
     expect(globalThis.items).toEqual(cloudItems);
-    expect(storage._data._fb_sync_baseline_uid).toBe(uid);
+    expect(storedBaseUid(storage)).toBe(uid);
     expect(conflictHook).not.toHaveBeenCalled();
     expect(fb.fbGetSyncConflict()).toBeNull();
     expect(patchCalls).toBe(0);
@@ -525,7 +525,7 @@ describe('_pullAfterSignIn', () => {
       // resolve tail：选「用云端」落地 B 快照、baseline 跟进到 B、零 PATCH 进 B
       await fb.fbResolveSyncConflict('cloud');
       expect(globalThis.items).toEqual([canonLink('B-cloud-data')]);
-      expect(storage._data._fb_sync_baseline_uid).toBe('account-b');
+      expect(storedBaseUid(storage)).toBe('account-b');
       expect(fb.fbGetSyncConflict()).toBeNull();
       expect(patches).toEqual([]);
     } finally {
@@ -551,9 +551,10 @@ describe('_pullAfterSignIn', () => {
       globalThis.items = leftoverItems;
       await markSynced(fb);
 
-      await fb._pullAfterSignIn();
+      // A startup pull (a sign-in would have left the baseline Unknown, stage 3b A4-4 item 3b).
+      await fb._pullAfterSignIn({ trigger: 'startup' });
 
-      expect(storage._data._fb_sync_baseline_uid).toBe(TEST_UID);
+      expect(storedBaseUid(storage)).toBe(TEST_UID);
       expect(globalThis.items).toBe(leftoverItems);
       expect(vi.getTimerCount()).toBe(0);
     } finally {
@@ -565,7 +566,9 @@ describe('_pullAfterSignIn', () => {
     vi.useFakeTimers();
     try {
       const fb = loadFirebaseModule();
+      // The Unknown baseline a sign-in writes (stage 3b A4-4 item 3b): the pull GETs.
       await setupSignedInFirebase(fb, {
+        baseline: null,
         extraRoutes: [firestoreGetRoute(async () => jsonResponse(404, {}))],
       });
       globalThis.items = [{ id: 'local' }];
@@ -599,7 +602,9 @@ describe('_pullAfterSignIn', () => {
       await fb._pullAfterSignIn({ force: true });        // 切换后的强制拉取，GET 抛网络错误
 
       // fail-safe：拉取失败不代表“云端无数据”，不得把本地脏数据 PATCH 到新账号文档
-      expect(vi.getTimerCount()).toBe(0);
+      // (stage 3b A4-4 item 4: the only timer is the pull's own backoff retry)
+      expect(fb._getSyncDebugState().firstPullRetryArmed).toBe(true);
+      expect(vi.getTimerCount()).toBe(1);
       await vi.advanceTimersByTimeAsync(2000);
       expect(patchCalls).toBe(0);
     } finally {
@@ -631,7 +636,7 @@ describe('_pullAfterSignIn', () => {
         ],
       });
       // 持久化基线仍指向上一账号 → 切号未解决
-      storage._data._fb_sync_baseline_uid = 'account-a';
+      patchStoredSync(storage, { baseUid: 'account-a' });
       await fb._loadCloudBaseline();
 
       globalThis.items = [{ id: 'leftover-from-account-a' }];
@@ -641,13 +646,15 @@ describe('_pullAfterSignIn', () => {
       await fb._pullAfterSignIn();            // 基线≠uid → 内部强制拉取，GET 抛错
 
       // fail-safe：拉取失败不代表“云端无数据”，不得把本地脏数据 PATCH 到新账号文档
-      expect(vi.getTimerCount()).toBe(0);
+      // (stage 3b A4-4 item 4: the only timer is the pull's own backoff retry)
+      expect(fb._getSyncDebugState().firstPullRetryArmed).toBe(true);
+      expect(vi.getTimerCount()).toBe(1);
 
       // 拉取失败后的本地编辑：自动上传必须因切号未解决而跳过
       fb.scheduleSyncToCloud();
       await vi.advanceTimersByTimeAsync(2000);
       expect(patchCalls).toBe(0);
-      expect(vi.getTimerCount()).toBe(0);
+      expect(vi.getTimerCount()).toBe(1); // the retry, re-armed by its own failed GET
 
       // 网络恢复后再次拉取：本地脏 + 云端不同 → 冲突未决，不得落地也不得 PATCH
       getFails = false;
@@ -664,7 +671,7 @@ describe('_pullAfterSignIn', () => {
       // resolve tail：选「用云端」落地 B 快照、切号解决、零 PATCH 进 B
       await fb.fbResolveSyncConflict('cloud');
       expect(globalThis.items).toEqual(cloudItems);
-      expect(storage._data._fb_sync_baseline_uid).toBe(TEST_UID);
+      expect(storedBaseUid(storage)).toBe(TEST_UID);
       expect(fb._needsSwitchPull()).toBe(false);
       expect(fb.fbGetSyncConflict()).toBeNull();
       expect(patchCalls).toBe(0);

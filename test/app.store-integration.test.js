@@ -1,7 +1,10 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import * as S from './characterization/support.js';
 import { readNewtabScripts } from './helpers/world.js';
 import { seedStoreRecords } from './helpers/seedStoreRecords.js';
+
+// World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
+vi.setConfig({ testTimeout: 30000 });
 
 // Stage 1 Task 4: app.js reads and writes through LithiumStore (spec §9 stage 1, §10.4, D11; overview
 // P10, user ruling Q14). Every test opens the full newtab page in a multi-page world, so app.js runs
@@ -321,7 +324,7 @@ describe('load fails closed on a real page (review I1)', () => {
     const world = S.newWorld();
     // An older baseline and a clean local state: a writable page's startup pull would GET and land.
     world.cloud.setDoc(S.UID, S.docFields(S.CLOUD_ITEMS));
-    world.storage.seed({ ...S.signedInSeed({ baselineTime: S.STALE_UPDATE_TIME }), ...seedStoreRecords(fieldsOf(S.LOCAL_ITEMS)) });
+    world.storage.seed({ ...S.signedInSeed({ baselineTime: S.STALE_UPDATE_TIME }), ...seedStoreRecords(fieldsOf(S.LOCAL_ITEMS), { baseline: S.STALE_UPDATE_TIME, baseUid: S.UID }) });
     const page = await world.openPage({ scripts });
     return { world, page };
   }

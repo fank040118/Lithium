@@ -4,7 +4,7 @@ import { canonLink } from './helpers/canonicalItems.js';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { createRoutedFetch, jsonResponse } from './helpers/mockFetch.js';
 import { installGlobalsStore } from './helpers/globalsStore.js';
-import { TEST_UID, setupSignedInFirebase, firestoreGetRoute, markSynced } from './helpers/setupSignedInFirebase.js';
+import { TEST_UID, setupSignedInFirebase, firestoreGetRoute, markSynced, storedBaseUid } from './helpers/setupSignedInFirebase.js';
 import { authRecord } from './helpers/seedStoreRecords.js';
 
 // Re-derived locally: setupSignedInFirebase.js keeps this as a private const,
@@ -187,7 +187,7 @@ describe('fbSignOut', () => {
     expect(removeSpy).toHaveBeenCalledTimes(1);
     expect(removeSpy.mock.calls[0][0]).toEqual(['_fb_refresh', '_fb_uid', '_fb_email_verified', '_fb_email']);
     // The baseline goes Unknown in the same write (spec §17 row 10).
-    expect(storage._data.lithium_sync_transit).toMatchObject({ baselineInvalid: true });
+    expect(storage._data.lithium_sync).toMatchObject({ baseline: { kind: 'unknown' } });
   });
 
   it('cancels a pending sync timer on sign out', async () => {
@@ -223,7 +223,7 @@ describe('fbSignOut', () => {
 
     await fb.fbSignOut();
 
-    expect(storage._data._fb_sync_baseline_uid).toBe('user-uid');
+    expect(storedBaseUid(storage)).toBe('user-uid');
   });
 
   it('resets the in-memory cloud baseline on sign out so a later pull is not skipped', async () => {

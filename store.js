@@ -15,15 +15,16 @@
 //
 // Parts (Task 11c, ruling R-T8a): store-load.js (the v2 load and pending
 // initialization), store-events.js (the storage listener, D17 hold, refresh),
-// store-writers.js (the write frame, commit / rebuild / replace /
-// updateSync) and store-auth.js (the auth record: readAuth, updateAuth; stage
-// 3a Task 1). This file keeps the storage area, the state, the quarantine
+// store-writers.js (the write frame, commit / rebuild), store-sync.js (the
+// sync record: updateSync, readSyncView, readConsistent), store-cloud-writes.js (replace,
+// resetToDefaults) and store-auth.js (the auth record: readAuth, updateAuth).
+// This file keeps the storage area, the state, the quarantine
 // API, prefs and the public API, and assembles the parts over one shared
 // context (see "context" below).
 //
 // Classic script, mounted as globalThis.LithiumStore (frozen) so loaders that
 // use indirect eval see it. Loads after store-normalize.js, store-records.js,
-// store-lock-client.js, store-migrate.js and the four parts, before firebase.js.
+// store-lock-client.js, store-migrate.js and the six parts, before firebase.js.
 (function () {
   'use strict';
 
@@ -201,7 +202,7 @@
   //   flip to 'ok' after the first commit, only a new load() changes it.
   // readOnlyReason: null | 'read-failed' | 'page-failed' | 'lock-unavailable' | 'unsupported-schema'
   //   ('page-failed' with load 'read-failed', see failClosed; spec §17 row 28).
-  // pendingInit: null | 'fresh' | 'migration' | 'lossy' | 'shell' | 'auth' — set while the load's
+  // pendingInit: null | 'fresh' | 'migration' | 'lossy' | 'shell' | 'complete' — set while the load's
   //   initialization waits for the data lock (lock-timeout); not read-only (review B1, D26).
   // canWrite: derived, !readOnly && load is fresh / ok / initializing.
   function status() {
@@ -259,7 +260,45 @@
       consent,
       at: Number.isFinite(src.at) ? src.at : 0,
       cloudBackupKeys,
+      // When the consented cloud content was re-landed or uploaded; only on a
+      // record that has it.
+      ...(Number.isFinite(src.cloudRelandAt) ? { cloudRelandAt: src.cloudRelandAt } : {}),
     });
+  }
+
+  // The quarantine record a sync write marked as re-landed, or
+  // null when the stored one is not a consented cloud record without the mark (then only the sync
+  // view / record is written, no error). `raw`: the lithium_quarantine value read in the lock.
+  function cloudRelandMark(raw) {
+    const record = parseQuarantine(raw);
+    if (!record || record.origin !== 'cloud' || record.consent === null || record.cloudRelandAt !== undefined) return null;
+    return { ...record, cloudRelandAt: Date.now() };
+  }
+
+  // The mark written: this page's view of the record, without an event (nothing on display
+  // changed).
+  function adoptCloudRelandMark(next) {
+    if (!state.readOnly) adoptQuarantine(parseQuarantine(next));
+  }
+
+  // A quarantine record this page writes (the re-land mark) is registered as its own
+  // before the `set` is issued (its storage event may arrive first); the event that brings it is
+  // then taken in silently (takeOwnQuarantineWrite), never reported as another page's. revoke()
+  // when the write is not known to have landed, so a late landing is followed like another page's.
+  const ownQuarantineKeys = new Set();
+  const quarantineKey = (raw) => LithiumNormalize.canonicalJson(parseQuarantine(raw));
+
+  function noteOwnQuarantineWrite(record) {
+    const key = quarantineKey(record);
+    ownQuarantineKeys.add(key);
+    return { revoke: () => ownQuarantineKeys.delete(key) };
+  }
+
+  // True (and the registration spent) when `raw`, a lithium_quarantine storage event value, is one
+  // of this page's own registered writes.
+  function takeOwnQuarantineWrite(raw) {
+    if (ownQuarantineKeys.size === 0) return false;
+    return ownQuarantineKeys.delete(quarantineKey(raw));
   }
 
   // Backup keys are timestamped; never reuse one within this page.
@@ -268,11 +307,10 @@
     return lastBackupMs;
   }
 
-  // SHA-256 hex of the canonical JSON of a backup's raw content (P11).
-  async function rawHashOf(raw) {
-    const bytes = new TextEncoder().encode(LithiumNormalize.canonicalJson(raw));
-    const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
-    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+  // SHA-256 hex of the canonical JSON of a backup's raw content (P11; the digest firebase.js's
+  // payloadHash shares).
+  function rawHashOf(raw) {
+    return LithiumNormalize.sha256Canonical(raw);
   }
 
   function adoptQuarantine(record) {
@@ -402,6 +440,32 @@
 
   function acquireDataLock() {
     return getLockClient().acquire('data', { holderId: LithiumRecords.newId() });
+  }
+
+  // The sync lock for one sync task (spec §4.4; the restricted form of §4.3
+  // withLock: the data lock stays inside the store's write frame, D15). `body(syncGrant)` runs while
+  // the grant is held, with a fresh holderId 'sync-' + id; the grant is given back once the body
+  // ended (returned or threw) and every write issued under it has settled. `signal` aborts the
+  // wait only, never a grant already held. Resolves { status: 'ok', value } (the body's value) |
+  // { status: 'lock-timeout' | 'lock-unavailable' | 'aborted' } (the body did not run); a throwing
+  // body rethrows after the release.
+  async function withSyncLock(body, { signal } = {}) {
+    if (typeof body !== 'function') throw new TypeError('LithiumStore.withSyncLock: body must be a function');
+    let grant;
+    try {
+      grant = await getLockClient().acquire('sync', { holderId: 'sync-' + LithiumRecords.newId(), ...(signal ? { signal } : {}) });
+    } catch (err) {
+      if (!isLockError(err)) throw err;
+      if (err.code === 'lock-timeout') return { status: 'lock-timeout' };
+      if (err.code === 'aborted' && signal && signal.aborted) return { status: 'aborted' };
+      return { status: 'lock-unavailable' }; // unavailable, or a disposed client
+    }
+    try {
+      return { status: 'ok', value: await body(grant) };
+    } finally {
+      await grant.whenSettled();
+      grant.release();
+    }
   }
 
   function isLockError(err, code) {
@@ -558,18 +622,25 @@
     getLockClient, acquireDataLock, isLockError, recordOptions, lockState,
     status, emitAll, ownCids, forkedCids, deepFreeze, isPlainObject, freezeSnapshot, setRecord, adoptRecord, recordProblem, generations,
     parseQuarantine, adoptQuarantine, adoptQuarantineRead, allocBackupKeyLocked, nextBackupStamp,
+    cloudRelandMark, adoptCloudRelandMark, noteOwnQuarantineWrite, takeOwnQuarantineWrite,
     load: null, // store-load.js
     events: null, // store-events.js
     writers: null, // store-writers.js
+    sync: null, // store-sync.js
+    cloudWrites: null, // store-cloud-writes.js
     auth: null, // store-auth.js
   };
   const storeLoad = LithiumStoreLoad.create(ctx);
   const storeEvents = LithiumStoreEvents.create(ctx);
   const storeWriters = LithiumStoreWriters.create(ctx);
+  const storeSync = LithiumStoreSync.create(ctx);
+  const storeCloudWrites = LithiumStoreCloudWrites.create(ctx);
   const storeAuth = LithiumStoreAuth.create(ctx);
   ctx.load = storeLoad;
   ctx.events = storeEvents;
   ctx.writers = storeWriters;
+  ctx.sync = storeSync;
+  ctx.cloudWrites = storeCloudWrites;
   ctx.auth = storeAuth;
 
   globalThis.LithiumStore = Object.freeze({
@@ -580,10 +651,12 @@
     snapshot,
     commit: storeWriters.commit,
     rebuild: storeWriters.rebuild,
-    replace: storeWriters.replace,
-    updateSync: storeWriters.updateSync,
-    resetToDefaults: storeWriters.resetToDefaults,
-    readSyncView: storeWriters.readSyncView,
+    replace: storeCloudWrites.replace,
+    updateSync: storeSync.updateSync,
+    resetToDefaults: storeCloudWrites.resetToDefaults,
+    readSyncView: storeSync.readSyncView,
+    readConsistent: storeSync.readConsistent,
+    withSyncLock,
     readAuth: storeAuth.readAuth,
     updateAuth: storeAuth.updateAuth,
     isOwnCid,

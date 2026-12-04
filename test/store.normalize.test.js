@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
@@ -52,7 +53,7 @@ describe('module surface', () => {
       'MIN_MAIN_GRID_COLUMNS', 'MAX_MAIN_GRID_COLUMNS', 'DEFAULT_MAIN_GRID_COLUMNS',
       'getDefaultData', 'getCityKeyForTz', 'migrateClocks', 'clampMainGridColumns', 'getItemSize',
       'normalizeFolderChildItemSizes', 'generateId', 'deepClone', 'normalize', 'canonicalJson',
-      'isPristineContent',
+      'sha256Hex', 'sha256Canonical', 'isPristineContent',
     ]) {
       expect(N[name], name).toBeDefined();
     }
@@ -79,6 +80,39 @@ describe('module surface', () => {
     expect(N.canonicalJson({ b: 1, a: { d: 2, c: [{ z: 1, y: 2 }, 3] } }))
       .toBe('{"a":{"c":[{"y":2,"z":1},3],"d":2},"b":1}');
     expect(N.canonicalJson({ a: 1, b: 2 })).toBe(N.canonicalJson({ b: 2, a: 1 }));
+  });
+
+  // Stage 3b A3-3: the one digest of a backup's rawHash and an upload's payloadHash; synchronous, so
+  // the upload's I4 block hashes its payload without an await (A3-2).
+  it('sha256Canonical is the SHA-256 hex of the UTF-8 canonicalJson, synchronously', () => {
+    const ref = (v) => createHash('sha256').update(N.canonicalJson(v), 'utf8').digest('hex');
+    // Lengths around the 55 / 56 / 64-byte padding boundaries, non-ASCII, and a payload-sized value.
+    for (const v of [null, {}, 'x'.repeat(53), 'x'.repeat(54), 'x'.repeat(62), { b: ['中文', 'é'], a: 1 }, 'é'.repeat(50000)]) {
+      expect(N.sha256Canonical(v)).toBe(ref(v));
+    }
+    expect(N.sha256Canonical({ a: 1, b: 2 })).toBe(N.sha256Canonical({ b: 2, a: 1 }));
+    // A fixed vector: canonicalJson({}) is "{}".
+    expect(N.sha256Canonical({})).toBe('44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a');
+  });
+
+  // Review m6: known-answer vectors, independent of node (FIPS 180-2 appendix B; NIST CAVS).
+  it('sha256Hex matches the published SHA-256 known-answer vectors', () => {
+    const utf8 = (s) => new TextEncoder().encode(s);
+    const vectors = [
+      ['', 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'],
+      ['abc', 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'],
+      ['abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq', '248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1'],
+      ['abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu',
+        'cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1'],
+      ['a'.repeat(1000000), 'cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0'],
+    ];
+    for (const [input, digest] of vectors) expect(N.sha256Hex(utf8(input)), `${input.length} bytes`).toBe(digest);
+  });
+
+  it('sha256Canonical hashes multi-byte UTF-8, surrogate pairs included', () => {
+    // Digests of the canonical JSON bytes ("\"é中😀\"", "{\"k\":\"𝄞\"}"), computed with coreutils sha256sum.
+    expect(N.sha256Canonical('é中😀')).toBe('53a6f80d1698e3fd26110153d41dfab9d190ad14be744e2d10eaec25ded28f06');
+    expect(N.sha256Canonical({ k: '𝄞' })).toBe('decda82ae588bfdb43a007098b71db644ffb413392f2d67eae5f8b98831d4731');
   });
 
   it('generateId returns distinct non-empty strings', () => {

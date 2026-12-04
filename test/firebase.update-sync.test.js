@@ -6,21 +6,21 @@ import {
   firestoreGetRoute,
   firestorePatchRoute,
   SEED_UPDATE_TIME,
-  SEED_UPDATE_MS,
   TEST_UID,
+  patchStoredSync,
+  storedBaseUid,
 } from './helpers/setupSignedInFirebase.js';
 import { authRecord } from './helpers/seedStoreRecords.js';
+import { granted } from './helpers/syncLockWrites.js';
 
 // Stage 2 Task 14: firebase.js writes the baseline and the sync metadata ONLY through
 // LithiumStore.updateSync and reads them ONLY through LithiumStore.readSyncView (the store owns the
 // keys: the two v1 baseline keys, the baseline uid and lithium_sync_transit, ruling F9).
 
-const RAW_KEY = '_fb_cloud_update_time';
-const MS_KEY = '_fb_cloud_sync_ts';
 const UID_KEY = '_fb_sync_baseline_uid';
-const SYNC_KEYS = [RAW_KEY, MS_KEY, UID_KEY, 'lithium_sync_transit'];
+// Stage 3b: lithium_sync replaces the v1 baseline keys, the baseline uid and the transit record.
+const SYNC_KEYS = ['lithium_sync', '_fb_cloud_update_time', '_fb_cloud_sync_ts', UID_KEY, 'lithium_sync_transit'];
 const OTHER_TS = '2024-05-01T00:00:00.000000Z';
-const OTHER_MS = Date.parse('2024-05-01T00:00:00Z');
 const PATCH_TS = '2024-06-03T00:00:00.000000Z';
 
 const touchesSyncKeys = (obj) => SYNC_KEYS.some((k) => k in obj);
@@ -55,13 +55,13 @@ describe('adoption through updateSync', () => {
     expect(await fb.syncToCloud({ force: true })).toMatchObject({ ok: true, skipped: false });
 
     expect(log).toEqual(['PATCH']);
-    expect(globalThis.LithiumStore.calls.updateSync.length - updates).toBe(1);
+    // Stage 3b A2-8: the write before the PATCH (under the task's sync grant), then the adoption.
+    expect(globalThis.LithiumStore.calls.updateSync.length - updates).toBe(2);
     const syncSets = setSpy.mock.calls.map(([v]) => v).filter(touchesSyncKeys);
-    expect(syncSets).toHaveLength(1);
-    expect(syncSets[0]).toMatchObject({
-      [RAW_KEY]: PATCH_TS,
-      [UID_KEY]: TEST_UID,
-      lithium_sync_transit: { syncedCid: globalThis.LithiumStore.snapshot().cid, baselineInvalid: false },
+    expect(syncSets).toHaveLength(2);
+    expect(Object.keys(syncSets[1])).toEqual(['lithium_sync']);
+    expect(syncSets[1].lithium_sync).toMatchObject({
+      baseline: { kind: 'known', raw: PATCH_TS }, baseUid: TEST_UID, syncedCid: globalThis.LithiumStore.snapshot().cid,
     });
   });
 
@@ -73,9 +73,10 @@ describe('adoption through updateSync', () => {
     const { storage } = await setupSignedInFirebase(fb);
     const store = globalThis.LithiumStore;
     const sessionId = store.readAuth().sessionId;
-    const ctx = { alive: () => true, sessionId };
+    // The double does not check the grant beyond its presence (stage 3b A2-4).
+    const ctx = { alive: () => true, sessionId, syncGrant: Object.freeze({ lock: 'sync' }) };
     // _adoptCloudVersion is not in the loader's export list: called as the classic-script global.
-    const transit = () => storage._data.lithium_sync_transit;
+    const transit = () => storage._data.lithium_sync;
     expect(transit().syncedCid).toEqual(expect.any(String));
     const synced = transit().syncedCid;
 
@@ -84,13 +85,13 @@ describe('adoption through updateSync', () => {
     expect(transit().syncedCid).toBe(synced);
 
     for (const before of ['other-uid', null]) {
-      await store.updateSync((view) => ({ ...view, baseUid: before, syncedCid: synced }), { sessionId });
+      await granted(store).updateSync((view) => ({ ...view, baseUid: before, syncedCid: synced }), { sessionId });
       expect(await globalThis._adoptCloudVersion(ctx, { kind: 'absent' })).toBe(true);
       expect(transit().syncedCid).toBeNull();
-      expect(storage._data[UID_KEY]).toBe(TEST_UID);
+      expect(storedBaseUid(storage)).toBe(TEST_UID);
     }
     // An explicit synced cid is written as given.
-    await store.updateSync((view) => ({ ...view, baseUid: 'other-uid' }), { sessionId });
+    await granted(store).updateSync((view) => ({ ...view, baseUid: 'other-uid' }), { sessionId });
     expect(await globalThis._adoptCloudVersion(ctx, { kind: 'absent' }, { syncedCid: 'given' })).toBe(true);
     expect(transit().syncedCid).toBe('given');
   });
@@ -116,12 +117,14 @@ describe('adoption through updateSync', () => {
   });
 });
 
-describe('§8 re-read through readSyncView', () => {
+describe('§8 re-read through readConsistent (stage 3b A2-6)', () => {
   const KNOWN = () => globalThis._knownBaseline(SEED_UPDATE_TIME);
   const ABSENT = { kind: 'absent' };
   const UNKNOWN = { kind: 'unknown' };
 
-  // [case, storage patch (undefined deletes a key), mem, expected, expected with exemptValueDiff]
+  // [case, storage patch (lithium_auth, or `sync`: fields of the stored lithium_sync; `sync: null`
+  // stores an invalid record), mem, expected, expected with exemptValueDiff]
+  const UNKNOWN_SYNC = { sync: { baseline: { kind: 'unknown' } } };
   const rows = [
     // Stage 3a Task 2: another page signed out (lithium_auth signed out, a new session).
     ['auth cleared', { lithium_auth: authRecord({ signedOut: true, sessionId: 'other-session' }) }, 'known', 'baseline-cleared', 'baseline-cleared'],
@@ -131,43 +134,40 @@ describe('§8 re-read through readSyncView', () => {
     ['session changed', { lithium_auth: authRecord({ sessionId: 'other-session' }) }, 'unknown', 'session-changed', 'session-changed'],
     // The legacy keys alone are no auth (only lithium_auth counts past the migration).
     ['legacy keys only', { lithium_auth: undefined, _fb_refresh: 'r', _fb_uid: 'u' }, 'known', 'baseline-cleared', 'baseline-cleared'],
-    ['keys missing', { [RAW_KEY]: undefined, [MS_KEY]: undefined }, 'known', 'baseline-cleared', 'baseline-cleared'],
-    ['keys missing', { [RAW_KEY]: undefined, [MS_KEY]: undefined }, 'absent', 'baseline-cleared', 'baseline-cleared'],
-    ['keys missing', { [RAW_KEY]: undefined, [MS_KEY]: undefined }, 'unknown', 'baseline-pull', 'proceed'],
-    // Another page signed out (Task 14): the store flags the baseline invalid, the keys stay.
-    ['flagged invalid', { lithium_sync_transit: { baselineInvalid: true } }, 'known', 'baseline-cleared', 'baseline-cleared'],
-    // Spec §17 row 10 (GC 8, ruling F15): a stored value that fails the I1 check reads as Unknown
-    // through the store's sync view, so the old "invalid stored → recovery-pull" row now stops
-    // (the conservative direction); it only arises when old and new versions both write the keys.
-    ['invalid stored (I1)', { [MS_KEY]: SEED_UPDATE_MS + 1 }, 'known', 'baseline-cleared', 'baseline-cleared'],
-    ['invalid stored (I1)', { [MS_KEY]: SEED_UPDATE_MS + 1 }, 'absent', 'baseline-cleared', 'baseline-cleared'],
-    ['invalid stored (I1)', { [MS_KEY]: SEED_UPDATE_MS + 1 }, 'unknown', 'baseline-pull', 'proceed'],
-    ['ms-only migration state', { [RAW_KEY]: undefined }, 'known', 'baseline-cleared', 'baseline-cleared'],
+    // Another page signed out (the store sets the baseline Unknown in lithium_sync).
+    ['baseline Unknown', UNKNOWN_SYNC, 'known', 'baseline-cleared', 'baseline-cleared'],
+    ['baseline Unknown', UNKNOWN_SYNC, 'absent', 'baseline-cleared', 'baseline-cleared'],
+    ['baseline Unknown', UNKNOWN_SYNC, 'unknown', 'baseline-pull', 'proceed'],
+    // Spec §4.3 invalid-sync-record row: an invalid lithium_sync reads as the default view (Unknown).
+    ['invalid sync record', { sync: null }, 'known', 'baseline-cleared', 'baseline-cleared'],
+    ['invalid sync record', { sync: null }, 'unknown', 'baseline-pull', 'proceed'],
     ['valid stored', {}, 'unknown', 'baseline-pull', 'proceed'],
-    ['differs', { [RAW_KEY]: OTHER_TS, [MS_KEY]: OTHER_MS }, 'known', 'recovery-pull', 'proceed'],
-    ['absent vs known', { [RAW_KEY]: 'absent', [MS_KEY]: 0 }, 'known', 'recovery-pull', 'proceed'],
-    ['known vs absent', {}, 'absent', 'recovery-pull', 'proceed'],
+    // Stage 3b A3-1 (review 1 I3): a differing stored value proceeds; the upload's I4 read judges D5c.
+    ['differs', { sync: { baseline: { kind: 'known', raw: OTHER_TS } } }, 'known', 'proceed', 'proceed'],
+    ['absent vs known', { sync: { baseline: { kind: 'absent' } } }, 'known', 'proceed', 'proceed'],
+    ['known vs absent', {}, 'absent', 'proceed', 'proceed'],
     ['same', {}, 'known', 'proceed', 'proceed'],
-    ['same instant, other digits', { [RAW_KEY]: '2024-01-01T00:00:00.000000000Z' }, 'known', 'proceed', 'proceed'],
-    ['same absent', { [RAW_KEY]: 'absent', [MS_KEY]: 0 }, 'absent', 'proceed', 'proceed'],
+    ['same instant, other digits', { sync: { baseline: { kind: 'known', raw: '2024-01-01T00:00:00.000000000Z' } } }, 'known', 'proceed', 'proceed'],
+    ['same absent', { sync: { baseline: { kind: 'absent' } } }, 'absent', 'proceed', 'proceed'],
   ];
 
   it.each(rows)('%s (row %#)', async (_case, patch, memKind, expected, exempt) => {
     const fb = loadFirebaseModule();
     const { storage } = await setupSignedInFirebase(fb);
     for (const [k, v] of Object.entries(patch)) {
-      if (v === undefined) delete storage._data[k];
-      else if (k === 'lithium_sync_transit') storage._data[k] = { ...storage._data[k], ...v };
+      if (k === 'sync' && v === null) storage._data.lithium_sync = { schema: 1, junk: true };
+      else if (k === 'sync') patchStoredSync(storage, v);
+      else if (v === undefined) delete storage._data[k];
       else storage._data[k] = v;
     }
     const mem = { known: KNOWN(), absent: ABSENT, unknown: UNKNOWN }[memKind];
     const getSpy = vi.spyOn(storage.storage.local, 'get');
-    const viewSpy = vi.spyOn(globalThis.LithiumStore, 'readSyncView');
+    const viewSpy = vi.spyOn(globalThis.LithiumStore, 'readConsistent');
 
     const read = await fb._readSyncStorage();
 
     expect(viewSpy).toHaveBeenCalledTimes(1);
-    // The only storage read is the store's own (one get, through readSyncView).
+    // The only storage read is the store's own (one get, through readConsistent).
     expect(getSpy).toHaveBeenCalledTimes(1);
     expect(fb._decideUploadStorage(read, mem)).toBe(expected);
     expect(fb._decideUploadStorage(read, mem, { exemptValueDiff: true })).toBe(exempt);
@@ -176,7 +176,7 @@ describe('§8 re-read through readSyncView', () => {
   it('a sync view read that rejects is storage-unavailable', async () => {
     const fb = loadFirebaseModule();
     await setupSignedInFirebase(fb);
-    globalThis.LithiumStore.readSyncView = async () => { throw new Error('read failed'); };
+    globalThis.LithiumStore.readConsistent = async () => { throw new Error('read failed'); };
     expect(fb._decideUploadStorage(await fb._readSyncStorage(), globalThis._knownBaseline(SEED_UPDATE_TIME)))
       .toBe('storage-unavailable');
   });
@@ -186,7 +186,7 @@ describe('auth load and sign-out', () => {
   it('_loadAuth does not seed the baseline uid (moved into the stage-2 migration, review I7)', async () => {
     const fb = loadFirebaseModule();
     const { storage } = await setupSignedInFirebase(fb);
-    delete storage._data[UID_KEY];
+    patchStoredSync(storage, { baseUid: null });
     const setSpy = vi.spyOn(storage.storage.local, 'set');
     const updates = globalThis.LithiumStore.calls.updateSync.length;
 
@@ -194,13 +194,12 @@ describe('auth load and sign-out', () => {
 
     expect(setSpy).not.toHaveBeenCalled();
     expect(globalThis.LithiumStore.calls.updateSync.length).toBe(updates);
-    expect(storage._data).not.toHaveProperty(UID_KEY);
+    expect(storedBaseUid(storage)).toBeNull();
   });
 
   it('_clearAuth flags the baseline Unknown through updateSync and removes only auth keys', async () => {
     const fb = loadFirebaseModule();
     const { storage } = await setupSignedInFirebase(fb);
-    storage._data[UID_KEY] = TEST_UID;
     const before = { ...storage._data };
     const removeSpy = vi.spyOn(storage.storage.local, 'remove');
 
@@ -208,11 +207,10 @@ describe('auth load and sign-out', () => {
 
     for (const [keys] of removeSpy.mock.calls) for (const k of keys) expect(SYNC_KEYS).not.toContain(k);
     for (const k of ['_fb_refresh', '_fb_uid', '_fb_email_verified', '_fb_email']) expect(storage._data).not.toHaveProperty(k);
-    // Spec §17 row 10: the keys stay, flagged invalid; the account and the synced cid are kept.
-    expect(storage._data.lithium_sync_transit).toMatchObject({
-      baselineInvalid: true, syncedCid: before.lithium_sync_transit.syncedCid,
+    // Stage 3b (A1-1): the baseline is Unknown; the account and the synced cid are kept.
+    expect(storage._data.lithium_sync).toMatchObject({
+      baseline: { kind: 'unknown' }, baseUid: TEST_UID, syncedCid: before.lithium_sync.syncedCid,
     });
-    expect(storage._data[UID_KEY]).toBe(TEST_UID);
     expect((await globalThis.LithiumStore.readSyncView()).view.baseline).toEqual({ kind: 'unknown' });
     expect(fb._getCloudBaseline()).toEqual({ baseline: { kind: 'unknown' }, lastCloudTs: 0 });
   });
@@ -251,7 +249,7 @@ describe('sync view load across a session change (13b Minor)', () => {
     const loading = fb._loadCloudBaseline();
     await vi.waitFor(() => expect(reads).toBe(1));
     // Sign-out on another page flagged the baseline invalid; this page's session resets.
-    storage._data.lithium_sync_transit = { ...storage._data.lithium_sync_transit, baselineInvalid: true };
+    patchStoredSync(storage, { baseline: { kind: 'unknown' } });
     fb._resetSession();
     gate.resolve();
     await loading;

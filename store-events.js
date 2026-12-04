@@ -4,49 +4,32 @@
 // One storage listener, local area only (R5-m5): the background's storage.session writes never
 // reach subscribers. Per batch, in this order: lithium_auth (stage 3a A1-8: the session first, so
 // a page follows it before it looks at the sync view), lithium_data (fork first, then the ordering
-// step), lithium_quarantine, the sync keys, the wallpaper keys. A batch arriving while this page
+// step), lithium_quarantine, lithium_sync (ordered by (inc, seq) in store-sync.js),
+// the wallpaper keys. A batch arriving while this page
 // holds the data lock in a write frame waits for the frame's own events (D17): the frame brackets
 // itself with hold() / release(). Also owns refresh() (the unlocked re-read that read-only recovery, visibility
-// and the write verdict use) and the own-sync-write bookkeeping.
+// and the write verdict use).
 //
 // Classic script, mounted as globalThis.LithiumStoreEvents. Creates nothing by itself: store.js
 // calls create(ctx) once with its shared context (see store.js "context"). Loads before store.js.
 (function (root) {
   'use strict';
 
-  // ctx: the store's shared context. Reads ctx.load (inFlight, reload, retryPendingInit) only at
-  // call time, so the load part may be attached after this one is created.
+  // ctx: the store's shared context. Reads ctx.load (inFlight, reload, retryPendingInit) and ctx.sync
+  // (onEvent, adoptRefreshed, currentGeneration) only at call time, so those parts may be attached
+  // after this one is created.
   function create(ctx) {
     const {
       KEYS, state, PAGE_ID, PREF_KEYS, status, emitAll, getArea, listenLocalChanges, getLockClient,
       ownCids, forkedCids, adoptRecord, adoptQuarantineRead, parseQuarantine, recordProblem, generations,
+      takeOwnQuarantineWrite, adoptCloudRelandMark,
     } = ctx;
-
-    const SYNC_EVENT_KEYS = LithiumMigrate.SYNC_VIEW_KEYS;
 
     let listening = false;
     let framesHeld = 0;
     const heldBatches = [];
     let resyncAfterLoad = false;
     let authAfterLoad = false;
-    // The last value this page wrote to each sync key, to tell its own sync events from others'.
-    const ownSyncValues = new Map();
-
-    function noteOwnSyncWrites(set) {
-      for (const key of SYNC_EVENT_KEYS) {
-        if (key in set) ownSyncValues.set(key, LithiumNormalize.canonicalJson(set[key]));
-      }
-    }
-
-    // Whether a change of `key` to `newValue` is this page's own write. The entry is used up by the
-    // first change seen for the key, matching or not, so a later identical value written by another
-    // page (or a removal of a key this page never wrote) is not taken as own.
-    function consumeOwnSync(key, newValue) {
-      if (!ownSyncValues.has(key)) return false;
-      const own = ownSyncValues.get(key) === LithiumNormalize.canonicalJson(newValue);
-      ownSyncValues.delete(key);
-      return own;
-    }
 
     function holdStorageEvents() {
       framesHeld += 1;
@@ -82,9 +65,14 @@
     }
 
     // R-T5a: checkAll() only refreshes the client's own view; no write is gated on it here.
+    // Then { type: 'shown' }, after the refresh's own events and in `finally`
+    // (so even a failed refresh sends it): the grants were checked, and what the page held back while hidden (queued
+    // sync tasks, a pending pull, an upload) must not wait for the next time it is shown.
     function onShown() {
       getLockClient().checkAll();
-      refresh().catch((err) => console.error('[Lithium] Refresh on show failed:', err));
+      refresh()
+        .catch((err) => console.error('[Lithium] Refresh on show failed:', err))
+        .finally(() => emitAll([{ type: 'shown' }]));
     }
 
     function onStorageChanged(changes) {
@@ -108,12 +96,7 @@
       if (KEYS.auth in changes) events.push(...authEvents(changes[KEYS.auth]));
       if (KEYS.data in changes) events.push(...dataEvents(changes[KEYS.data]));
       if (KEYS.quarantine in changes) events.push(...quarantineEvents(changes[KEYS.quarantine]));
-      const syncKeys = SYNC_EVENT_KEYS.filter((key) => key in changes);
-      if (syncKeys.length > 0) {
-        // Evaluate every key: each one consumes its entry.
-        const own = syncKeys.map((key) => consumeOwnSync(key, changes[key].newValue)).every(Boolean);
-        events.push({ type: 'sync', source: own ? 'self' : 'other-page' });
-      }
+      if (KEYS.sync in changes) events.push(...syncEvents(changes[KEYS.sync]));
       if (PREF_KEYS.some((key) => key in changes)) events.push({ type: 'prefs' });
       return events;
     }
@@ -127,6 +110,17 @@
         return false;
       }
       return status().canWrite && state.pendingInit === null;
+    }
+
+    // lithium_sync events (store-sync.js onEvent). While an initialization is pending,
+    // another page's sync write may be its completion (a level-3 completion writes only lithium_sync
+    // and lithium_migration), the moment the pending initialization may succeed (as a data event, F5).
+    function syncEvents(change) {
+      const events = ctx.sync.onEvent(change);
+      if (state.pendingInit !== null && events.some((e) => e.source === 'other-page')) {
+        ctx.load.retryPendingInit().catch((err) => console.error('[Lithium] Pending initialization retry failed:', err));
+      }
+      return events;
     }
 
     // R5-I2 / D29 (Task 6 review: fork first, then the action; never return on 'drop' before it).
@@ -196,6 +190,11 @@
     // (its initialization reads it under the lock).
     function quarantineEvents({ newValue }) {
       if (!following()) return [];
+      // This page's own re-land mark (registered as its own sync writes are): taken in, no event.
+      if (takeOwnQuarantineWrite(newValue)) {
+        adoptCloudRelandMark(newValue);
+        return [];
+      }
       return adoptQuarantineRead(parseQuarantine(newValue));
     }
 
@@ -218,13 +217,15 @@
       refresh().catch((err) => console.error('[Lithium] Store resync failed:', err));
     }
 
-    // Re-reads lithium_data and lithium_quarantine without the lock and adopts them (D9: the result
-    // is accepted) while the store is writable and initialized. Resolves { record (null when not a
-    // usable record), events }. refresh() and the write verdict build on this.
-    // A record adopted meanwhile (an own write, an event) is newer than this read and is kept.
+    // Re-reads lithium_data, lithium_quarantine and the sync view in one get without
+    // the lock and adopts them (D9: the result is accepted) while the store is writable and
+    // initialized; a changed sync view is reported as { type: 'sync', source: 'refresh' }. Resolves
+    // { record (null when not a usable record), events }. refresh() and the write verdict build on
+    // this. A value adopted meanwhile (an own write, an event) is newer than this read and is kept.
     async function refreshRecords() {
       const gen = generations();
-      const read = (await getArea().get([KEYS.data, KEYS.quarantine])) || {};
+      const syncGen = ctx.sync.currentGeneration();
+      const read = (await getArea().get([KEYS.data, KEYS.quarantine, ...LithiumMigrate.SYNC_VIEW_KEYS])) || {};
       const raw = read[KEYS.data];
       const record = recordProblem(raw) === null ? raw : null;
       const events = [];
@@ -235,12 +236,13 @@
         if (gen.quarantine === generations().quarantine) {
           events.push(...adoptQuarantineRead(parseQuarantine(read[KEYS.quarantine])));
         }
+        events.push(...ctx.sync.adoptRefreshed(read, syncGen));
       }
       return { record, events };
     }
 
-    // Re-reads lithium_data and lithium_quarantine and accepts the result (D9, D21); a data event
-    // with source 'refresh' when the fields on display changed. read-failed: a new load instead
+    // Re-reads lithium_data, lithium_quarantine and lithium_sync and accepts the result (D9, D21); a
+    // data / sync event with source 'refresh' when the fields / sync view on display changed. read-failed: a new load instead
     // (recovery, spec §17 row 7); page-failed, unsupported-schema, lock-unavailable and a pending
     // initialization: nothing (§17 row 28). Before that gate, lithium_auth is re-read whatever the
     // data's state (A1-8; not while an initialization is pending, A1-4). Never rejects.
@@ -266,7 +268,7 @@
 
     return Object.freeze({
       startListening, afterLoad, hold: holdStorageEvents, release: releaseStorageEvents,
-      noteOwnSyncWrites, refresh, refreshRecords,
+      refresh, refreshRecords,
     });
   }
 

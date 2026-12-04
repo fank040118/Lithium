@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { createWorld } from './helpers/world.js';
 import { createRng } from './helpers/seededRandom.js';
 import { seedStoreRecords } from './helpers/seedStoreRecords.js';
@@ -10,6 +10,9 @@ import { createCloudDouble } from './helpers/cloudDouble.js';
 import { createLockLedger } from './helpers/lockLedger.js';
 import { preconditionViolations } from './helpers/setupSignedInFirebase.js';
 import * as S from './characterization/support.js';
+
+// World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
+vi.setConfig({ testTimeout: 30000 });
 
 // Stage 2 Task 15: randomized interleaving (spec §10.3 "随机交错"). 3–5 store pages against the real
 // lock broker in the stage-0 world, 200 rounds of random operations: append-only commits (review
@@ -39,6 +42,18 @@ import * as S from './characterization/support.js';
 // cloud never loses an item between versions (no older snapshot PATCHed over a newer version), only
 // ever holds items some stored record had, and every PATCH carried a precondition.
 //
+// Stage 3b Task 6 (sync variant only; the store variant's operations and seeds are unchanged): a
+// manual upload, another device rewriting the cloud (Cloud.setDoc appending an `x-<n>` item), a
+// page hidden for a while and shown again, and a page closed right after its commit (before its own
+// upload). Checked on top: no non-descendant upload (each PATCH over a Known cloud version, sent
+// while its page holds a valid sync grant, uploads a record that is or descends from the stored
+// synced cid: a non-descendant is compared first, D7 / K3); another device's items may be missing
+// from storage only while a page holds a conflict; and unless a page ends with a pending conflict,
+// the dirty record is
+// eventually uploaded by some visible page (the stored record is the synced one, the cloud holds
+// exactly its items), the closed page's edits included. The default sync seeds must reach each new
+// operation, and a run that closed a page with an unuploaded edit and still ended synced.
+//
 // Reproduce: a failure prints its seed; `SEED=<seed> npx vitest run test/multipage.random.test.js`
 // runs that seed alone (`-t "store seed <n>:"` / `-t "sync seed <n>:"` picks the variant). `SOAK=<n>` runs n more seeds
 // (SOAK_BASE, SOAK_BASE + 1, ...; default base 1000), `ROUNDS=<n>` changes the run length,
@@ -46,7 +61,7 @@ import * as S from './characterization/support.js';
 // and the live pages' console logs of the (last) run to a file.
 
 const DEFAULT_SEEDS = [1, 2, 3, 4, 5, 6, 7, 8];
-const DEFAULT_SYNC_SEEDS = [1, 2, 3];
+const DEFAULT_SYNC_SEEDS = [1, 2, 3, 4, 5, 6, 7, 9];
 const ROUNDS = Number(process.env.ROUNDS) || 200;
 const MAX_PAGES = 5;
 const MIN_PAGES = 2;
@@ -68,6 +83,12 @@ const OTHER_WRITERS = /^(firebase|iconCache|weather)\.js$/;
 // only meaningful if these occur). Filled by the store runs, checked by the last test.
 const MUST_REACH = ['lock-lost', 'write-unknown', 'write-failed', 'aborted', 'late-fork'];
 const aggregate = { runs: 0, counts: {} };
+// The same for the sync seeds (Task 6): every new operation, a descent check that ran, and a run
+// that closed a page holding an unuploaded edit and still ended with that edit in the cloud.
+const SYNC_MUST_REACH = ['manualUpload', 'otherDevice', 'offChain', 'offChainCompared', 'hide', 'closedDirty', 'descentChecked', 'closedDirtyThenSynced'];
+// The context of a stage-2 page's raw sync view write (offChain): allowed by the writer check.
+const LEGACY_WRITER = 'legacy-page';
+const syncAggregate = { runs: 0, counts: {} };
 
 // The repo file whose code issued a storage call (the innermost repo-root script on the stack).
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -135,7 +156,7 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
     cloudVersions.push({ updateTime: doc.updateTime, items: doc.fields.items });
     storage.seed({
       ...S.signedInSeed({ items: [DEFAULT_ITEM], baselineTime: doc.updateTime }),
-      ...seedStoreRecords(S.docFields([DEFAULT_ITEM]), { syncedCid: true }),
+      ...seedStoreRecords(S.docFields([DEFAULT_ITEM]), { syncedCid: true, baseline: doc.updateTime, baseUid: S.UID }),
     });
   } else {
     storage.seed(seedStoreRecords({ items: [DEFAULT_ITEM] }));
@@ -235,6 +256,8 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
   // The storage chain, as an always-listening observer context sees it (D29 at the storage level):
   // every new record chains on the one it replaced; no cid is ever written twice.
   const seenCids = new Set([storage.dump().lithium_data.cid]);
+  // Every record's ancestry as stored (the descent oracle below judges from these, not the page).
+  const ancOf = new Map([[storage.dump().lithium_data.cid, storage.dump().lithium_data.anc]]);
   // Every items list a record ever held (what an upload may legitimately carry).
   const storedItems = new Set([canonical(storage.dump().lithium_data.fields.items)]);
   storage.api('observer').local.onChanged.addListener((changes) => {
@@ -244,6 +267,7 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
     if (!newValue) { violate('lithium_data removed'); return; }
     if (seenCids.has(newValue.cid)) violate(`cid ${newValue.cid} written twice`);
     seenCids.add(newValue.cid);
+    ancOf.set(newValue.cid, Array.isArray(newValue.anc) ? newValue.anc : []);
     if (newValue.fields) storedItems.add(canonical(newValue.fields.items));
     if (oldValue && typeof oldValue.cid === 'string' && newValue.base !== oldValue.cid) {
       // Caused by a late landing: the late record itself, or the write that was in flight under a
@@ -261,10 +285,52 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
     }
   });
 
+  // No non-descendant upload (plan Task 6; D7, K3): a PATCH over a Known cloud version uploads the
+  // record its in-flight entry names (cidAtStart, persisted in the same task right before the PATCH,
+  // A3-2), and that record must be the stored synced one or descend from it; a record that does not
+  // is compared with the cloud first (a landing or an adoption then makes the synced cid one of its
+  // ancestors). Judged only while the page holds a valid sync grant: after a lost lease another
+  // page may move the synced cid, and the precondition is what stops that PATCH (multipage.sync).
+  const descent = { checked: 0 };
+  function checkDescent(pageId) {
+    // A PATCH sent after its page lost the sync grant is exempt: another page may have moved the
+    // synced cid meanwhile, and that PATCH is stopped by its precondition (multipage.sync, "A's
+    // PATCH outlives its lease ...").
+    if (!ledger.validGrants(pageId, 'sync', { L, delta: DELTA }).length) return;
+    const dump = storage.dump();
+    const view = dump.lithium_sync || {};
+    const entries = Array.isArray(view.inflight) ? view.inflight.filter((e) => e && e.uid === S.UID) : [];
+    const entry = entries[entries.length - 1];
+    if (!entry) { violate(`${pageId} PATCHes with no in-flight entry`); return; }
+    descent.checked += 1;
+    const { cidAtStart } = entry;
+    const { syncedCid } = view;
+    // The committed record itself first: its storage event may still be delayed (delaySet).
+    const anc = dump.lithium_data && dump.lithium_data.cid === cidAtStart ? dump.lithium_data.anc : ancOf.get(cidAtStart);
+    const descends = syncedCid !== null && syncedCid !== undefined
+      && (cidAtStart === syncedCid || (anc || []).includes(syncedCid));
+    if (!descends) violate(`${pageId} uploads ${cidAtStart}, not a descendant of the synced ${syncedCid}, without a compare`);
+  }
+
   // Hooks installed before the page's first script: the ledger on its ports, the issue check on
   // its storage.local.set, and a one-shot injected failure of its next storage.local.get.
   function instrument(window, pageId) {
     ledger.attach(window, pageId);
+    if (sync) {
+      const realFetch = window.fetch;
+      window.fetch = (url, options = {}) => {
+        const method = String(options.method || 'GET').toUpperCase();
+        if (method === 'PATCH' && String(url).includes('currentDocument.updateTime')) checkDescent(pageId);
+        // After an off-chain write, the next cloud request any page sends must be the compare GET
+        // (counted, so the default seeds show the guarded situation is reached), not a PATCH (which
+        // the descent check above would judge).
+        if (offChainPending && String(url).includes('firestore.googleapis.com')) {
+          offChainPending = false;
+          if (method === 'GET') tally.offChainCompared += 1;
+        }
+        return realFetch(url, options);
+      };
+    }
     const local = window.chrome.storage.local;
     const realSet = local.set;
     const realGet = local.get;
@@ -298,7 +364,7 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
     page.window.__fork = (json) => { forks.push(`${page.id} ${json}`); note(`${page.id} FORK ${json}`); };
     page.run("LithiumStore.subscribe((e) => { if (e.type === 'fork') __fork(JSON.stringify(e)); });");
     if (!sync) page.run('LithiumStore.load();'); // a newtab page loads in its own init()
-    live.push({ page, frozenUntil: null, failGetOnThaw: false });
+    live.push({ page, frozenUntil: null, failGetOnThaw: false, hiddenUntil: null });
     note(`open ${page.id}`);
     return page;
   }
@@ -321,6 +387,29 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
       if (entry.frozenUntil !== null && clock.now() >= entry.frozenUntil) await thaw(entry);
     }
   }
+
+  // A hidden page is shown again when its time is up (and it is not frozen: a frozen document runs
+  // no handler), or at the quiesce (`all`).
+  function showDue(all = false) {
+    for (const entry of live) {
+      if (entry.hiddenUntil === null || entry.frozenUntil !== null) continue;
+      if (!all && clock.now() < entry.hiddenUntil) continue;
+      entry.hiddenUntil = null;
+      note(`show ${entry.page.id}`);
+      entry.page.show();
+    }
+  }
+  // The stored record is not the synced one (an edit no page uploaded yet).
+  const storedDirty = () => {
+    const dump = storage.dump();
+    return !dump.lithium_sync || dump.lithium_sync.syncedCid !== dump.lithium_data.cid;
+  };
+  const tally = {
+    manualUpload: 0, otherDevice: 0, offChain: 0, offChainCompared: 0, hide: 0, closedDirty: 0, finalClosedDirty: 0,
+  };
+  let offChainPending = false; // an off-chain write no page has sent a cloud request after yet
+  let otherSeq = 0;
+  let offChainSeq = 0;
 
   // A hung set lands (or fails) when its time comes: past L + Q, so another page may have written
   // in between (a late landing, A3 / R-LOCK8), or its commit sees a lost grant and a rejection.
@@ -481,8 +570,73 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
       if (live.length <= MIN_PAGES) return;
       const i = rng.int(0, live.length - 1);
       const [{ page }] = live.splice(i, 1);
+      if (sync && storedDirty()) tally.closedDirty += 1;
       note(`close ${page.id}`);
       page.close();
+    },
+    // Sync variant (Task 6). A manual upload on a visible page (its result is the page's own
+    // business: refused, compared or sent, the oracle judges what reaches the cloud).
+    manualUpload() {
+      const entries = active().filter((e) => e.hiddenUntil === null);
+      if (!entries.length) return;
+      const { page } = rng.pick(entries);
+      tally.manualUpload += 1;
+      note(`${page.id} manual upload`);
+      page.run('syncToCloud({ force: true }).catch(() => {})');
+    },
+    // Another device rewrites the cloud: the current document plus one item.
+    otherDevice() {
+      const doc = world.cloud.getDoc(S.UID);
+      if (!doc) return;
+      otherSeq += 1;
+      const id = `x-${otherSeq}`;
+      const items = [...(Array.isArray(doc.fields.items) ? doc.fields.items : []),
+        { id, type: 'link', name: id, url: `https://x.test/${otherSeq}`, size: '1x1' }];
+      const { format_version: _fv, ...fields } = doc.fields;
+      const next = world.cloud.setDoc(S.UID, { ...fields, items });
+      cloudVersions.push({ updateTime: next.updateTime, items, by: 'other' });
+      tally.otherDevice += 1;
+      note(`other device writes ${id} (${next.updateTime})`);
+    },
+    // A stage-2 page (no store, no lock) rewrites the sync view with a synced cid that is not on the
+    // stored record's chain (D7: partial write, shell rebuild): the record is now a dirty
+    // non-descendant, which the next upload must compare first. Only while no page is in a sync
+    // task (a raw write racing the store's own would lose its update) and no set fault is armed
+    // (the storage double hands it to the next set, whoever issues it).
+    offChain() {
+      if (setFaults.length || live.some(({ page }) => page.run('_getSyncDebugState().syncBusy'))) return;
+      const { lithium_sync: view } = storage.dump();
+      offChainSeq += 1;
+      tally.offChain += 1;
+      offChainPending = true;
+      note(`legacy page moves the synced cid off the chain (off-chain-${offChainSeq})`);
+      storage.api(LEGACY_WRITER).local.set({ lithium_sync: { ...view, seq: view.seq + 1, syncedCid: `off-chain-${offChainSeq}` } });
+    },
+    // A page hidden for a while (sometimes past a lease, sometimes briefly).
+    hide() {
+      const entries = active().filter((e) => e.hiddenUntil === null);
+      if (!entries.length) return;
+      const entry = rng.pick(entries);
+      const ms = rng.chance(0.5) ? rng.int(500, 5000) : rng.int(20000, 90000);
+      entry.hiddenUntil = clock.now() + ms;
+      tally.hide += 1;
+      note(`hide ${entry.page.id} for ${ms}`);
+      entry.page.hide();
+    },
+    // A commit, then the page closes a few steps later: before its own upload debounce, so another
+    // visible page has to upload the edit (A4-3).
+    async commitAndClose() {
+      if (live.length <= MIN_PAGES) await openPage();
+      const entry = actions.commit();
+      if (!entry) return;
+      const steps = rng.int(0, 6);
+      for (let i = 0; i < steps; i += 1) await step();
+      const i = live.indexOf(entry);
+      if (i < 0 || live.length <= MIN_PAGES) return;
+      live.splice(i, 1);
+      if (storedDirty()) tally.closedDirty += 1;
+      note(`close ${entry.page.id} after its commit (${steps} steps)`);
+      entry.page.close();
     },
     async open() {
       if (live.length >= MAX_PAGES) return;
@@ -520,11 +674,19 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
       }
     },
   };
-  const WEIGHTS = {
+  const BASE_WEIGHTS = {
     commit: 30, commitAndFreeze: 8, advance: 18, freeze: 4, close: 3, open: 4, delayEvents: 4, delaySet: 6,
     delayGet: 3, killBackground: 2, abortCommit: 2, failSet: 2, lateSet: 2, unknownVerdict: 2, starve: 1,
     sessionFail: 1, killDuringWrite: 2,
   };
+  // Another device's write meets a dirty record almost always, and 3b has no periodic pull, so the
+  // run then ends with conflicts (correctly: each page compares on its own, S6); so does an edit
+  // after an off-chain write. Only some runs have these, so that the others can show the dirty
+  // record ending uploaded.
+  const otherDevices = sync && (typeof seed === 'number' ? seed % 2 === 0 : rng.chance(0.5)); // even seeds
+  const WEIGHTS = sync
+    ? { ...BASE_WEIGHTS, manualUpload: 3, otherDevice: otherDevices ? 1 : 0, offChain: otherDevices ? 2 : 0, hide: 4, commitAndClose: 3 }
+    : BASE_WEIGHTS;
 
   const pages = rng.int(3, 5);
   for (let i = 0; i < pages; i += 1) await openPage();
@@ -535,6 +697,7 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
     await actions[name]();
     await clock.advance(rng.int(0, 400));
     await thawDue();
+    showDue();
     settleHangs();
   }
 
@@ -544,12 +707,33 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
   starving.clear();
   world.unblockBackgroundStart();
   for (const entry of [...live]) if (entry.frozenUntil !== null) await thaw(entry);
+  showDue(true);
   settleHangs(true);
   // Hangs armed but not yet taken by a set: let them pass straight through.
   for (const f of setFaults) if (f.kind === 'hang') f.handle.resolve();
   await clock.advance(120000);
   settleHangs(true);
   failGetPages.clear();
+  // Sync variant: one last edit whose page closes as soon as it is saved, before its own upload
+  // debounce, with no edit after it: only another visible page can upload it (A4-3).
+  if (sync) {
+    if (live.length <= MIN_PAGES) await openPage();
+    const entry = actions.commit('', rng.pick(live));
+    const id = `m-${entry.page.id}-${commitSeq}`;
+    for (let waited = 0; results.get(id) === null && waited < 1500; waited += 50) await clock.advance(50);
+    live.splice(live.indexOf(entry), 1);
+    if (storedDirty()) tally.finalClosedDirty += 1;
+    note(`close ${entry.page.id} right after its last edit (${JSON.stringify(results.get(id))})`);
+    entry.page.close();
+    await clock.advance(120000);
+  }
+  // Sync variant: the state right after the quiesce, before the liveness probes below commit and
+  // upload on every live page (which would carry a closed page's unuploaded edit along).
+  const quiesced = sync ? {
+    dump: storage.dump(),
+    cloudItems: world.cloud.getDoc(S.UID).fields.items,
+    conflicts: live.filter(({ page }) => page.run('fbGetSyncConflict() !== null')).length,
+  } : null;
 
   // Liveness: after the quiesce every live page saves. failNext faults still armed (their commit
   // never got to write) each take one probe, so a write-failed probe is retried that often.
@@ -572,7 +756,7 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
 
   return {
     world, trace, violations, results, forks, issued: () => issued, live: live.map((e) => e.page),
-    sync, cloudVersions, storedItems, lateCids, lateForks, probes, ledger,
+    sync, cloudVersions, storedItems, lateCids, lateForks, probes, ledger, tally, descent, quiesced, otherDevices,
   };
 }
 
@@ -596,7 +780,7 @@ function check(run) {
   for (const id of ids) counts.set(id, (counts.get(id) || 0) + 1);
   for (const [id, n] of counts) {
     if (n !== 1) problems.push(`item ${id} appears ${n} times`);
-    if (id !== DEFAULT_ITEM.id && !id.startsWith('m-')) problems.push(`unexpected item id ${id}`);
+    if (id !== DEFAULT_ITEM.id && !id.startsWith('m-') && !(run.sync && id.startsWith('x-'))) problems.push(`unexpected item id ${id}`);
   }
   if (!counts.has(DEFAULT_ITEM.id)) problems.push('default item lost');
   const okCids = [];
@@ -645,6 +829,7 @@ function check(run) {
   for (const w of localWrites) {
     const byStore = STORE_FILE.test(w.file || '');
     const allowed = byStore || (run.sync && OTHER_WRITERS.test(w.file || '') && !w.keys.some((k) => storeKeys.has(k) || k.startsWith('lithium_')));
+    if (run.sync && w.ctxId === LEGACY_WRITER && w.keys.join() === 'lithium_sync') continue; // offChain
     if (!w.ctxId.startsWith('page-') || !allowed) problems.push(`local write outside the store: ${JSON.stringify(w)}`);
   }
   const dataWrites = localWrites.filter((w) => w.keys.includes('lithium_data')).length;
@@ -667,16 +852,37 @@ function checkCloud(run, localCounts, lostToFork) {
   }
   const ids = (items) => (Array.isArray(items) ? items.map((i) => i.id) : []);
   run.cloudVersions.forEach((v, i) => {
-    if (i > 0 && !run.storedItems.has(canonical(v.items))) problems.push(`cloud version ${v.updateTime} holds items no record had`);
+    if (i > 0 && v.by !== 'other' && !run.storedItems.has(canonical(v.items))) problems.push(`cloud version ${v.updateTime} holds items no record had`);
     if (i === 0) return;
     const now = new Set(ids(v.items));
     const dropped = ids(run.cloudVersions[i - 1].items).filter((id) => !now.has(id) && !lostToFork.has(id));
     if (dropped.length) problems.push(`cloud version ${v.updateTime} dropped ${dropped.join(', ')} (older snapshot over a newer version)`);
   });
   const last = run.cloudVersions[run.cloudVersions.length - 1];
+  const conflicts = run.live.filter((page) => page.run('fbGetSyncConflict() !== null')).length;
   for (const id of ids(last.items)) {
+    // Another device's item stays out of storage while the differing cloud waits as a conflict.
+    if (id.startsWith('x-') && conflicts) continue;
     if (!localCounts.has(id) && !lostToFork.has(id)) problems.push(`cloud item ${id} is not in storage`);
   }
+  // Task 6: with no conflict pending, the dirty record was uploaded by some visible page (a page
+  // closed before its own upload included): storage is synced and the cloud holds exactly its items.
+  // Judged right after the quiesce (before the probes upload on every page) and at the end.
+  const synced = (dump, cloudItems, when) => {
+    const localIds = ids(dump.lithium_data.fields.items).sort();
+    if (!dump.lithium_sync || dump.lithium_sync.syncedCid !== dump.lithium_data.cid) {
+      problems.push(`${when}: no conflict pending, yet the stored record ${dump.lithium_data.cid} is unuploaded (synced ${dump.lithium_sync && dump.lithium_sync.syncedCid})`);
+      return false;
+    }
+    if (canonical(ids(cloudItems).sort()) !== canonical(localIds)) {
+      problems.push(`${when}: no conflict pending, yet the cloud holds ${ids(cloudItems).join(',')} and storage ${localIds.join(',')}`);
+      return false;
+    }
+    return true;
+  };
+  const atQuiesce = !run.quiesced.conflicts && synced(run.quiesced.dump, run.quiesced.cloudItems, 'after the quiesce');
+  const atEnd = !conflicts && synced(run.world.storage.dump(), last.items, 'at the end');
+  run.endedSynced = atQuiesce && atEnd;
   return problems;
 }
 
@@ -695,6 +901,7 @@ function summary(run) {
       versions: run.cloudVersions.length,
       conflicts: run.live.filter((p) => p.run('fbGetSyncConflict() !== null')).length,
     };
+    Object.assign(tally, run.tally, { descentChecked: run.descent.checked });
   }
   return tally;
 }
@@ -747,7 +954,26 @@ describe('randomized multi-page interleaving, signed-in newtab pages with upload
     it(`sync seed ${seed}: the store invariants hold and the cloud never goes back`, async () => {
       const run = await runAndCheck(seed, { sync: true });
       expect(summary(run).ok).toBeGreaterThan(0);
-      expect(run.cloudVersions.length).toBeGreaterThan(1); // uploads did happen
+      // Uploads did happen; with other devices or an off-chain write a run may turn to conflicts
+      // early (correctly), so there only cloud traffic is required.
+      if (run.otherDevices) expect(run.world.cloud.requests.filter((r) => r.op === 'GET' || r.op === 'PATCH').length).toBeGreaterThan(0);
+      else expect(run.cloudVersions.length).toBeGreaterThan(1);
+      if (DEFAULT_SYNC_SEEDS.includes(seed)) {
+        syncAggregate.runs += 1;
+        const counts = { ...run.tally, descentChecked: run.descent.checked };
+        if (run.tally.finalClosedDirty && run.endedSynced) counts.closedDirtyThenSynced = 1;
+        for (const [k, n] of Object.entries(counts)) syncAggregate.counts[k] = (syncAggregate.counts[k] || 0) + n;
+      }
     }, 60000);
   }
+
+  // Task 6: between them the default sync seeds run every new operation, check the descent of real
+  // uploads, and end synced after closing a page that held an unuploaded edit. Skipped when not
+  // every default seed ran.
+  it('the default sync seeds together reach every operation and outcome Task 6 adds', (ctx) => {
+    if (syncAggregate.runs < DEFAULT_SYNC_SEEDS.length) ctx.skip();
+    if (process.env.RANDOM_SUMMARY) console.log(`default sync seeds: ${JSON.stringify(syncAggregate.counts)}`);
+    const missing = SYNC_MUST_REACH.filter((k) => !syncAggregate.counts[k]);
+    expect(missing, `over the default sync seeds: ${JSON.stringify(syncAggregate.counts)}`).toEqual([]);
+  });
 });

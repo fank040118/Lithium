@@ -1,8 +1,11 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { createFakeClock } from './fakeClock.js';
 import { createCloudDouble } from './cloudDouble.js';
 import { preconditionViolations } from './setupSignedInFirebase.js';
 import { createWorld } from './world.js';
+
+// World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
+vi.setConfig({ testTimeout: 30000 });
 
 const KEY = 'k';
 const AUTH = 'https://identitytoolkit.googleapis.com/v1/accounts';

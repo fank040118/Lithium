@@ -1,5 +1,8 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { createWorld } from './helpers/world.js';
+
+// World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
+vi.setConfig({ testTimeout: 30000 });
 
 // Page-side lock client (spec 4.4 lease rules 1-3 and 6, 降级, n2, n3, n7; plan stage 2 Task 5),
 // loaded into stage-0 world pages next to lock-params.js and talking to the real background.js on

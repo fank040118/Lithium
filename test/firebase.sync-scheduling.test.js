@@ -136,18 +136,36 @@ describe('store events schedule uploads', () => {
     }
   });
 
-  it('a clean state, another page\'s edit and a landing schedule nothing', async () => {
+  it('a clean state schedules nothing', async () => {
     vi.useFakeTimers();
     try {
       const fb = loadFirebaseModule();
       await signedInWithStore(fb);
 
       fb._onStoreEvent({ type: 'data', source: 'self', kind: 'edit', cid: 'x' });
-      globalThis.items = [{ id: 'e' }];
       fb._onStoreEvent({ type: 'data', source: 'other-page', cid: 'x' });
       fb._onStoreEvent({ type: 'data', source: 'self', kind: 'landing', cid: 'x' });
 
       expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Stage 3b A4-3: whatever wrote the dirty data (another page, a landing, a refresh), one
+  // debounced upload is scheduled.
+  it('dirty data from another page, a landing or a refresh schedules one upload', async () => {
+    vi.useFakeTimers();
+    try {
+      const fb = loadFirebaseModule();
+      await signedInWithStore(fb);
+      globalThis.items = [{ id: 'e' }];
+
+      fb._onStoreEvent({ type: 'data', source: 'other-page', cid: 'x' });
+      fb._onStoreEvent({ type: 'data', source: 'self', kind: 'landing', cid: 'x' });
+      fb._onStoreEvent({ type: 'data', source: 'refresh', cid: 'x' });
+
+      expect(vi.getTimerCount()).toBe(1);
     } finally {
       vi.useRealTimers();
     }

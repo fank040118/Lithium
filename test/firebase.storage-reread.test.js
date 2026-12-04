@@ -8,6 +8,9 @@ import {
   preconditionOf,
   SEED_UPDATE_TIME,
   SEED_UPDATE_MS,
+  storedBaselineRaw,
+  storeBaseline,
+  patchStoredSync,
 } from './helpers/setupSignedInFirebase.js';
 import { authRecord } from './helpers/seedStoreRecords.js';
 
@@ -62,11 +65,11 @@ async function seedDirty(fb, storage, items = [{ id: 'local' }]) {
   globalThis.items = items;
 }
 
-// Another tab signed out: one updateAuth wrote the signed-out lithium_auth and flagged the baseline
-// invalid (stage 3a Task 2; spec §17 row 10: the two keys stay).
+// Another tab signed out: one updateAuth wrote the signed-out lithium_auth and set the baseline
+// Unknown (stage 3a Task 2; stage 3b: in lithium_sync, the account and synced cid kept).
 function otherTabSignedOut(storage) {
   storage._data.lithium_auth = authRecord({ signedOut: true, sessionId: 'other-page-session' });
-  storage._data.lithium_sync_transit = { ...storage._data.lithium_sync_transit, baselineInvalid: true };
+  patchStoredSync(storage, { baseline: { kind: 'unknown' } });
 }
 
 function breakStorageReads(storage) {
@@ -129,16 +132,16 @@ describe('_decideUploadStorage: the §8 table (§10.1-15)', () => {
   const ABSENT = { kind: 'absent' };
   const UNKNOWN = { kind: 'unknown' };
   const read = (over = {}) => ({
-    ok: true, authCleared: false, baselinePresent: true, stored: KNOWN, storedValid: true, ...over,
+    ok: true, authCleared: false, baselinePresent: true, stored: KNOWN, ...over,
   });
-  const MISSING = read({ baselinePresent: false, stored: UNKNOWN, storedValid: false });
+  const MISSING = read({ baselinePresent: false, stored: UNKNOWN });
   // Spec §17 row 10 (GC 8, ruling F15): since stage 2 Task 14 the re-read goes through the store's
   // sync view, which reads keys that are present but invalid (failed I1 check, ms-only state) as
   // Unknown — so _readSyncStorage reports them exactly like missing keys (baselinePresent false).
   // The "invalid stored" rows keep their place; their expectation becomes baseline-cleared (the
   // conservative stop) instead of recovery-pull. test/firebase.update-sync.test.js runs this
   // table through the real read.
-  const INVALID = read({ baselinePresent: false, stored: UNKNOWN, storedValid: false });
+  const INVALID = read({ baselinePresent: false, stored: UNKNOWN });
 
   // [row, read, mem, expected, expected with exemptValueDiff]
   const rows = [
@@ -154,9 +157,10 @@ describe('_decideUploadStorage: the §8 table (§10.1-15)', () => {
     ['4 keys missing', MISSING, UNKNOWN, 'baseline-pull', 'proceed'],
     ['5 valid stored', read(), UNKNOWN, 'baseline-pull', 'proceed'],
     ['5 invalid stored', INVALID, UNKNOWN, 'baseline-pull', 'proceed'],
-    ['6 differs', read({ stored: KNOWN_OTHER }), KNOWN, 'recovery-pull', 'proceed'],
-    ['6 absent vs known', read({ stored: ABSENT }), KNOWN, 'recovery-pull', 'proceed'],
-    ['6 known vs absent', read(), ABSENT, 'recovery-pull', 'proceed'],
+    // Stage 3b A3-1 (review 1 I3): a differing stored value proceeds; the upload's I4 read judges D5c.
+    ['6 differs', read({ stored: KNOWN_OTHER }), KNOWN, 'proceed', 'proceed'],
+    ['6 absent vs known', read({ stored: ABSENT }), KNOWN, 'proceed', 'proceed'],
+    ['6 known vs absent', read(), ABSENT, 'proceed', 'proceed'],
     ['6 invalid stored (§17 row 10)', INVALID, KNOWN, 'baseline-cleared', 'baseline-cleared'],
     ['6 invalid stored (§17 row 10)', INVALID, ABSENT, 'baseline-cleared', 'baseline-cleared'],
     ['7 same', read(), KNOWN, 'proceed', 'proceed'],
@@ -175,7 +179,7 @@ describe('_decideUploadStorage: the §8 table (§10.1-15)', () => {
       expect(fb._decideUploadStorage(read({ authCleared: true, stored: KNOWN_OTHER }), mem))
         .toBe('baseline-cleared');
       expect(fb._decideUploadStorage(
-        read({ authCleared: true, baselinePresent: false, stored: UNKNOWN, storedValid: false }), mem,
+        read({ authCleared: true, baselinePresent: false, stored: UNKNOWN }), mem,
       )).toBe('baseline-cleared');
     }
   });
@@ -212,7 +216,7 @@ describe('§8 re-read in the upload body', () => {
       .resolves.toEqual({ ok: true, skipped: true, reason: 'baseline-cleared' });
     await flush();
     expect(fetchSpy).not.toHaveBeenCalled();
-    expect(storage._data.lithium_sync_transit.baselineInvalid).toBe(true);
+    expect(storage._data.lithium_sync.baseline).toEqual({ kind: 'unknown' });
     expect((await globalThis.LithiumStore.readSyncView()).view.baseline).toEqual({ kind: 'unknown' });
   });
 
@@ -221,13 +225,12 @@ describe('§8 re-read in the upload body', () => {
     const { routes, log } = recordingRoutes();
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes });
     await seedDirty(fb, storage);
-    delete storage._data[RAW_KEY];
-    delete storage._data[MS_KEY];
+    storeBaseline(storage, null);
 
     await expect(fb.syncToCloud())
       .resolves.toEqual({ ok: true, skipped: true, reason: 'baseline-cleared' });
     expect(log).toEqual([]);
-    expect(RAW_KEY in storage._data).toBe(false);
+    expect(storedBaselineRaw(storage)).toBeUndefined();
   });
 
   it('baseline keys missing, memory Unknown → baseline pull (one GET)', async () => {
@@ -259,7 +262,10 @@ describe('§8 re-read in the upload body', () => {
     expect(log).toEqual(['GET', 'GET', 'PATCH']);
   });
 
-  it('another tab wrote a new baseline → one recovery GET; the PATCH uses the GET raw string; a second failure is retry-exhausted', async () => {
+  // Stage 3b A3-1: the other tab's baseline is adopted by D5c on the I4 read (no GET first); its
+  // rejection takes the one recovery GET, and the retry against the GET raw string failing too is
+  // retry-exhausted.
+  it('another tab wrote a new baseline → D5c PATCHes against it; on rejection one recovery GET, then the GET raw string; a second failure is retry-exhausted', async () => {
     const fb = loadFirebaseModule();
     // The cloud has the local content but no clocks field: it lands, and the
     // skipped field re-dirties the state so the upload goes on to PATCH.
@@ -269,13 +275,13 @@ describe('§8 re-read in the upload body', () => {
     });
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes });
     await seedDirty(fb, storage);
-    storage._data[RAW_KEY] = OTHER_TAB_TS;
-    storage._data[MS_KEY] = OTHER_TAB_MS;
+    storeBaseline(storage, OTHER_TAB_TS);
 
     await expect(fb.syncToCloud())
       .resolves.toEqual({ ok: true, skipped: true, reason: 'retry-exhausted' });
-    expect(log).toEqual(['GET', 'PATCH']);
-    expect(preconditionOf(patches[0].url)).toEqual({ updateTime: CLOUD_TS });
+    expect(log).toEqual(['PATCH', 'GET', 'PATCH']);
+    expect(preconditionOf(patches[0].url)).toEqual({ updateTime: OTHER_TAB_TS });
+    expect(preconditionOf(patches[1].url)).toEqual({ updateTime: CLOUD_TS });
     expect(fb._isDirty()).toBe(true);
   });
 
@@ -292,7 +298,7 @@ describe('§8 re-read in the upload body', () => {
     const realGet = storage.storage.local.get;
     let syncReads = 0;
     storage.storage.local.get = async (keys) => {
-      if (Array.isArray(keys) && keys.includes('lithium_auth') && keys.includes(RAW_KEY)) {
+      if (Array.isArray(keys) && keys.includes('lithium_auth') && keys.includes('lithium_sync')) {
         syncReads += 1;
         if (syncReads === 2) await gate.promise;
       }
@@ -311,6 +317,54 @@ describe('§8 re-read in the upload body', () => {
   });
 });
 
+// upload-precondition-followups §1.2 "stage 7 integration cases", as the rows read since stage 3b
+// A3-1: a differing stored baseline no longer pre-empts the upload with a recovery pull; the upload's
+// I4 read adopts it by D5c or, when D5c does not hold, sends the upload to its recovery pull.
+describe('§8 rows 6 end to end (stage 3b A3-1)', () => {
+  it('an invalid stored sync record with a Known memory stops as baseline-cleared, with no request', async () => {
+    const fb = loadFirebaseModule();
+    const { routes, log } = recordingRoutes();
+    const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes });
+    await seedDirty(fb, storage);
+    storage._data.lithium_sync = { schema: 1, junk: true };
+
+    await expect(fb.syncToCloud()).resolves.toEqual({ ok: true, skipped: true, reason: 'baseline-cleared' });
+    expect(log).toEqual([]);
+  });
+
+  it('a D5c refusal\'s recovery pull finding the local content adopts it silently: up-to-date', async () => {
+    const fb = loadFirebaseModule();
+    // Canonical content on both sides (grid 8, a full link), so the landing needs no resync.
+    const local = [{ id: 'local', type: 'link', name: '', size: '1x1' }];
+    const doc = cloudDoc(fb, local);
+    doc.fields.grid_columns = fb._toFV(8);
+    const { routes, log } = recordingRoutes({ get: getDoc(doc) });
+    const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes, gridColumns: 8 });
+    await seedDirty(fb, storage, local);
+    // Another page's write D5c does not take (a recorded pending).
+    patchStoredSync(storage, { baseline: { kind: 'known', raw: OTHER_TAB_TS }, pending: { stage4: true } });
+
+    await expect(fb.syncToCloud()).resolves.toEqual({ ok: true, skipped: true, reason: 'up-to-date' });
+    expect(log).toEqual(['GET']);
+    expect(fb._isDirty()).toBe(false);
+    expect(fb.fbGetSyncConflict()).toBeNull();
+    expect(storedBaselineRaw(storage)).toBe(CLOUD_TS);
+  });
+
+  it('memory Absent with a stored Known: D5c adopts the stored baseline and PATCHes against it', async () => {
+    const fb = loadFirebaseModule();
+    const { routes, log, patches } = recordingRoutes();
+    const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes, baseline: 'absent' });
+    await seedDirty(fb, storage);
+    storeBaseline(storage, OTHER_TAB_TS);
+    expect(fb._getCloudBaseline().baseline.kind).toBe('absent');
+
+    await expect(fb.syncToCloud()).resolves.toMatchObject({ ok: true, skipped: false });
+    expect(log).toEqual(['PATCH']);
+    expect(preconditionOf(patches[0].url)).toEqual({ updateTime: OTHER_TAB_TS });
+  });
+});
+
 describe('§8 check before a pull lands', () => {
   it('another page\'s sign-out during the GET → syncFromCloud false, nothing rendered or written', async () => {
     const fb = loadFirebaseModule();
@@ -326,8 +380,7 @@ describe('§8 check before a pull lands', () => {
 
     await expect(pull).resolves.toBe(false);
     expect(globalThis.render).not.toHaveBeenCalled();
-    expect(storage._data[RAW_KEY]).toBe(SEED_UPDATE_TIME);
-    expect(storage._data[MS_KEY]).toBe(SEED_UPDATE_MS);
+    expect(storedBaselineRaw(storage)).toBe(SEED_UPDATE_TIME);
     expect(storage._data.startpage_items).toBeUndefined();
   });
 
@@ -379,7 +432,7 @@ describe('§7.3 dequeue guard order and matrix', () => {
       const fb = loadFirebaseModule();
       const { routes, log } = recordingRoutes();
       const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes });
-      storage._data._fb_sync_baseline_uid = 'previous-uid';
+      patchStoredSync(storage, { baseUid: 'previous-uid' });
       await fb._loadCloudBaseline();
       await seedDirty(fb, storage);
 
@@ -415,7 +468,7 @@ describe('§7.3 dequeue guard order and matrix', () => {
       const fb = loadFirebaseModule();
       const { routes, log } = recordingRoutes();
       const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes });
-      storage._data._fb_sync_baseline_uid = 'previous-uid';
+      patchStoredSync(storage, { baseUid: 'previous-uid' });
       await fb._loadCloudBaseline();
       await seedDirty(fb, storage);
 

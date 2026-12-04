@@ -8,12 +8,14 @@
 // or completed by the next write entry under its own grant (ensureInitializedLocked). Owns the
 // load-in-flight promise and the read-only transition (enterReadOnly).
 //
-// Stage 3a Task 1 (addendum A1-2, A1-4): a store below LithiumRecords.MIGRATION_LEVEL completes
-// lithium_auth from the legacy auth keys (LithiumMigrate.planAuthFromLegacy): a valid data record
-// gets the 'auth' row (writes lithium_auth and lithium_migration only), the other write rows take
-// the auth completion into their own `set` (D20). Every load outcome hands the auth value it read
+// A store below
+// LithiumRecords.MIGRATION_LEVEL completes lithium_auth from the legacy auth keys
+// (LithiumMigrate.planAuthFromLegacy) and lithium_sync from the transit keys
+// (LithiumMigrate.planSyncCompletion): a valid data record gets the 'complete' row (writes the
+// missing lithium_auth / lithium_sync and lithium_migration only, in one `set`), the other write rows
+// take the completion into their own `set` (D20). Every load outcome hands the auth value it read
 // or planned to ctx.auth (store-auth.js), which reports a changed view as { type: 'auth', source:
-// 'load' }.
+// 'load' }, and the sync view it read or wrote to ctx.sync (no event: the first view a page sees).
 //
 // Classic script, mounted as globalThis.LithiumStoreLoad. Creates nothing by itself: store.js
 // calls create(ctx) once with its shared context (see store.js "context"). Loads before store.js.
@@ -41,7 +43,7 @@
       return LithiumNormalize.normalize({}, 'local').fields;
     }
 
-    // The lithium_migration value of a write that completes the level (the 'auth' row, and the
+    // The lithium_migration value of a write that completes the level (the 'complete' row, and the
     // lossy / shell rows below the level): the original `from` is kept.
     function levelMarker(read) {
       const m = read[KEYS.migration];
@@ -60,7 +62,7 @@
     // `spFailed` (ruling R-T7b), see planLoad.
     async function readForLoad(area) {
       const read = await area.get([
-        ...LithiumMigrate.READ_KEYS, KEYS.data, KEYS.migration, KEYS.transit, KEYS.auth, KEYS.quarantine,
+        ...LithiumMigrate.READ_KEYS, KEYS.data, KEYS.migration, KEYS.transit, KEYS.auth, KEYS.quarantine, KEYS.sync,
       ]);
       let sp = {};
       let spFailed = false;
@@ -83,20 +85,23 @@
     //    -> 'migration'; nothing -> 'fresh'.
     // `fields` is what the page shows until (or instead of) the write; `rawKey` identifies the
     // source the fields were computed from, so a pending view's generated ids can be reused.
-    // Below MIGRATION_LEVEL (A1-2): 'ok' becomes 'auth' (its rawKey is the auth plan's), and
-    // lossy / shell / migration carry `auth`, the planAuthFromLegacy result their write includes;
-    // fresh never writes an auth shell (A1-5) and unsupported-schema writes nothing. `authRaw` is
-    // the auth value the page shows. `previous`: the pending plan, whose auth session is kept while
-    // the legacy auth keys still describe the same account (A1-4).
-    const AUTH_WRITING_ROWS = Object.freeze(['auth', 'lossy', 'shell', 'migration']);
+    // Below MIGRATION_LEVEL: 'ok' becomes 'complete' (its rawKey is the auth
+    // plan's), and lossy / shell carry `auth`, the planAuthFromLegacy result, and `syncSet`, the
+    // planSyncCompletion result, their write includes; migration carries `auth` (its plan writes
+    // lithium_sync itself). Fresh writes neither (level 3 without lithium_sync reads the
+    // default view) and unsupported-schema writes nothing. `authRaw` is the auth value the page
+    // shows. `previous`: the pending plan, whose auth session is kept while the legacy auth keys
+    // still describe the same account.
+    const COMPLETING_ROWS = Object.freeze(['complete', 'lossy', 'shell', 'migration']);
 
     function planLoad(read, previous = null) {
-      const auth = LithiumRecords.migrationLevel(read) < LithiumRecords.MIGRATION_LEVEL
-        ? LithiumMigrate.planAuthFromLegacy(read, { pageId: PAGE_ID, planned: previous && previous.auth })
-        : null;
+      const below = LithiumRecords.migrationLevel(read) < LithiumRecords.MIGRATION_LEVEL;
+      const auth = below ? LithiumMigrate.planAuthFromLegacy(read, { pageId: PAGE_ID, planned: previous && previous.auth }) : null;
       const plan = classifyLoad(read, auth);
-      const planned = AUTH_WRITING_ROWS.includes(plan.row) ? auth : null;
-      return { ...plan, auth: planned, authRaw: shownAuth(read, planned) };
+      const completing = COMPLETING_ROWS.includes(plan.row);
+      const planned = completing ? auth : null;
+      const syncSet = below && completing && plan.row !== 'migration' ? LithiumMigrate.planSyncCompletion(read, { pageId: PAGE_ID }) : null;
+      return { ...plan, auth: planned, syncSet, authRaw: shownAuth(read, planned), syncRead: read };
     }
 
     function classifyLoad(read, auth) {
@@ -110,7 +115,7 @@
         if (n.lossy) {
           return { row: 'lossy', fields: n.fields, rawKey: N.canonicalJson(data), droppedCount: n.droppedCount, backup: data, quarantineRecord };
         }
-        if (auth) return { row: 'auth', fields: n.fields, record: data, rawKey: auth.rawKey, auth, quarantineRecord };
+        if (auth) return { row: 'complete', fields: n.fields, record: data, rawKey: auth.rawKey, quarantineRecord };
         return { row: 'ok', fields: n.fields, record: data, quarantineRecord };
       }
       if (present(read[KEYS.migration])) {
@@ -158,10 +163,11 @@
       let set;
       let quarantine = null; // { droppedCount, backup }
       let spRemove = [];
-      if (plan.row === 'auth') {
-        // A1-2: the data record stays as read; only the auth record and the level are written.
+      if (plan.row === 'complete') {
+        // The data record stays as read; only the missing auth and sync records and
+        // the level are written, in one `set`.
         return {
-          set: { ...plan.auth.set, [KEYS.migration]: levelMarker(read) },
+          set: { ...plan.auth.set, ...plan.syncSet, [KEYS.migration]: levelMarker(read) },
           record: prev, dataWritten: false, quarantineRecord: plan.quarantineRecord, newQuarantine: false, spRemove,
         };
       }
@@ -181,8 +187,11 @@
         set = { [KEYS.data]: record };
         quarantine = { droppedCount: plan.droppedCount, backup: plan.backup, hasBackup: plan.row === 'lossy' || plan.hasBackup };
       }
-      // A1-2 / D20: below the level, the auth completion and the new level join the same `set`.
-      if (plan.auth) Object.assign(set, plan.auth.set, { [KEYS.migration]: set[KEYS.migration] || levelMarker(read) });
+      // D20: below the level, the auth and sync completion and the new level join
+      // the same `set`.
+      if (plan.auth) {
+        Object.assign(set, plan.auth.set, plan.syncSet || {}, { [KEYS.migration]: set[KEYS.migration] || levelMarker(read) });
+      }
       let quarantineRecord = plan.quarantineRecord;
       if (quarantine) {
         let backupKey = null;
@@ -220,21 +229,26 @@
       }
       let plan = planLoad(read, reuse);
       if (plan.row === 'read-failed') return { kind: 'read-failed' };
-      // The 'auth' row's rawKey is the auth plan's, kept by planLoad; its fields are always re-read.
-      if (reuse && plan.row !== 'auth' && reuse.row === plan.row && reuse.rawKey === plan.rawKey) {
+      // The 'complete' row's rawKey is the auth plan's, kept by planLoad; its fields are always re-read.
+      if (reuse && plan.row !== 'complete' && reuse.row === plan.row && reuse.rawKey === plan.rawKey) {
         plan = { ...plan, fields: reuse.fields, view: reuse.view };
       }
       if (plan.row === 'unsupported-schema') return { kind: plan.row, fields: plan.fields, authRaw: plan.authRaw };
       if (plan.row === 'ok') {
         return {
           kind: 'ok', fields: plan.fields, record: plan.record, quarantineRecord: plan.quarantineRecord, newQuarantine: false,
-          authRaw: plan.authRaw,
+          authRaw: plan.authRaw, syncRead: read,
         };
       }
       const write = await buildInitWrite(area, read, plan, grant);
-      // Its events are this page's own (Task 9; A1-8), registered before the set.
+      // Its events are this page's own, registered before the set.
       if (write.dataWritten) ownCids.add(write.record.cid);
       const ownAuth = write.set[KEYS.auth] !== undefined ? ctx.auth.noteOwnWrite(write.set[KEYS.auth]) : null;
+      const ownSync = ctx.sync.noteOwnWrite(write.set);
+      const revokeOwn = () => {
+        if (ownAuth) ownAuth.revoke();
+        ownSync.revoke();
+      };
       // The page failed closed while this ran (review Minor 1; A1-9: checked where the write is
       // issued, inside guardedWrite): a page-failed store writes nothing.
       let failed = false;
@@ -247,13 +261,13 @@
           return area.set(write.set);
         });
       } catch (err) {
-        if (ownAuth) ownAuth.revoke();
+        revokeOwn();
         if (isLockError(err, 'lock-lost')) return { kind: 'lock-lost' };
         console.warn('[Lithium] Failed to write the initial data record, store is read-only:', err);
         return { kind: 'read-failed' };
       }
       if (failed) {
-        if (ownAuth) ownAuth.revoke();
+        revokeOwn();
         return { kind: 'page-failed' };
       }
       // §8.1: the sp_ copies go only after the write that holds them succeeded.
@@ -265,6 +279,7 @@
         quarantineRecord: write.quarantineRecord,
         newQuarantine: write.newQuarantine,
         authRaw: write.set[KEYS.auth] !== undefined ? write.set[KEYS.auth] : read[KEYS.auth],
+        syncRead: { ...read, ...write.set },
       };
     }
 
@@ -305,6 +320,7 @@
       state.snapshot = freezeSnapshot(plan.fields);
       state.record = null;
       adoptQuarantine(plan.quarantineRecord);
+      ctx.sync.adoptLoaded(plan.syncRead);
       scheduleInitRetry();
       const events = [{ type: 'status' }];
       if (state.quarantined !== wasQuarantined) events.push({ type: 'quarantine' });
@@ -326,6 +342,7 @@
       state.readOnlyReason = null;
       setRecord(outcome.record || null, outcome.fields);
       adoptQuarantine(outcome.quarantineRecord);
+      ctx.sync.adoptLoaded(outcome.syncRead);
       const events = [{ type: 'status' }];
       const N = LithiumNormalize;
       if (wasPending && N.canonicalJson(shown) !== N.canonicalJson(state.snapshot.fields)) {
@@ -445,6 +462,7 @@
       if (plan.row === 'ok') {
         return applyLoaded({
           kind: 'ok', fields: plan.fields, record: plan.record, quarantineRecord: plan.quarantineRecord, authRaw: plan.authRaw,
+          syncRead: read,
         });
       }
       return initUnderLock(plan);

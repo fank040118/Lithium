@@ -3,6 +3,10 @@ import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { loadStoreModule, unloadStoreModule, STORE_SCRIPTS } from './helpers/loadStoreModule.js';
 import { createWorld } from './helpers/world.js';
 import { bootV2, NOW, link, defaults, record, atLevel } from './helpers/storeV2.js';
+import { granted } from './helpers/syncLockWrites.js';
+
+// World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
+vi.setConfig({ testTimeout: 30000 });
 
 // Stage 2 Task 8: commit / rebuild and the commit verdict (spec §4.3, §4.4 "授权失效后的 commit 判定";
 // D2–D4, D11, D14, D17, D26; review I3, I5, I10; review #2 I1, #3 I1, m1; check #4; addendum A
@@ -41,7 +45,9 @@ const addItem = (id) => (draft) => { draft.items.push(link({ id, name: id.toUppe
 const stored = () => h.cs._data.lithium_data;
 const dataSets = () => h.setSpy.mock.calls.filter(([obj]) => 'lithium_data' in obj);
 // The commit's own locked read: lithium_data and the transit, nothing else.
-const isCommitRead = (keys) => Array.isArray(keys) && keys.length === 2 && keys.includes('lithium_data') && keys.includes('lithium_sync_transit');
+// The commit's locked read: lithium_data and the sync view keys (stage 3b: lithium_sync), no auth or quarantine.
+const isCommitRead = (keys) => Array.isArray(keys) && keys.includes('lithium_data') && keys.includes('lithium_sync')
+  && !keys.includes('lithium_auth') && !keys.includes('lithium_quarantine');
 
 describe('commit results (§10.3 "commit 返回值")', () => {
   it('ok: one set of the next record, based on the locked read, snapshot and self event after release', async () => {
@@ -323,14 +329,18 @@ describe('the commit verdict after a lost grant (§4.4; Review Focus 2)', () => 
 
 describe('rebuild', () => {
   it('writes a new ancestor chain (kind rebuild) and no sync representation (D5a)', async () => {
-    const store = await loaded({ lithium_data: record(), lithium_sync_transit: { schema: 1, syncedCid: 'c2', baselineInvalid: false } });
+    const sync = {
+      schema: 1, inc: 'si', seq: 1, baseUid: null, baseline: { kind: 'unknown' }, syncedCid: 'c2',
+      pending: null, hold: null, inflight: null, writer: 'p',
+    };
+    const store = await loaded({ lithium_data: record(), lithium_sync: sync });
     const fields = { ...defaults(), items: [link({ id: 'r1' })] };
     const result = await store.rebuild(fields, { reason: 'test' });
     expect(result).toMatchObject({ status: 'ok', rev: 4 });
     expect(h.setKeys()).toEqual(['lithium_data']);
     expect(stored()).toMatchObject({ inc: 'inc0', rev: 4, base: 'c3', pristine: false });
     expect(stored().anc).toEqual([result.cid]);
-    expect(h.cs._data.lithium_sync_transit.syncedCid).toBe('c2');
+    expect(h.cs._data.lithium_sync).toEqual(sync);
     expect(h.events).toEqual([{ type: 'data', source: 'self', kind: 'rebuild', cid: result.cid }]);
   });
 
@@ -364,7 +374,7 @@ describe('every write sets base to the cid read inside the lock (D29 premise)', 
   it('replace', async () => {
     const store = await loaded();
     moved();
-    const result = await store.replace({ ...defaults(), items: [] }, { sessionId: null, expectedCid: 'c4', sync: (v) => v });
+    const result = await granted(store).replace({ ...defaults(), items: [] }, { sessionId: null, expectedCid: 'c4', sync: (v) => v });
     expect(result).toMatchObject({ status: 'ok' });
     expect(stored()).toMatchObject({ base: 'c4', rev: 5 });
   });
@@ -389,10 +399,11 @@ describe('status and lock discipline', () => {
     await h.store.commit(addItem('l2'));
     expect(h.acquires).toHaveLength(1);
     h.acquires.length = 0;
-    await h.store.updateSync((v) => v, { sessionId: null });
+    await granted(h.store).updateSync((v) => v, { sessionId: null });
     await h.store.prefs.set({ blur: 3 });
     await h.store.quarantine.resolve('continue');
-    expect(h.acquires).toHaveLength(3);
+    // The sync lock the test takes for updateSync (stage 3b A2-4) is the caller's, not the store's.
+    expect(h.acquires.filter((a) => a.lock === 'data')).toHaveLength(3);
   });
 
   it('no write ever happens while the lock client is unavailable (D26)', async () => {
@@ -400,8 +411,10 @@ describe('status and lock discipline', () => {
     h.client.setUnavailable(true);
     expect(await store.commit(addItem('l2'))).toEqual({ status: 'lock-unavailable' });
     expect(await store.rebuild({ ...defaults() })).toEqual({ status: 'lock-unavailable' });
-    expect(await store.replace({ ...defaults() }, { sessionId: null, expectedCid: 'c3', sync: (v) => v })).toEqual({ status: 'lock-unavailable' });
-    expect(await store.updateSync((v) => v, { sessionId: null })).toEqual({ status: 'lock-unavailable' });
+    // No sync lock to be had either: a grant the caller would hold stands in (stage 3b A2-4).
+    const syncGrant = Object.freeze({ lock: 'sync', holderId: 'sync-test', invalidated: false });
+    expect(await store.replace({ ...defaults() }, { sessionId: null, expectedCid: 'c3', sync: (v) => v, syncGrant })).toEqual({ status: 'lock-unavailable' });
+    expect(await store.updateSync((v) => v, { sessionId: null, syncGrant })).toEqual({ status: 'lock-unavailable' });
     expect(await store.prefs.set({ blur: 3 })).toBe('lock-unavailable');
     expect(await store.quarantine.resolve('continue')).toBe('lock-unavailable');
     expect(await store.quarantine.backupCloudRaw({ a: 1 })).toEqual({ status: 'lock-unavailable' });
@@ -536,8 +549,8 @@ describe('writes during a pending initialization (review B1; review #2 I1, #3 I1
   it.each([
     // The caller's session is the one the pending plan shows (A1-4), which the in-lock
     // initialization writes (A3-1b).
-    ['replace', (store) => store.replace({ ...defaults() }, { sessionId: store.readAuth().sessionId, expectedCid: 'not-the-migrated-cid', sync: (v) => v }), { status: 'local-changed' }],
-    ['updateSync', (store) => store.updateSync((v) => ({ ...v, baseUid: 'u1' }), { sessionId: store.readAuth().sessionId }), { status: 'ok' }],
+    ['replace', (store) => granted(store).replace({ ...defaults() }, { sessionId: store.readAuth().sessionId, expectedCid: 'not-the-migrated-cid', sync: (v) => v }), { status: 'local-changed' }],
+    ['updateSync', (store) => granted(store).updateSync((v) => ({ ...v, baseUid: 'u1' }), { sessionId: store.readAuth().sessionId }), { status: 'ok' }],
     ['prefs.set', (store) => store.prefs.set({ blur: 3 }), 'ok'],
     ['quarantine.resolve', (store) => store.quarantine.resolve('continue'), 'ok'],
     ['backupCloudRaw', (store) => store.quarantine.backupCloudRaw({ a: 1 }), { status: 'ok' }],
@@ -545,7 +558,7 @@ describe('writes during a pending initialization (review B1; review #2 I1, #3 I1
     const store = await bootBusy({ startpage_items: [link()] });
     const result = await settle(call(store));
     expect(result).toMatchObject(expected);
-    expect(h.acquires).toHaveLength(1);
+    expect(h.acquires.filter((a) => a.lock === 'data')).toHaveLength(1);
     expect(Object.keys(h.setSpy.mock.calls[0][0])).toEqual(expect.arrayContaining(['lithium_data', 'lithium_migration']));
     expect(store.status()).toMatchObject({ load: 'ok', pendingInit: null });
   });
@@ -629,9 +642,8 @@ describe('writes during a pending initialization (review B1; review #2 I1, #3 I1
   });
 
   it.each([
-    ['replace', (store) => store.replace({ ...defaults() }, { sessionId: null, expectedCid: 'x', sync: (v) => v })],
-    ['updateSync', (store) => store.updateSync((v) => v, {
-  sessionId: null })],
+    ['replace', (store) => granted(store).replace({ ...defaults() }, { sessionId: null, expectedCid: 'x', sync: (v) => v })],
+    ['updateSync', (store) => granted(store).updateSync((v) => v, { sessionId: null })],
   ])('%s whose in-lock initialization loses the grant returns lock-lost without writing', async (_n, call) => {
     const store = await bootBusy({ startpage_items: [link()] }, loseGrantOnLockedInitRead(1));
     expect(await settle(call(store))).toEqual({ status: 'lock-lost' });

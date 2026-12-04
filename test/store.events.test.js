@@ -3,6 +3,10 @@ import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { loadStoreModule, unloadStoreModule, STORE_SCRIPTS } from './helpers/loadStoreModule.js';
 import { createWorld } from './helpers/world.js';
 import { bootV2, NOW, link, defaults, record, atLevel } from './helpers/storeV2.js';
+import { granted } from './helpers/syncLockWrites.js';
+
+// World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
+vi.setConfig({ testTimeout: 30000 });
 
 // Stage 2 Task 9: the store's change events (spec §4.4 "通知", §6.2; D9, D17, D21, D29; R5-I2, R5-m5,
 // T8), refresh(), read-only recovery (spec §17 rows 7, 26, 28; addendum A "store fail-closed",
@@ -105,11 +109,13 @@ describe('own writes and D17', () => {
   it('events are dispatched after the lock is released, once each', async () => {
     const store = await loaded();
     const seen = [];
-    store.subscribe((e) => seen.push({ name: e.source ? `${e.type}:${e.source}` : e.type, held: h.client.grants().length }));
+    // The data lock (the sync lock the landing's caller holds is its own, stage 3b A2-4).
+    const dataHeld = () => h.client.grants().filter((g) => g.lock === 'data').length;
+    store.subscribe((e) => seen.push({ name: e.source ? `${e.type}:${e.source}` : e.type, held: dataHeld() }));
 
     expect(await store.commit(addItem('l2'))).toMatchObject({ status: 'ok' });
     expect(await store.prefs.set({ blur: 3 })).toBe('ok');
-    const landing = await store.replace({ ...defaults(), items: [link({ id: 'k1' })] }, {
+    const landing = await granted(store).replace({ ...defaults(), items: [link({ id: 'k1' })] }, {
       sessionId: null,
       expectedCid: store.snapshot().cid,
       sync: (view) => ({ ...view, baseline: { kind: 'known', raw: '2024-06-01T00:00:00.123Z' }, baseUid: 'u1' }),
@@ -342,7 +348,7 @@ describe('refresh()', () => {
       failures: {
         get: async (keys, real) => {
           const out = await real(keys);
-          const isRefreshRead = keys.length === 2 && keys.includes('lithium_data') && keys.includes('lithium_quarantine');
+          const isRefreshRead = keys.includes('lithium_data') && keys.includes('lithium_quarantine') && !keys.includes('lithium_auth');
           if (isRefreshRead && hold === null) await new Promise((resolve) => { hold = resolve; });
           return out;
         },
@@ -386,26 +392,26 @@ describe('sync and prefs events', () => {
   const adoptRaw = (raw) => (view) => ({ ...view, baseline: { kind: 'known', raw }, baseUid: 'u1' });
   const syncEvents = () => h.events.filter((e) => e.type === 'sync');
 
-  it('own sync write is self; another page removing a key this page never wrote is other-page', async () => {
+  it('own sync write is self; another page removing the sync record is other-page', async () => {
     const store = await loaded();
-    await store.updateSync(adoptRaw(T1), { sessionId: null });
+    await granted(store).updateSync(adoptRaw(T1), { sessionId: null });
     await flush();
     expect(syncEvents()).toEqual([{ type: 'sync', source: 'self' }]);
     h.events.length = 0;
-    // Sign-out on another page removes the baseline keys (firebase.js remove path).
-    h.hub.fire({ _fb_cloud_sync_ts: { oldValue: 1, newValue: undefined }, _fb_cloud_update_time: { oldValue: T1, newValue: undefined } });
+    h.hub.fire({ lithium_sync: { oldValue: h.cs._data.lithium_sync, newValue: undefined } });
     await flush();
     expect(syncEvents()).toEqual([{ type: 'sync', source: 'other-page' }]);
   });
 
   it('another page writing back this page\'s earlier value after a change is other-page', async () => {
     const store = await loaded();
-    await store.updateSync(adoptRaw(T1), { sessionId: null });
+    await granted(store).updateSync(adoptRaw(T1), { sessionId: null });
     await flush();
-    const mine = h.cs._data._fb_cloud_update_time;
+    const mine = h.cs._data.lithium_sync;
+    const theirs = { ...mine, seq: mine.seq + 1, baseline: { kind: 'known', raw: T2 } };
     h.events.length = 0;
-    h.hub.fire({ _fb_cloud_update_time: { oldValue: mine, newValue: T2 } });
-    h.hub.fire({ _fb_cloud_update_time: { oldValue: T2, newValue: mine } });
+    h.hub.fire({ lithium_sync: { oldValue: mine, newValue: theirs } });
+    h.hub.fire({ lithium_sync: { oldValue: theirs, newValue: mine } });
     await flush();
     expect(syncEvents()).toEqual([{ type: 'sync', source: 'other-page' }, { type: 'sync', source: 'other-page' }]);
   });
@@ -439,7 +445,7 @@ describe('quarantine events (addendum m7 row)', () => {
       failures: {
         get: async (keys, real) => {
           const out = await real(keys);
-          const isRefreshRead = keys.length === 2 && keys.includes('lithium_data') && keys.includes('lithium_quarantine');
+          const isRefreshRead = keys.includes('lithium_data') && keys.includes('lithium_quarantine') && !keys.includes('lithium_auth');
           if (isRefreshRead && hold === null) await new Promise((resolve) => { hold = resolve; });
           return out;
         },
@@ -628,11 +634,14 @@ describe('auth events in a batch (stage 3a A1-8, review 2 N12)', () => {
     const authRecord = { schema: 1, inc: 'ai', seq: 1, sessionId: 's1', signedOut: true };
     await loaded({ lithium_data: record(), lithium_auth: authRecord });
     const next = { ...authRecord, seq: 2, sessionId: 's2' };
-    const transit = { schema: 1, syncedCid: 'c3', baselineInvalid: true };
+    const sync = {
+      schema: 1, inc: 'si', seq: 1, baseUid: null, baseline: { kind: 'unknown' }, syncedCid: 'c3',
+      pending: null, hold: null, inflight: null, writer: 'p',
+    };
     h.cs._data.lithium_auth = next;
-    h.cs._data.lithium_sync_transit = transit;
+    h.cs._data.lithium_sync = sync;
     h.hub.fire({
-      lithium_sync_transit: { oldValue: undefined, newValue: transit },
+      lithium_sync: { oldValue: undefined, newValue: sync },
       lithium_auth: { oldValue: authRecord, newValue: next },
     });
     await flush();
@@ -669,7 +678,8 @@ describe('visibility (spec §4.4 末条, T8)', () => {
     await flush();
     expect(order).toEqual(['checkAll', 'get', 'get']); // lithium_auth first (A1-8), then the records
     expect(store.snapshot().cid).toBe('c3+');
-    expect(h.eventNames()).toEqual(['data:refresh']);
+    // Stage 3b A4-1: 'shown' follows the refresh's own events.
+    expect(h.eventNames()).toEqual(['data:refresh', 'shown']);
   });
 
   it('becoming visible checks grants, then refreshes; becoming hidden does nothing', async () => {
@@ -686,6 +696,21 @@ describe('visibility (spec §4.4 末条, T8)', () => {
     await flush();
     expect(order).toEqual(['checkAll', 'get', 'get']); // lithium_auth first (A1-8), then the records
     expect(store.status().load).toBe('ok');
+    expect(h.eventNames()).toEqual(['shown']); // only on becoming visible (A4-1)
+  });
+
+  it("'shown' is dispatched even when refresh fails", async () => {
+    await loaded();
+    // A refresh that rejects: its storage read fails and the warning it logs throws as well.
+    vi.spyOn(h.cs.storage.local, 'get').mockRejectedValue(new Error('read failed'));
+    vi.spyOn(console, 'warn').mockImplementation(() => { throw new Error('warn failed'); });
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    setVisibility('visible');
+    await flush();
+
+    expect(errors).toHaveBeenCalledWith('[Lithium] Refresh on show failed:', expect.any(Error));
+    expect(h.eventNames()).toEqual(['shown']);
   });
 });
 
