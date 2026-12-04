@@ -23,6 +23,14 @@ const opsSince = (world, n) => world.cloud.requests.slice(n).map((r) => r.op).fi
 
 afterEach(() => S.assertWorldsClean());
 
+// Stage 3b A1-5: refresh() reports a changed sync view, which the page adopts lock-free
+// (_afterSyncEvent, S2). The D5c cases hold that adoption back so only the in-lock D5c can adopt.
+const REFRESH_DATA_ONLY = `(async () => {
+  const real = _afterSyncEvent;
+  _afterSyncEvent = async () => {};
+  try { await LithiumStore.refresh(); } finally { _afterSyncEvent = real; }
+})()`;
+
 async function signedInPages(n, { items = [L1, L2] } = {}) {
   const world = S.newWorld();
   const doc = world.cloud.setDoc(S.UID, S.docFields(items));
@@ -232,6 +240,30 @@ describe('the in-flight list never blocks an upload (A3-2b items 2, N-1, N-2)', 
     const list = storedInflight(world);
     expect(list.map((e) => e.cidAtStart)).toEqual(cids.slice(1));
     expect(list.every((e) => e.uid === S.UID)).toBe(true);
+  });
+});
+
+describe('D5c on the I4 read (A3-1)', () => {
+  // B misses A's sync events and its lock-free adoption is held back (S2 suppressed), so only the
+  // in-lock D5c can take A's upload baseline.
+  it('page B adopts page A\'s upload baseline via D5c instead of a recovery pull', async () => {
+    const { world, pages: [a, b] } = await signedInPages(2);
+    world.storage.dropEvents(b.id, 1000);
+    await S.runSettled(world, a, editItem('l1', { name: 'FromA' }));
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    world.storage.dropEvents(b.id, 0);
+    await S.runSettled(world, b, REFRESH_DATA_ONLY);
+    expect(json(b, '_getCloudBaseline().baseline.raw')).not.toBe(world.cloud.getDoc(S.UID).updateTime);
+    const req0 = world.cloud.requests.length;
+
+    await S.runSettled(world, b, editItem('l2', { name: 'FromB' }));
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+
+    expect(opsSince(world, req0)).toEqual(['PATCH']);
+    expect(conflictOf(b)).toBeNull();
+    expect(cloudNames(world)).toEqual(['FromA', 'FromB']);
+    expect(json(b, '_getCloudBaseline().baseline.raw')).toBe(world.cloud.getDoc(S.UID).updateTime);
+    expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
   });
 });
 

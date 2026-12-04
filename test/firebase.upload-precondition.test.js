@@ -518,6 +518,9 @@ describe('§6.2 recovery pull after a failed precondition', () => {
     expect(hook.setCallsAtHook).toEqual([hook.setCalls]);
     expect(fb._isDirty()).toBe(true);
     expect(globalThis.showToast).not.toHaveBeenCalled();
+    // The conflict leaves the baseline as it was (upload-precondition-followups §1.2 (c)).
+    expect(fb._getCloudBaseline().baseline).toMatchObject({ kind: 'known', raw: SEED_UPDATE_TIME });
+    expect(storedBaselineRaw(storage)).toBe(SEED_UPDATE_TIME);
   });
 
   it('auto upload, cloud has the same content → up-to-date, clean, baseline = recovery GET', async () => {
@@ -651,6 +654,46 @@ describe('§6.2 recovery pull after a failed precondition', () => {
     expect(preconditionOf(patches[1].url)).toEqual({ exists: 'false' });
     expect(patchedItems(patches[1])).toEqual([canonLink('local')]);
   });
+  // upload-precondition-followups §1.2 (a): the recovery GET failing on the network.
+  it('a recovery GET network failure rejects with the baseline unchanged, still dirty, one PATCH', async () => {
+    const fb = loadFirebaseModule();
+    const { log, routes } = recordingRoutes({
+      get: async () => { throw new TypeError('Failed to fetch'); },
+      patch: preconditionFailed,
+    });
+    const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes });
+    await seedDirty(fb, storage);
+
+    await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'network' });
+    expect(log).toEqual(['PATCH', 'GET']);
+    expect(storedBaselineRaw(storage)).toBe(SEED_UPDATE_TIME);
+    expect(fb._getCloudBaseline().baseline).toMatchObject({ raw: SEED_UPDATE_TIME });
+    expect(fb._isDirty()).toBe(true);
+  });
+
+  // upload-precondition-followups §1.2 (b): a session change while the recovery GET is in flight.
+  it('a session change during the recovery GET ends session-changed with zero writes', async () => {
+    const fb = loadFirebaseModule();
+    let storage;
+    let atGet = null;
+    const { log, routes } = recordingRoutes({
+      get: async () => {
+        fb._resetSession();
+        atGet = JSON.stringify(storage._data);
+        return jsonResponse(200, cloudDoc(fb, [canonLink('cloud')]));
+      },
+      patch: preconditionFailed,
+    });
+    ({ storage } = await setupSignedInFirebase(fb, { extraRoutes: routes }));
+    await seedDirty(fb, storage);
+
+    await expect(fb.syncToCloud())
+      .resolves.toEqual({ ok: true, skipped: true, reason: 'session-changed' });
+    expect(log).toEqual(['PATCH', 'GET']);
+    expect(JSON.stringify(storage._data)).toBe(atGet);
+    expect(fb.fbGetSyncConflict()).toBeNull();
+  });
+
   it('a session change during the rejected PATCH skips the recovery pull', async () => {
     const fb = loadFirebaseModule();
     const { log, routes } = recordingRoutes({

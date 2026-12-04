@@ -1024,6 +1024,28 @@ function _sameBaseline(a, b) {
   return a.kind === 'known' && b.kind === 'known' && a.ns === b.ns;
 }
 
+// Stage 3b A3-1: this page's memory holds the stored sync view `view`: the
+// same baseline (Unknown included), baseline account and synced cid. The
+// in-flight list is not compared (review 4 m-5): another page's append of an
+// unknown outcome is no baseline change.
+function _memoryHoldsView(view) {
+  const stored = _baselineFromView(view.baseline);
+  const sameBaseline = stored.kind === 'unknown'
+    ? _cloudBaseline.kind === 'unknown'
+    : _sameBaseline(stored, _cloudBaseline);
+  return sameBaseline && (view.baseUid || null) === _baselineUid && (view.syncedCid || null) === _syncedCid;
+}
+
+// D5c (stage 3b A3-1): the stored sync view of the readConsistent `c` may be
+// adopted for this upload: no conflict pending here nor recorded (pending /
+// hold), nothing quarantined, a valid baseline of the signed-in account, and
+// the record is the synced one or descends from it. (The session is the
+// caller's check on the same read.)
+function _d5cHolds(c) {
+  return !_conflictPending && c.sync.pending === null && c.sync.hold === null && !c.quarantined
+    && c.baselineValid && (c.clean || c.descends);
+}
+
 // The first rows of the §8 table, which every task checks before it lands or
 // writes keys back, in this order (A2-6). Returns the skip reason, or null.
 function _checkStorageForWrite(read) {
@@ -1069,8 +1091,11 @@ function _recordOfConsistent(c) {
 
 // The §8 table for an upload body, top to bottom, first match wins. Pure.
 // mem: the in-memory baseline. exemptValueDiff (choose-local and the import
-// of choose-cloud): only the cleared rows apply; a differing or invalid
-// stored value does not trigger a recovery pull.
+// of choose-cloud): only the cleared rows apply.
+// Stage 3b A3-1 (review 1 I3): a stored baseline that differs from memory no
+// longer calls for a recovery pull here: with the sync lock held such a
+// difference comes from another page's upload, which the upload's I4 block
+// adopts by D5c (or sends to the recovery pull when D5c does not hold).
 // Deviation (plan, preflight D3): with exemptValueDiff an Unknown in-memory
 // baseline returns 'proceed' instead of 'baseline-pull' — choose-local sends
 // the raw string it captured at enqueue time, so the spec's "cannot happen"
@@ -1083,9 +1108,6 @@ function _decideUploadStorage(read, mem, { exemptValueDiff = false } = {}) {
   // Baseline keys gone while memory still holds one: another tab signed out.
   // Pulling would write the keys back, so stop without any request.
   if (!read.baselinePresent) return 'baseline-cleared';
-  if (!read.storedValid || !_sameBaseline(read.stored, mem)) {
-    return exemptValueDiff ? 'proceed' : 'recovery-pull';
-  }
   return 'proceed';
 }
 
@@ -2323,9 +2345,9 @@ async function _adoptCloudVersion(ctx, baseline, { syncedCid, markCloudReland = 
 }
 
 // Upload task body, after the dequeue guards (_dequeueGuard, spec §7.3 steps
-// 1–4): the step-5 guards, the §8 storage re-read, a baseline or recovery
+// 1–4): the step-5 guards, the §8 storage re-read, a baseline or compare
 // pull when it calls for one, then the PATCH with its recovery pull and retry
-// (_pushWithRecovery).
+// (_pushWithRecovery; D5c on its I4 read, stage 3b A3-1).
 // manual: explicit user upload (the manual button), which bypasses the
 // switch-pending and clean guards on purpose; the firewall still applies.
 // (Choose-local has its own body, _resolveLocalTask.)
@@ -2377,17 +2399,6 @@ async function _uploadTask(ctx, { manual }) {
     ctx.budget.baselineGet -= 1;
     const pull = await _pullCore(ctx, {
       mode: 'forced', trigger: 'baseline', compareWhenClean: manual || compareFirst, reuseStorageRead: true,
-      fastForward: true,
-    });
-    _noteJudged(ctx, pull);
-    const stop = _uploadStopAfterPull(pull);
-    if (stop) return stop;
-  } else if (decision === 'recovery-pull') {
-    // Storage disagrees with memory (another tab uploaded, or wrote an invalid
-    // value): adopt neither, re-pull with the recovery budget (§8, §7.5).
-    ctx.budget.recoveryGet -= 1;
-    const pull = await _pullCore(ctx, {
-      mode: 'forced', trigger: 'upload-precondition', compareWhenClean: manual || compareFirst, reuseStorageRead: true,
       fastForward: true,
     });
     _noteJudged(ctx, pull);
@@ -2482,7 +2493,9 @@ function _uploadAfterPull(pull) {
 
 // PATCH with recovery (spec §6.2, §7.5), shared by every task that uploads.
 // A precondition-class rejection is handled here, never thrown and never
-// toasted: one forced recovery pull in this same hold, then, when its outcome
+// toasted — and so is a D5c refusal on the I4 read (_pushCore's
+// recovery-needed, stage 3b A3-1, which spends the same recoveryGet budget):
+// one forced recovery pull in this same hold, then, when its outcome
 // still calls for an upload, one retry PATCH against the baseline that pull
 // wrote. Each step is bounded by ctx.budget; running out returns
 // retry-exhausted with the local state left dirty. Other errors propagate.
@@ -2514,7 +2527,9 @@ async function _pushWithRecovery(ctx, {
     _lastSyncError = null;
     _updateSyncUI();
     try {
-      return await _pushCore(ctx, { precondition: pre, requireDescent, manual });
+      // Stage 3b A3-1 (review 2 I-B, review 3 n-2): D5c only for the upload task's PATCHes.
+      const r = await _pushCore(ctx, { precondition: pre, requireDescent, manual, d5c: requireDescent });
+      if (r.reason !== 'recovery-needed') return r;
     } catch (err) {
       if (!_isPreconditionError(err?.code)) throw err;
     }
@@ -2590,6 +2605,13 @@ function _descentRefusal(ctx, record, manual, c) {
 // it appends the upload's in-flight entry before the PATCH under the task's
 // sync grant (A2-8, A3-2) and sends nothing when that write is not made
 // (lock-lost: the grant is gone).
+// d5c (stage 3b A3-1; the upload task's PATCHes only, d5c = requireDescent):
+// a stored sync view other than this page's memory (another page uploaded or
+// landed) is adopted on this same read when D5c holds (_d5cHolds), and the
+// PATCH goes out against it; otherwise { uploaded: false, reason:
+// 'recovery-needed' }, which _pushWithRecovery answers with its recovery pull.
+// Choose-local and choose-cloud's import never judge D5c: their explicit or
+// captured precondition is the server's to judge.
 // precondition: explicit { updateTime } | { exists: false }; defaults to the
 // in-memory baseline at send time.
 // requireDescent (rulings R-T13d, R-T13e): the B2 / fork condition is judged
@@ -2605,7 +2627,7 @@ function _descentRefusal(ctx, record, manual, c) {
 // (_storeStateRefusal). With requireDescent a clean / pristine record is not
 // PATCHed either (_descentRefusal). manual: the manual button's upload, which
 // may send a clean or pristine record.
-async function _pushCore(ctx, { precondition, requireDescent = false, manual = false } = {}) {
+async function _pushCore(ctx, { precondition, requireDescent = false, manual = false, d5c = false } = {}) {
   const token = await _getToken();
   const stopIdle = (reason) => {
     _syncState = 'idle';
@@ -2639,6 +2661,13 @@ async function _pushCore(ctx, { precondition, requireDescent = false, manual = f
   // already catches that) is never sent.
   const storedBaseline = _baselineFromView(c.sync.baseline);
   if (!precondition && storedBaseline.kind === 'unknown') return stopIdle('baseline-cleared');
+  if (d5c && !_memoryHoldsView(c.sync)) {
+    if (!_d5cHolds(c)) return stopIdle('recovery-needed');
+    // D5c: the record descends from the stored synced version (or is it):
+    // adopt that view; the PATCH below is sent against its baseline. A clean
+    // record then ends as clean (_descentRefusal), sending nothing.
+    _adoptSyncView(c.sync, ctx.epoch);
+  }
   const pre = precondition ?? _preconditionFromBaseline(storedBaseline);
   const uid = _uid;
   // Edits made after this point (while the request is in flight) get a new

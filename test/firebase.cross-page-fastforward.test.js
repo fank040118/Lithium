@@ -131,7 +131,9 @@ describe('R-DC1: cross-page descendant fast-forward', () => {
     expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
   });
 
-  it('stale in-memory baseline (sync events missed): the recovery pull fast-forwards and the PATCH succeeds', async () => {
+  // Stage 3b A3-1: the §8 re-read no longer sends a stale memory to a recovery pull; the upload's I4
+  // read adopts the stored view by D5c and PATCHes against it, with no GET.
+  it('stale in-memory baseline (sync events missed): D5c adopts the stored view and the PATCH succeeds', async () => {
     const { world, pages: [a, b] } = await signedInPages(2);
     // A misses B's storage events, so its memory keeps the old baseline and synced cid.
     world.storage.dropEvents(a.id, 1000);
@@ -147,7 +149,7 @@ describe('R-DC1: cross-page descendant fast-forward', () => {
     await world.clock.advance(S.DEBOUNCE_MS * 3);
 
     expect(conflictOf(a)).toBeNull();
-    expect(opsSince(world, req0)).toEqual(['GET', 'PATCH']);
+    expect(opsSince(world, req0)).toEqual(['PATCH']);
     expect(cloudNames(world)).toEqual(['FromA', 'FromB']);
     expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
   });
@@ -261,11 +263,16 @@ describe('R-DC1: cross-page descendant fast-forward', () => {
     expect(cloudNames(world)).toEqual(['One', 'FromB']);
   });
 
-  it('manual upload still compares (conflict)', async () => {
+  // Stage 3b A3-1: a manual upload is an upload task (d5c = requireDescent): its dirty descendant of
+  // the stored synced version is sent against the stored baseline, as with a current memory; only a
+  // rejected PATCH would compare (compareWhenClean on its recovery pull).
+  it('manual upload of a dirty descendant adopts the stored view by D5c and uploads', async () => {
     const { world, a } = await eligibleState();
+    const req0 = world.cloud.requests.length;
     await S.runSettled(world, a, 'syncToCloud({ force: true })');
-    expect(conflictOf(a)).not.toBeNull();
-    expect(cloudNames(world)).toEqual(['One', 'FromB']);
+    expect(conflictOf(a)).toBeNull();
+    expect(opsSince(world, req0)).toEqual(['PATCH']);
+    expect(cloudNames(world)).toEqual(['FromA', 'FromB']);
   });
 
   it('choose-cloud still lands the cloud side', async () => {

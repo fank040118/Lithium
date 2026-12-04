@@ -142,9 +142,10 @@ describe('§8 re-read through readConsistent (stage 3b A2-6)', () => {
     ['invalid sync record', { sync: null }, 'known', 'baseline-cleared', 'baseline-cleared'],
     ['invalid sync record', { sync: null }, 'unknown', 'baseline-pull', 'proceed'],
     ['valid stored', {}, 'unknown', 'baseline-pull', 'proceed'],
-    ['differs', { sync: { baseline: { kind: 'known', raw: OTHER_TS } } }, 'known', 'recovery-pull', 'proceed'],
-    ['absent vs known', { sync: { baseline: { kind: 'absent' } } }, 'known', 'recovery-pull', 'proceed'],
-    ['known vs absent', {}, 'absent', 'recovery-pull', 'proceed'],
+    // Stage 3b A3-1 (review 1 I3): a differing stored value proceeds; the upload's I4 read judges D5c.
+    ['differs', { sync: { baseline: { kind: 'known', raw: OTHER_TS } } }, 'known', 'proceed', 'proceed'],
+    ['absent vs known', { sync: { baseline: { kind: 'absent' } } }, 'known', 'proceed', 'proceed'],
+    ['known vs absent', {}, 'absent', 'proceed', 'proceed'],
     ['same', {}, 'known', 'proceed', 'proceed'],
     ['same instant, other digits', { sync: { baseline: { kind: 'known', raw: '2024-01-01T00:00:00.000000000Z' } } }, 'known', 'proceed', 'proceed'],
     ['same absent', { sync: { baseline: { kind: 'absent' } } }, 'absent', 'proceed', 'proceed'],

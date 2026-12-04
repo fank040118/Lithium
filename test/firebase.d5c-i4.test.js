@@ -35,8 +35,6 @@ const LOSSY = [canonLink('cloud'), { id: 'x', type: 'mystery', name: 'Future' }]
 
 const okPatch = async () => jsonResponse(200, { updateTime: PATCH_TS });
 const networkFail = async () => { throw new TypeError('Failed to fetch'); };
-const preconditionFailed = async () =>
-  jsonResponse(400, { error: { status: 'FAILED_PRECONDITION', message: 'FAILED_PRECONDITION' } });
 
 function cloudDoc(fb, items, updateTime = CLOUD_V2) {
   return {
@@ -107,6 +105,121 @@ afterEach(() => {
     delete globalThis[name];
   }
   document.body.innerHTML = '';
+});
+
+describe('D5c on the I4 read (A3-1)', () => {
+  it('the §8 re-read no longer pre-empts D5c with a recovery pull', async () => {
+    const { fb, net, storage } = await setup();
+    storeBaseline(storage, OTHER_TS); // another page uploaded; this page never heard of it
+    expect(memRaw(fb)).toBe(SEED_UPDATE_TIME);
+
+    await expect(fb.syncToCloud()).resolves.toMatchObject({ skipped: false });
+
+    expect(net.log).toEqual(['PATCH']);
+    expect(net.patches[0].pre).toEqual({ updateTime: OTHER_TS });
+    expect(memRaw(fb)).toBe(PATCH_TS);
+  });
+
+  it('D5c is judged on the I4 read and a mismatch goes to the recovery pull', async () => {
+    const { fb, net, storage } = await setup();
+    // Between the §8 re-read and the I4 read: another page's write the D5c conditions refuse.
+    net.onToken = () => patchStoredSync(storage, { baseline: { kind: 'known', raw: OTHER_TS }, pending: { stage4: true } });
+    net.get = async () => jsonResponse(200, cloudDoc(fb, [canonLink('cloud')], CLOUD_V2));
+
+    await fb.syncToCloud();
+
+    expect(net.log[0]).toBe('GET');
+  });
+
+  const refusals = [
+    ['a pending conflict recorded in the sync record', (storage) => patchStoredSync(storage, { pending: { stage4: true } })],
+    ['a hold recorded in the sync record', (storage) => patchStoredSync(storage, { hold: { stage4: true } })],
+    ['the baseline of another uid', (storage) => patchStoredSync(storage, { baseUid: 'other-uid' })],
+    ['a record that does not descend from the stored synced cid', (storage) => patchStoredSync(storage, { syncedCid: 'elsewhere' })],
+  ];
+  it.each(refusals)('D5c is refused for %s: no PATCH before the recovery GET', async (_name, change) => {
+    const { fb, net, storage } = await setup();
+    net.onToken = () => {
+      storeBaseline(storage, OTHER_TS);
+      change(storage);
+    };
+    net.get = async () => jsonResponse(200, cloudDoc(fb, [canonLink('cloud')], CLOUD_V2));
+
+    await fb.syncToCloud({ force: true }).catch(() => {});
+
+    expect(net.log[0]).toBe('GET');
+    expect(memRaw(fb)).not.toBe(OTHER_TS);
+  });
+
+  it('D5c is refused while the stored record is quarantined', async () => {
+    const { fb, net, storage, store } = await setup();
+    let quarantined = false;
+    wrapConsistent(store, (c) => ({ ...c, quarantined: quarantined || c.quarantined }));
+    net.onToken = () => {
+      storeBaseline(storage, OTHER_TS);
+      quarantined = true;
+    };
+    net.get = async () => jsonResponse(200, cloudDoc(fb, [canonLink('cloud')], CLOUD_V2));
+
+    await fb.syncToCloud().catch(() => {});
+
+    expect(net.log[0]).toBe('GET');
+    expect(net.patches).toEqual([]);
+  });
+
+  it('a D5c recovery spends the recoveryGet budget', async () => {
+    const { fb, net, store } = await setup();
+    // Every read shows a stored view D5c refuses (another page keeps moving it, with a pending).
+    wrapConsistent(store, (c) => ({
+      ...c, sync: { ...c.sync, baseline: { kind: 'known', raw: OTHER_TS }, pending: { stage4: true } },
+    }));
+
+    await expect(fb.syncToCloud()).resolves.toEqual({ ok: true, skipped: true, reason: 'retry-exhausted' });
+
+    // The one recovery GET (an empty cloud, so the upload goes on), then the budget is spent.
+    expect(net.log).toEqual(['GET']);
+  });
+
+  it('a clean record after D5c adoption sends no PATCH', async () => {
+    const { fb, net, storage } = await setup();
+    // Another page uploaded exactly this record meanwhile.
+    net.onToken = () => patchStoredSync(storage, { baseline: { kind: 'known', raw: OTHER_TS }, syncedCid: cidNow() });
+
+    await expect(fb.syncToCloud()).resolves.toEqual({ ok: true, skipped: true, reason: 'clean' });
+
+    expect(net.log).toEqual([]);
+    expect(memRaw(fb)).toBe(OTHER_TS);
+    expect(fb._isDirty()).toBe(false);
+  });
+
+  it('choose-local after another page\'s upload PATCHes with its captured precondition', async () => {
+    const { fb, net, storage } = await setup();
+    net.get = async () => jsonResponse(200, cloudDoc(fb, [canonLink('cloud')], CLOUD_V1));
+    await fb.syncFromCloud({ mode: 'forced' });
+    expect(fb.fbGetSyncConflict()).toMatchObject({ cloudRaw: CLOUD_V1 });
+    storeBaseline(storage, OTHER_TS);
+    net.log.length = 0;
+
+    await expect(fb.fbResolveSyncConflict('local')).resolves.toEqual({ ok: true });
+
+    expect(net.log).toEqual(['PATCH']);
+    expect(net.patches[0].pre).toEqual({ updateTime: CLOUD_V1 });
+  });
+
+  it('choose-cloud\'s import is not stopped by a differing stored view', async () => {
+    const { fb, net, storage } = await setup();
+    net.get = async () => jsonResponse(200, cloudDoc(fb, [canonLink('cloud')], CLOUD_V1));
+    await fb.syncFromCloud({ mode: 'forced' });
+    expect(fb.fbGetSyncConflict()).not.toBeNull();
+    net.get = async () => jsonResponse(404, {});
+    storeBaseline(storage, OTHER_TS);
+    net.log.length = 0;
+
+    await fb.fbResolveSyncConflict('cloud');
+
+    expect(net.log).toEqual(['GET', 'PATCH']);
+    expect(net.patches[0].pre).toEqual({ exists: 'false' });
+  });
 });
 
 describe('the in-flight append ends segment 1 (A3-2, A2-8)', () => {

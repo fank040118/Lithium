@@ -157,9 +157,10 @@ describe('_decideUploadStorage: the §8 table (§10.1-15)', () => {
     ['4 keys missing', MISSING, UNKNOWN, 'baseline-pull', 'proceed'],
     ['5 valid stored', read(), UNKNOWN, 'baseline-pull', 'proceed'],
     ['5 invalid stored', INVALID, UNKNOWN, 'baseline-pull', 'proceed'],
-    ['6 differs', read({ stored: KNOWN_OTHER }), KNOWN, 'recovery-pull', 'proceed'],
-    ['6 absent vs known', read({ stored: ABSENT }), KNOWN, 'recovery-pull', 'proceed'],
-    ['6 known vs absent', read(), ABSENT, 'recovery-pull', 'proceed'],
+    // Stage 3b A3-1 (review 1 I3): a differing stored value proceeds; the upload's I4 read judges D5c.
+    ['6 differs', read({ stored: KNOWN_OTHER }), KNOWN, 'proceed', 'proceed'],
+    ['6 absent vs known', read({ stored: ABSENT }), KNOWN, 'proceed', 'proceed'],
+    ['6 known vs absent', read(), ABSENT, 'proceed', 'proceed'],
     ['6 invalid stored (§17 row 10)', INVALID, KNOWN, 'baseline-cleared', 'baseline-cleared'],
     ['6 invalid stored (§17 row 10)', INVALID, ABSENT, 'baseline-cleared', 'baseline-cleared'],
     ['7 same', read(), KNOWN, 'proceed', 'proceed'],
@@ -261,7 +262,10 @@ describe('§8 re-read in the upload body', () => {
     expect(log).toEqual(['GET', 'GET', 'PATCH']);
   });
 
-  it('another tab wrote a new baseline → one recovery GET; the PATCH uses the GET raw string; a second failure is retry-exhausted', async () => {
+  // Stage 3b A3-1: the other tab's baseline is adopted by D5c on the I4 read (no GET first); its
+  // rejection takes the one recovery GET, and the retry against the GET raw string failing too is
+  // retry-exhausted.
+  it('another tab wrote a new baseline → D5c PATCHes against it; on rejection one recovery GET, then the GET raw string; a second failure is retry-exhausted', async () => {
     const fb = loadFirebaseModule();
     // The cloud has the local content but no clocks field: it lands, and the
     // skipped field re-dirties the state so the upload goes on to PATCH.
@@ -275,8 +279,9 @@ describe('§8 re-read in the upload body', () => {
 
     await expect(fb.syncToCloud())
       .resolves.toEqual({ ok: true, skipped: true, reason: 'retry-exhausted' });
-    expect(log).toEqual(['GET', 'PATCH']);
-    expect(preconditionOf(patches[0].url)).toEqual({ updateTime: CLOUD_TS });
+    expect(log).toEqual(['PATCH', 'GET', 'PATCH']);
+    expect(preconditionOf(patches[0].url)).toEqual({ updateTime: OTHER_TAB_TS });
+    expect(preconditionOf(patches[1].url)).toEqual({ updateTime: CLOUD_TS });
     expect(fb._isDirty()).toBe(true);
   });
 
@@ -309,6 +314,54 @@ describe('§8 re-read in the upload body', () => {
 
     await expect(upload).resolves.toEqual({ ok: true, skipped: true, reason: 'session-changed' });
     expect(log.filter((x) => x === 'PATCH')).toHaveLength(0);
+  });
+});
+
+// upload-precondition-followups §1.2 "stage 7 integration cases", as the rows read since stage 3b
+// A3-1: a differing stored baseline no longer pre-empts the upload with a recovery pull; the upload's
+// I4 read adopts it by D5c or, when D5c does not hold, sends the upload to its recovery pull.
+describe('§8 rows 6 end to end (stage 3b A3-1)', () => {
+  it('an invalid stored sync record with a Known memory stops as baseline-cleared, with no request', async () => {
+    const fb = loadFirebaseModule();
+    const { routes, log } = recordingRoutes();
+    const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes });
+    await seedDirty(fb, storage);
+    storage._data.lithium_sync = { schema: 1, junk: true };
+
+    await expect(fb.syncToCloud()).resolves.toEqual({ ok: true, skipped: true, reason: 'baseline-cleared' });
+    expect(log).toEqual([]);
+  });
+
+  it('a D5c refusal\'s recovery pull finding the local content adopts it silently: up-to-date', async () => {
+    const fb = loadFirebaseModule();
+    // Canonical content on both sides (grid 8, a full link), so the landing needs no resync.
+    const local = [{ id: 'local', type: 'link', name: '', size: '1x1' }];
+    const doc = cloudDoc(fb, local);
+    doc.fields.grid_columns = fb._toFV(8);
+    const { routes, log } = recordingRoutes({ get: getDoc(doc) });
+    const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes, gridColumns: 8 });
+    await seedDirty(fb, storage, local);
+    // Another page's write D5c does not take (a recorded pending).
+    patchStoredSync(storage, { baseline: { kind: 'known', raw: OTHER_TAB_TS }, pending: { stage4: true } });
+
+    await expect(fb.syncToCloud()).resolves.toEqual({ ok: true, skipped: true, reason: 'up-to-date' });
+    expect(log).toEqual(['GET']);
+    expect(fb._isDirty()).toBe(false);
+    expect(fb.fbGetSyncConflict()).toBeNull();
+    expect(storedBaselineRaw(storage)).toBe(CLOUD_TS);
+  });
+
+  it('memory Absent with a stored Known: D5c adopts the stored baseline and PATCHes against it', async () => {
+    const fb = loadFirebaseModule();
+    const { routes, log, patches } = recordingRoutes();
+    const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes, baseline: 'absent' });
+    await seedDirty(fb, storage);
+    storeBaseline(storage, OTHER_TAB_TS);
+    expect(fb._getCloudBaseline().baseline.kind).toBe('absent');
+
+    await expect(fb.syncToCloud()).resolves.toMatchObject({ ok: true, skipped: false });
+    expect(log).toEqual(['PATCH']);
+    expect(preconditionOf(patches[0].url)).toEqual({ updateTime: OTHER_TAB_TS });
   });
 });
 
