@@ -569,13 +569,13 @@ describe('a sync view read that ends with readiness dropped (final fix 3 N2, wor
   });
 });
 
-// R4-7 (addendum B 0.9, A2-6): the resolved-switch rule needs the view read under this page's
-// stored session; a view written under another session (this page has not followed it yet) is
-// not adopted and does not clear the switch conflict.
-describe('the resolved-switch rule and the stored session (R4-7, world)', () => {
+// R4-7 (addendum B 0.9, A2-6), stage 4 (A1-6, S2): this page follows a sync view only when it was
+// read under this page's stored session; a view written under another session (this page has not
+// followed it yet) is not adopted and leaves the mirrored switch pending as it was.
+describe('a view of another session and the mirrored pending (R4-7, A1-6, world)', () => {
   afterEach(() => S.assertWorldsClean());
 
-  it('the resolved-switch rule ignores a view written under another session', async () => {
+  it('a view of another session leaves the mirror and the baseline account', async () => {
     const accounts = { 'b@example.com': { password: 'pw', uid: 'uid-b' } };
     const world = S.newWorld({ accounts });
     world.storage.seed(seedStoreRecords(S.docFields(S.LOCAL_ITEMS), { dirty: true, baseUid: 'uid-a' }));

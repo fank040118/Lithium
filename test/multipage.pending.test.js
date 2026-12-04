@@ -262,16 +262,26 @@ describe('the pending badge and the direct open (A1-6)', () => {
   });
 
   it('the sidebar\'s Upload button on another page opens the dialog directly, with no request', async () => {
-    const { world, others: [b] } = await sharedConflict(2);
+    const { world, opener, others: [b] } = await sharedConflict(2);
+    // The initiator holds the sync lock: an upload queued on B (the guard's re-open) would wait for
+    // it and open nothing yet; the direct open does not wait.
+    opener.run(`globalThis.__syncHeld = false;
+      LithiumStore.withSyncLock(() => new Promise((resolve) => { globalThis.__syncHeld = true; globalThis.__releaseSync = resolve; }));`);
+    await advanceUntil(world, () => opener.run('__syncHeld'));
     const req0 = world.cloud.requests.length;
     const w0 = world.storage.writes.length;
+    b.run('globalThis.__uploads = 0; (() => { const orig = syncToCloud; syncToCloud = (...a) => { __uploads += 1; return orig(...a); }; })();');
 
     b.document.getElementById('sync-upload-btn').click();
     await world.clock.advance(200);
 
     expect(dialogOpen(b)).toBe(true);
+    expect(b.run('__uploads')).toBe(0);
+    expect(debugOf(b).syncBusy).toBe(false);
     expect(cloudOps(world, req0)).toEqual([]);
     expect(syncWritesBy(world, b, w0)).toEqual([]);
+    opener.run('__releaseSync()');
+    await world.clock.advance(200);
   });
 
   it('on a quarantined page the click asks the quarantine question again instead', async () => {

@@ -374,7 +374,7 @@ describe('§10.3: the session changes on another page while a task waits for the
       await S.runSettled(world, b, 'fbSignOut()');
       await S.signInThroughForm(world, b, 'b@example.com');
     }],
-  ])('%s on page B while page A\'s upload waits for the sync lock: A ends session-changed, no request, no write', async (_, change) => {
+  ])('%s on page B while page A\'s upload waits for the sync lock: A ends session-changed, no request, no write', async (name, change) => {
     const accounts = { 'user@example.com': { password: 'pw', uid: S.UID }, 'b@example.com': { password: 'pw', uid: 'uid-b' } };
     const { world, pages: [a, b], net } = await signedInPages(2, { accounts });
     await S.runSettled(world, a, editItem('l1', { name: 'FromA' }));
@@ -394,11 +394,20 @@ describe('§10.3: the session changes on another page while a task waits for the
     expect(result().r).toMatchObject({ skipped: true, reason: 'session-changed' });
     expect(net.log.slice(n0).filter((e) => e.page === a.id && e.op === 'PATCH')).toEqual([]);
     expect(writesBy(world, a, w0).filter((w) => w.keys.includes('lithium_data'))).toEqual([]);
-    // Stage 4: after the switch, A's follow pull of the new session records the switch pending in
-    // the sync record (A1-3; before stage 4 it lived in A's memory). That is the new session's own
-    // write; the old session's task wrote nothing.
-    const syncWrites = writesBy(world, a, w0).filter((w) => w.keys.includes('lithium_sync'));
-    if (syncWrites.length > 0) {
+    // Stage 4: the old session's task wrote nothing. Every lithium_sync write of A comes after the
+    // last auth write (B's sign-out, or its sign-in to uid-b): after the switch, A's follow pull of
+    // the new session records the switch pending in the sync record (A1-3; before stage 4 it lived
+    // in A's memory); after a sign-out A has no session to write for.
+    const after = world.storage.writes.slice(w0);
+    const lastAuth = after.findLastIndex((w) => w.area === 'local' && w.keys.includes('lithium_auth'));
+    expect(lastAuth).toBeGreaterThanOrEqual(0);
+    const syncWriteAt = after.flatMap((w, i) => (w.ctxId === a.id && w.area === 'local' && w.keys.includes('lithium_sync') ? [i] : []));
+    expect(syncWriteAt.every((i) => i > lastAuth)).toBe(true);
+    if (name === 'sign-out') {
+      expect(syncWriteAt).toEqual([]);
+      expect(storedSync(world).pending).toBeNull();
+    } else {
+      expect(syncWriteAt.length).toBeGreaterThan(0);
       expect(storedSync(world).pending).toMatchObject({
         uid: 'uid-b', sessionId: stored(world).lithium_auth.sessionId, info: { isAccountSwitch: true },
       });

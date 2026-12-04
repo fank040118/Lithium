@@ -713,8 +713,8 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
 
     it('a stale keep-local on a page whose record became pristine uploads nothing', async () => {
       const { world, pages: [a, b] } = await switchedPages('dirty', { pages: 2 });
-      // B's store follows A's write; its sync-view handling (the resolved-switch rule) is left out,
-      // so its dialog still offers keep-local with the cid it rendered.
+      // B's store follows A's write; its sync-view handling (following the stored pending, A1-6) is
+      // left out, so its dialog still offers keep-local with the cid it rendered.
       b.run('_afterSyncEvent = async () => {}');
       await clickSettled(world, a, 'sync-conflict-use-cloud');
       expect(b.run('LithiumStore.snapshot().pristine')).toBe(true);
@@ -793,7 +793,7 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
       await world.clock.advance(200);
       // Another page resolved the switch: the view names the new account and the stored pending is
       // cleared in the same write (stage 4, A1-5; before stage 4 A inferred the resolution from the
-      // account alone, the retired resolved-switch rule). A raw write stands in for that resolution
+      // account alone, a rule retired by S2). A raw write stands in for that resolution
       // outside the sync lock (see the test above).
       await S.runSettled(world, b, rawSyncWrite("baseUid: 'uid-b', pending: null"));
       await world.clock.advance(200);

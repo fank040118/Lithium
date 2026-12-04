@@ -1741,6 +1741,12 @@ function _mirrorOwnPending(view, sessionId, authSessionId, epoch = _authEpoch) {
   return p;
 }
 
+// What the page shows of a pending (the badge, the sidebar, the dialog's variant): its id and
+// whether it is declined; null for none. Two equal keys show the same.
+function _pendingShown(p) {
+  return p ? `${p.id}:${p.info.declined === true}` : null;
+}
+
 // What a caller sees of a stored pending: its info with its id and kind (a copy; never the owner
 // fields).
 function _pendingInfo(p) {
@@ -1793,7 +1799,7 @@ function _reopensKeptPending(ctx, info) {
 async function _writePending(ctx, info) {
   clearTimeout(_syncTimer);
   _syncTimer = null;
-  const kind = info.isAccountSwitch && _isConflictCloudAbsent(info) ? 'import' : 'conflict';
+  const kind = _isSwitchEmptyConflict(info) ? 'import' : 'conflict';
   const stored = _conflictPending;
   const sameVersion = !!stored && stored.kind === kind
     && stored.info.cloudState === info.cloudState && stored.info.cloudRaw === info.cloudRaw;
@@ -2441,7 +2447,11 @@ async function _dequeueGuard(task, ctx) {
   ctx.storageRead = read;
   _noteSwitching(ctx, read.consistent);
   // The mirror follows this in-lock read (A1-5); step 4 below decides on it.
+  // The badge, the sidebar and an open dialog follow a mirror it moved at once
+  // (the task body may show nothing of its own).
+  const shownBefore = _pendingShown(_conflictPending);
   const pending = _mirrorOwnPending(read.view, ctx.sessionId, read.consistent.authSessionId, ctx.epoch);
+  if (_pendingShown(pending) !== shownBefore) _updateSyncUI();
   // Second line of defence: the public entry points already reject a
   // signed-out caller before queueing (preflight C3).
   // Deleting an account does not need a verified email (its Firestore DELETE
@@ -3745,8 +3755,14 @@ async function _afterSyncEvent() {
     if (!read.view) return;
     untouched = seq === _syncViewSeq;
   }
+  if (!untouched) {
+    // Overlapped twice: memory is left to those writers, but a mirrored
+    // pending is checked again later (it may be one they never read).
+    if (_conflictPending) _armPendingRecheck();
+    else _clearPendingRecheck();
+    return;
+  }
   _clearPendingRecheck();
-  if (!untouched) return;
   const view = read.view;
   const ownSession = _readUnderOwnSession(read);
   if (ownSession) {
