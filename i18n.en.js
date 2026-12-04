@@ -69,6 +69,8 @@
           formatTooNew: 'Cloud data is from a newer version; sync paused. Update the extension',
         },
         conflictHint: 'Local and cloud data differ, so auto-sync is paused. Click Upload to choose again.',
+        alertBadgeAria: 'Unresolved sync conflict: open the choice',
+        alertBadgeAriaImport: 'This device\'s data is not synced to this account yet: open the choice',
       },
     },
 

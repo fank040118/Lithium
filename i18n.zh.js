@@ -69,6 +69,8 @@
           formatTooNew: '云端数据来自更新版本，同步已暂停；请更新扩展',
         },
         conflictHint: '本地与云端不一致，自动同步已暂停。点「上传」重新打开选择窗口。',
+        alertBadgeAria: '同步冲突未解决，打开选择窗口',
+        alertBadgeAriaImport: '本机数据尚未同步到此账户，打开选择窗口',
       },
     },
 

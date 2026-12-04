@@ -216,3 +216,97 @@ describe('the sign-in page and a follower (A1-3 kept, A1-7)', () => {
     expect(json(b, '_conflictInfo.id')).toBe(pending.id);
   });
 });
+
+// A1-6 temporary UI: the badge in the collapsed sidebar's visible strip, on every page mirroring
+// the pending; it and the sidebar's Upload button open the dialog at once (no task, no request, no
+// lock), after the dequeue guard's checks. Clipping, stacking and colour are for the real browser
+// check of the stage 4 acceptance; here only visibility, the click and its not reaching the sidebar.
+describe('the pending badge and the direct open (A1-6)', () => {
+  const badge = (page) => page.document.getElementById('sync-alert-badge');
+  const badgeShown = (page) => !badge(page).classList.contains('hidden');
+  const sidebarOpen = (page) => page.document.getElementById('left-sidebar').classList.contains('is-open');
+  const handleExpanded = (page) => page.document.getElementById('left-sidebar-handle').getAttribute('aria-expanded');
+  function watchToasts(page) {
+    page.run(`globalThis.__toasts = [];
+      (() => { const show = showToast; showToast = (m, v) => { __toasts.push([m, v]); return show(m, v); }; })();`);
+  }
+
+  it('shows on every page while the pending is stored, with the kind\'s label, and goes when it is resolved', async () => {
+    const { world, pages, opener } = await sharedConflict(2);
+    for (const page of pages) {
+      expect(badgeShown(page)).toBe(true);
+      expect(badge(page).getAttribute('aria-label')).toBe(page.run("t('sidebar.sync.alertBadgeAria')"));
+    }
+    expect(await S.runSettled(world, opener, "fbResolveSyncConflict('cloud')")).toEqual({ ok: true });
+    await world.clock.advance(200);
+    for (const page of pages) expect(badgeShown(page)).toBe(false);
+  });
+
+  it('a click on another page opens the dialog without a task or request and leaves the sidebar collapsed', async () => {
+    const { world, others: [b], pending } = await sharedConflict(2);
+    expect(dialogOpen(b)).toBe(false);
+    const req0 = world.cloud.requests.length;
+    let bubbled = 0;
+    b.document.getElementById('left-sidebar').addEventListener('click', () => { bubbled += 1; });
+
+    badge(b).click();
+
+    expect(dialogOpen(b)).toBe(true); // synchronously: nothing queued, no lock waited for
+    expect(json(b, '_conflictInfo.id')).toBe(pending.id);
+    expect(debugOf(b).syncBusy).toBe(false);
+    expect(bubbled).toBe(0);
+    expect(sidebarOpen(b)).toBe(false);
+    expect(handleExpanded(b)).toBe('false');
+    await world.clock.advance(200);
+    expect(cloudOps(world, req0)).toEqual([]);
+  });
+
+  it('the sidebar\'s Upload button on another page opens the dialog directly, with no request', async () => {
+    const { world, others: [b] } = await sharedConflict(2);
+    const req0 = world.cloud.requests.length;
+    const w0 = world.storage.writes.length;
+
+    b.document.getElementById('sync-upload-btn').click();
+    await world.clock.advance(200);
+
+    expect(dialogOpen(b)).toBe(true);
+    expect(cloudOps(world, req0)).toEqual([]);
+    expect(syncWritesBy(world, b, w0)).toEqual([]);
+  });
+
+  it('on a quarantined page the click asks the quarantine question again instead', async () => {
+    const { world, others: [b] } = await sharedConflict(2);
+    await S.runSettled(world, b, "chrome.storage.local.set({ lithium_quarantine: { origin: 'local', droppedCount: 1, backupKey: 'lithium_backup_9', consent: null, at: 1 } })");
+    await world.clock.advance(200);
+    expect(json(b, 'LithiumStore.status().quarantined')).toBe(true);
+    b.run('globalThis.__asked = 0; showQuarantinePrompt = () => { __asked += 1; };');
+
+    badge(b).click();
+
+    expect(b.run('__asked')).toBe(1);
+    expect(dialogOpen(b)).toBe(false);
+  });
+
+  it('while the cloud format is too new the click says so instead', async () => {
+    const { others: [b] } = await sharedConflict(2);
+    watchToasts(b);
+    b.run('_cloudFormatTooNew = true');
+
+    badge(b).click();
+
+    expect(dialogOpen(b)).toBe(false);
+    expect(json(b, '__toasts')).toEqual([[b.run("t('store.toast.cloudFormatTooNew')"), 'error']]);
+  });
+
+  it('an import pending labels the badge as such', async () => {
+    const accounts = { 'y@example.com': { password: 'pw', uid: 'uid-y' } };
+    const world = S.newWorld({ accounts });
+    world.storage.seed(seedStoreRecords(S.docFields([L1, L2]), { dirty: true, baseUid: 'uid-x' }));
+    const a = await world.openPage();
+    await S.signInThroughForm(world, a, 'y@example.com');
+    await world.clock.advance(S.DEBOUNCE_MS * 4);
+    expect(storedSync(world).pending).toMatchObject({ kind: 'import' });
+    expect(badgeShown(a)).toBe(true);
+    expect(badge(a).getAttribute('aria-label')).toBe(a.run("t('sidebar.sync.alertBadgeAriaImport')"));
+  });
+});

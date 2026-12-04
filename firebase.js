@@ -4262,6 +4262,45 @@ function _reaskQuarantine() {
   return true;
 }
 
+// A1-6: the pending's dialog opened at once from the badge or the Upload
+// button: no task, no request, no wait for the sync lock (the dialog's choice
+// is re-checked in the lock as always). In the dequeue guard's order: an
+// unverified email, a quarantined store (asked again), a newer cloud format
+// (paused) say so instead. Returns false when this page mirrors no pending.
+function _openPendingDialogDirect() {
+  const info = fbGetSyncConflict();
+  if (!info) return false;
+  if (!fbIsEmailVerified()) {
+    showToast(t('toast.syncMustVerifyEmail'), 'error');
+    return true;
+  }
+  if (_storeQuarantined()) {
+    if (!_reaskQuarantine()) showToast(t(_syncErrorToastKey('quarantined')), 'error');
+    return true;
+  }
+  if (_cloudFormatTooNew) {
+    showToast(t(_syncErrorToastKey('format-too-new')), 'error');
+    return true;
+  }
+  _notifySyncConflict({ ...info, trigger: 'manual-upload' });
+  return true;
+}
+
+// A1-6 temporary UI (Task 3 replaces it): the badge in the sidebar's visible
+// strip, shown while this page mirrors a pending of its session (every page,
+// the initiator included), so a collapsed sidebar still tells. Its aria-label
+// names the kind.
+function _updateSyncAlertBadge() {
+  const badge = document.getElementById('sync-alert-badge');
+  if (!badge) return;
+  const info = !_signOutPending && fbIsSignedIn() ? fbGetSyncConflict() : null;
+  badge.classList.toggle('hidden', !info);
+  if (info) {
+    badge.setAttribute('aria-label', t(info.kind === 'import'
+      ? 'sidebar.sync.alertBadgeAriaImport' : 'sidebar.sync.alertBadgeAria'));
+  }
+}
+
 async function _handleSyncBtn(direction) {
   if (!fbIsEmailVerified()) {
     showToast(t('toast.syncMustVerifyEmail'), 'error');
@@ -4276,7 +4315,9 @@ async function _handleSyncBtn(direction) {
     // R-T13f: a page whose sync view read failed tries it again first; only a
     // still failing read ends as the storage-unavailable toast (dequeue guard).
     await _ensureSyncViewReady();
-    if (direction === 'upload') {
+    if (direction === 'upload' && _openPendingDialogDirect()) {
+      // A1-6: a pending's dialog opens directly, without queueing an upload.
+    } else if (direction === 'upload') {
       // Every outcome, the storage firewall and a pending conflict (which
       // re-surfaces the dialog) included, comes back as a skip reason.
       const r = await syncToCloud({ force: true });
@@ -4306,6 +4347,18 @@ async function _handleSyncBtn(direction) {
 function _bindSyncActionButtons() {
   const uploadBtn = document.getElementById('sync-upload-btn');
   const downloadBtn = document.getElementById('sync-download-btn');
+  const alertBadge = document.getElementById('sync-alert-badge');
+
+  if (alertBadge && alertBadge.dataset.bound !== 'true') {
+    alertBadge.dataset.bound = 'true';
+    // Inside the sidebar's strip: the click must not reach the sidebar (it
+    // stays collapsed, the handle's aria-expanded unchanged). A <button>, so
+    // Enter / Space click it too.
+    alertBadge.addEventListener('click', (e) => {
+      e.stopPropagation();
+      _openPendingDialogDirect();
+    });
+  }
 
   if (uploadBtn && uploadBtn.dataset.bound !== 'true') {
     uploadBtn.dataset.bound = 'true';
@@ -4368,6 +4421,7 @@ function _updateSyncUI(ts) {
     _closeSyncConflictDialog();
   }
   _applySignOutLocks();
+  _updateSyncAlertBadge();
   if (!statusEl) return;
   if (_signOutPending) {
     // A2-8 (review I2): until the store confirms the sign-out, neither the

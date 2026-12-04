@@ -83,6 +83,8 @@ const LOCAL_LAYERS = [
   { sel: '.drag-indicator', parent: '.grid-area', value: '2' },
   { sel: '.grid-item-name', parent: '.grid-area .grid-item-wrap[data-size="4x2"]', value: '1' },
   { sel: '.left-sidebar-handle', parent: '.left-sidebar', value: '1' },
+  // Stage 4 A1-6: the pending badge sits above the handle in the sidebar's visible strip.
+  { sel: '.sync-alert-badge', parent: '.left-sidebar', value: '2' },
 ];
 
 describe('z-index：全局层只用 var(--z-*)，取值与设计规范全局层表一致', () => {
@@ -154,6 +156,7 @@ describe('z-index：局部层', () => {
       '.main-hero | 2',
       '.search-container | 2',
       '.sidebar-wallpaper-preview::before, .sidebar-wallpaper-preview::after | -1',
+      '.sync-alert-badge | 2',
     ].sort();
     expect(literals).toEqual(expected);
     // 12 条全局层声明：壁纸、压暗、主区、侧栏、.overlay / -mid / -edit / 冲突弹窗、语言切换、菜单、toast、登录提示

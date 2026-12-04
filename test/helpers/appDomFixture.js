@@ -13,6 +13,7 @@ export function installAppDomFixture() {
   <div class="blob blob-purple" aria-hidden="true"></div>
   <aside id="left-sidebar" class="left-sidebar" data-i18n-aria-label="sidebar.ariaLabel" aria-label="布局侧栏">
     <button type="button" id="left-sidebar-handle" class="left-sidebar-handle" data-i18n-aria-label="sidebar.toggleAria" aria-label="切换左侧侧栏" aria-expanded="false"></button>
+    <button type="button" id="sync-alert-badge" class="sync-alert-badge hidden" aria-label="同步冲突未解决，打开选择窗口"></button>
     <div class="left-sidebar-content">
       <div class="sidebar-stack">
         <section class="sidebar-section sidebar-panel" aria-labelledby="grid-columns-title">
