@@ -104,6 +104,13 @@ describe('the pending shape is checked on the read mapping (B-1)', () => {
     expect(r.status).toBe('ok');
     expect(h.cs._data.lithium_sync.pending).toEqual(pending({ id: 'p2' }));
   });
+  // Task 0 review minor 2: a malformed pending left in storage reads as null, and the next sync write
+  // (whatever it changes) writes the view it read, so the bad value is gone from storage.
+  it('the next sync write cleans a malformed stored pending', async () => {
+    const store = await loaded({ lithium_sync: syncRecord({ pending: { stage4: true } }) });
+    expect((await granted(store).updateSync((v) => ({ ...v, syncedCid: 'c3' }), { sessionId: 's1' })).status).toBe('ok');
+    expect(h.cs._data.lithium_sync).toMatchObject({ syncedCid: 'c3', pending: null });
+  });
 });
 
 describe('a sync write keeps only a pending of its own session (B-3, D19)', () => {

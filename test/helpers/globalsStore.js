@@ -14,7 +14,8 @@
 //    throws) and session-changed with nothing written when the stored lithium_auth has another
 //    sessionId; then local-changed when the globals moved, else writes `lithium_data`
 //    ({ cid, fields }) and the sync view in one set to chrome.storage.local and assigns the globals, then calls the page hooks the app's data event
-//    would (render, applyMainGridColumns, #engine-name); a rejected set is 'write-failed' with
+//    would (render, applyMainGridColumns, #engine-name); a sync callback result that is not a plain
+//    object (or a view the mapping refuses) is aborted / sync-view-invalid, a rejected set 'write-failed', both with
 //    nothing assigned;
 //  - readSyncView / updateSync(mutator, { sessionId }): the sync view in storage (updateSync with the
 //    same sessionId CAS as replace), through the store's own mapping
@@ -173,10 +174,26 @@ export function installGlobalsStore() {
       const landed = N().normalize(fields, 'local').fields;
       const cid = cidOf(landed);
       const syncedCid = syntheticCloud ? `synthetic:${cid}` : cid;
+      let read;
       try {
-        const { view, prevSync, authRaw } = await readView();
-        const next = M().withOwnPending({ ...M().mergeSyncView(view, sync(view)), syncedCid }, authRaw);
-        await local().set({ ...syncWrites(next, prevSync), lithium_data: { cid, fields: landed } });
+        read = await readView();
+      } catch {
+        return { status: 'write-failed' };
+      }
+      let set;
+      try {
+        const { view, prevSync, authRaw } = read;
+        // As the store: a result that is not a plain object comes back from the merge as is, for
+        // syncViewWrites to refuse (aborted, nothing written).
+        const result = sync(view);
+        const merged = M().mergeSyncView(view, result);
+        const next = merged === result ? result : { ...merged, syncedCid };
+        set = { ...syncWrites(M().withOwnPending(next, authRaw), prevSync), lithium_data: { cid, fields: landed } };
+      } catch {
+        return { status: 'aborted', reason: 'sync-view-invalid' };
+      }
+      try {
+        await local().set(set);
       } catch {
         return { status: 'write-failed' };
       }

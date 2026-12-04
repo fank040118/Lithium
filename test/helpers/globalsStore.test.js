@@ -57,6 +57,17 @@ describe('globalsStore merges like the real store (B-6)', () => {
     expect(stored()).toMatchObject({ baseline: { kind: 'known', raw: RAW }, baseUid: 'u1', inflight: [ENTRY], pending: pending() });
   });
 
+  // Task 0 review minor 6: as the real store (store-cloud-writes.js), a sync callback result that is
+  // not a plain object is kept as is and refused, with nothing written.
+  it('a replace sync callback that returns no object is refused and writes nothing', async () => {
+    const before = { ...chrome._data };
+    const expectedCid = store.snapshot().cid;
+    const r = await store.replace({ items: [] }, { expectedCid, sessionId: 's1', syncGrant: GRANT, sync: () => 'nope' });
+    expect(r).toEqual({ status: 'aborted', reason: 'sync-view-invalid' });
+    expect(chrome._data).toEqual(before);
+    expect(globalThis.items).toEqual([]);
+  });
+
   it('a pending of another session is written as null', async () => {
     expect((await store.updateSync(() => ({ pending: pending({ sessionId: 's0' }) }), { sessionId: 's1', syncGrant: GRANT })).status).toBe('ok');
     expect(stored().pending).toBeNull();
