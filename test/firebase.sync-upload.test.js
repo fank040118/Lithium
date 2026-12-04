@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
 import { canonLink } from './helpers/canonicalItems.js';
 import { jsonResponse } from './helpers/mockFetch.js';
-import { setupSignedInFirebase, firestorePatchRoute, isSyncedNow, localEdit } from './helpers/setupSignedInFirebase.js';
+import { setupSignedInFirebase, firestorePatchRoute, isSyncedNow, localEdit, storedBaselineRaw, patchStoredSync, storedBaseUid } from './helpers/setupSignedInFirebase.js';
 
 function firestoreDoc(fb, { items, updateTime }) {
   return {
@@ -46,11 +46,10 @@ describe('syncToCloud', () => {
     const expectedMs = new Date('2024-06-01T12:00:00.500Z').getTime();
     expect(result).toEqual({ ok: true, skipped: false, ts: expectedMs });
     expect(isSyncedNow(storage)).toBe(true);
-    expect(storage._data._fb_cloud_update_time).toBe('2024-06-01T12:00:00.500000000Z');
-    expect(storage._data._fb_cloud_sync_ts).toBe(expectedMs);
+    expect(storedBaselineRaw(storage)).toBe('2024-06-01T12:00:00.500000000Z');
     expect(fb._getCloudBaseline().lastCloudTs).toBe(expectedMs);
     // 成功上传后，本机同步基线跟进到当前账号
-    expect(storage._data._fb_sync_baseline_uid).toBe(uid);
+    expect(storedBaseUid(storage)).toBe(uid);
   });
 
   it('throws a firestore error when the server response has no updateTime', async () => {
@@ -182,7 +181,7 @@ describe('syncToCloud', () => {
       // resolve tail：选「用云端」落地 B 快照、baseline 跟进到 B、零 PATCH 进 B
       await fb.fbResolveSyncConflict('cloud');
       expect(globalThis.items).toEqual([canonLink('B-cloud-data')]);
-      expect(storage._data._fb_sync_baseline_uid).toBe('account-b');
+      expect(storedBaseUid(storage)).toBe('account-b');
       expect(fb.fbGetSyncConflict()).toBeNull();
       expect(patches.length).toBe(1);   // 仍只有旧账号那一次 U1 PATCH
       expect(patches.filter((p) => p.url.includes('account-b'))).toEqual([]);
@@ -230,7 +229,7 @@ describe('syncToCloud', () => {
       });
 
       // 本机当前状态基于已登录的 A 账号
-      storage._data._fb_sync_baseline_uid = uid;
+      patchStoredSync(storage, { baseUid: uid });
       await fb._loadCloudBaseline();
 
       globalThis.items = [{ id: 'A-secret-leftover' }];
@@ -246,7 +245,7 @@ describe('syncToCloud', () => {
       await vi.advanceTimersByTimeAsync(0);
 
       // 迟到的响应不得覆写切换信号与云端时间戳
-      expect(storage._data._fb_sync_baseline_uid).toBe(uid);
+      expect(storedBaseUid(storage)).toBe(uid);
       // Stage 2 Task 14 (spec §17 row 10): the sign-out left the stored baseline Unknown.
       expect((await globalThis.LithiumStore.readSyncView()).view.baseline).toEqual({ kind: 'unknown' });
 
@@ -261,14 +260,14 @@ describe('syncToCloud', () => {
       expect(fb.fbGetSyncConflict()).not.toBeNull();
       expect(patches.filter((p) => p.url.includes('account-b'))).toEqual([]);
       // 迟到的 U1 簿记未落：切号基线仍指向 A，云端时间戳仍缺席
-      expect(storage._data._fb_sync_baseline_uid).toBe(uid);
+      expect(storedBaseUid(storage)).toBe(uid);
       // Stage 2 Task 14 (spec §17 row 10): the sign-out left the stored baseline Unknown.
       expect((await globalThis.LithiumStore.readSyncView()).view.baseline).toEqual({ kind: 'unknown' });
 
       // resolve tail：选「用云端」落地 B 快照、baseline 跟进到 B、零 PATCH 进 B
       await fb.fbResolveSyncConflict('cloud');
       expect(globalThis.items).toEqual([canonLink('B-cloud-data')]);
-      expect(storage._data._fb_sync_baseline_uid).toBe('account-b');
+      expect(storedBaseUid(storage)).toBe('account-b');
       expect(fb.fbGetSyncConflict()).toBeNull();
       expect(patches.filter((p) => p.url.includes('account-b'))).toEqual([]);
     } finally {
@@ -295,7 +294,7 @@ describe('syncToCloud', () => {
       const tsWriteStarted = new Promise((resolve) => { markTsWriteStarted = resolve; });
       let gatedOnce = false;
       storage.storage.local.set = async (values) => {
-        if (!gatedOnce && '_fb_cloud_update_time' in values) {
+        if (!gatedOnce && 'lithium_sync' in values) {
           gatedOnce = true;
           markTsWriteStarted();
           await tsWriteGate;
@@ -315,7 +314,7 @@ describe('syncToCloud', () => {
 
       // The upload belongs to the session captured before the sign-out: its uid
       // must stay the persisted baseline instead of being cleared to null.
-      expect(storage._data._fb_sync_baseline_uid).toBe(uid);
+      expect(storedBaseUid(storage)).toBe(uid);
       expect(fb.fbIsSignedIn()).toBe(false);
     } finally {
       vi.useRealTimers();

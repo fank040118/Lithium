@@ -16,7 +16,7 @@
 // Parts (Task 11c, ruling R-T8a): store-load.js (the v2 load and pending
 // initialization), store-events.js (the storage listener, D17 hold, refresh),
 // store-writers.js (the write frame, commit / rebuild), store-sync.js (the
-// sync view: updateSync, readSyncView), store-cloud-writes.js (replace,
+// sync record: updateSync, readSyncView, readConsistent), store-cloud-writes.js (replace,
 // resetToDefaults) and store-auth.js (the auth record: readAuth, updateAuth;
 // stage 3a Task 1). This file keeps the storage area, the state, the quarantine
 // API, prefs and the public API, and assembles the parts over one shared
@@ -202,7 +202,7 @@
   //   flip to 'ok' after the first commit, only a new load() changes it.
   // readOnlyReason: null | 'read-failed' | 'page-failed' | 'lock-unavailable' | 'unsupported-schema'
   //   ('page-failed' with load 'read-failed', see failClosed; spec §17 row 28).
-  // pendingInit: null | 'fresh' | 'migration' | 'lossy' | 'shell' | 'auth' — set while the load's
+  // pendingInit: null | 'fresh' | 'migration' | 'lossy' | 'shell' | 'complete' — set while the load's
   //   initialization waits for the data lock (lock-timeout); not read-only (review B1, D26).
   // canWrite: derived, !readOnly && load is fresh / ok / initializing.
   function status() {
@@ -591,6 +591,7 @@
     updateSync: storeSync.updateSync,
     resetToDefaults: storeCloudWrites.resetToDefaults,
     readSyncView: storeSync.readSyncView,
+    readConsistent: storeSync.readConsistent,
     readAuth: storeAuth.readAuth,
     updateAuth: storeAuth.updateAuth,
     isOwnCid,

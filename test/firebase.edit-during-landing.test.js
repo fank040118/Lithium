@@ -172,7 +172,7 @@ describe('an edit during a landing keeps its own cid (D16)', () => {
       });
       await expect(fb.syncFromCloud({ mode: 'forced' })).resolves.toBe(true);
 
-      expect(storage._data.lithium_sync_transit.syncedCid).toBe(`synthetic:${globalThis.LithiumStore.snapshot().cid}`);
+      expect(storage._data.lithium_sync.syncedCid).toBe(`synthetic:${globalThis.LithiumStore.snapshot().cid}`);
       expect(fb._isDirty()).toBe(true);
       await vi.advanceTimersByTimeAsync(2000);
       expect(patches).toHaveLength(1);

@@ -11,7 +11,7 @@ import { createWorld } from './helpers/world.js';
 const link = (over = {}) => ({ id: 'l1', type: 'link', name: 'L', url: 'https://a.test', icon: '', size: '1x1', ...over });
 const NOW = 1_800_000_000_000;
 // A store at the current migration level (stage 3a: 2), so a valid record loads on the 'ok' row.
-const LEVEL = Object.freeze({ from: 'v1', to: 2, at: 1 });
+const LEVEL = Object.freeze({ from: 'v1', to: 3, at: 1 }); // the current migration level (stage 3b)
 
 let cs;
 let store;
@@ -163,7 +163,7 @@ describe('load state matrix (spec §4.3)', () => {
     boot(legacy);
     expect(await store.load()).toMatchObject({ load: 'ok', canWrite: true, quarantined: false });
     expect(setSpy).toHaveBeenCalledTimes(1);
-    expect(setKeys()).toEqual(['lithium_auth', 'lithium_data', 'lithium_migration', 'lithium_sync_transit']);
+    expect(setKeys()).toEqual(['lithium_auth', 'lithium_data', 'lithium_migration', 'lithium_sync']);
     expect(removeSpy).not.toHaveBeenCalled();
     expect(cs._data).toMatchObject(legacy);
     expect(cs._data.lithium_data).toMatchObject({ rev: 3, editTs: 99, fields: { items: [link()], grid_columns: 7 } });
@@ -220,7 +220,7 @@ describe('load state matrix (spec §4.3)', () => {
     boot({ startpage_items: null, startpage_engines: [{ id: 'e', name: 'E', url: 'https://e.test/?q=%s' }] });
     await store.load();
     expect(cs._data.startpage_items).toBeNull();
-    expect(setKeys()).toEqual(['lithium_auth', 'lithium_data', 'lithium_migration', 'lithium_sync_transit']);
+    expect(setKeys()).toEqual(['lithium_auth', 'lithium_data', 'lithium_migration', 'lithium_sync']);
     expect(cs._data.lithium_data.fields.items).toEqual(defaults().items);
     expect(store.status().quarantined).toBe(false);
   });
@@ -366,7 +366,7 @@ describe('sp_ localStorage and the baseline uid seed', () => {
     boot({ startpage_engines: [] });
     await store.load();
     expect(setSpy).toHaveBeenCalledTimes(1);
-    expect(setKeys()).toEqual(['lithium_auth', 'lithium_data', 'lithium_migration', 'lithium_sync_transit', 'startpage_grid_columns', 'startpage_items']);
+    expect(setKeys()).toEqual(['lithium_auth', 'lithium_data', 'lithium_migration', 'lithium_sync', 'startpage_grid_columns', 'startpage_items']);
     expect(cs._data.lithium_data.fields).toMatchObject({ items: [link({ id: 'sp' })], grid_columns: 7 });
     expect(localStorage.getItem('sp_startpage_items')).toBeNull();
     expect(localStorage.getItem('sp_startpage_grid_columns')).toBeNull();
@@ -421,8 +421,9 @@ describe('sp_ localStorage and the baseline uid seed', () => {
     boot({ startpage_items: [link()], _fb_uid: 'u1', _fb_refresh: 'tok' });
     await store.load();
     expect(setSpy).toHaveBeenCalledTimes(1);
-    expect(setSpy.mock.calls[0][0]._fb_sync_baseline_uid).toBe('u1');
-    expect(cs._data._fb_sync_baseline_uid).toBe('u1');
+    // Stage 3b (A0-2): the seed is lithium_sync.baseUid; the baseline uid key is not written.
+    expect(setSpy.mock.calls[0][0].lithium_sync.baseUid).toBe('u1');
+    expect(cs._data).not.toHaveProperty('_fb_sync_baseline_uid');
   });
 });
 

@@ -15,9 +15,10 @@ export const record = (over = {}) => ({
   writer: 'p', grant: { instanceId: 'i', grantId: 'i:1' }, fields: { ...defaults(), items: [link()] }, ...over,
 });
 
-// The lithium_migration marker of a store at the current migration level (stage 3a: 2), so a valid
-// record loads on the 'ok' row with zero writes (below the level it completes lithium_auth first).
-export const LEVEL = Object.freeze({ from: 'v1', to: 2, at: 1 });
+// The lithium_migration marker of a store at the current migration level (stage 3b: 3), so a valid
+// record loads on the 'ok' row with zero writes (below the level it completes lithium_auth and
+// lithium_sync first).
+export const LEVEL = Object.freeze({ from: 'v1', to: 3, at: 1 });
 
 // `initial` with the current-level marker added when it seeds a lithium_data value and no
 // lithium_migration of its own (a seed without lithium_data keeps its fresh / migration row).

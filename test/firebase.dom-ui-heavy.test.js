@@ -6,7 +6,7 @@ import { createRoutedFetch, jsonResponse } from './helpers/mockFetch.js';
 import { mountAuthDom } from './helpers/authDomFixture.js';
 import { installUiMocks } from './helpers/uiMocks.js';
 import { cleanupFbInitIntercepts, installFbInitEventTracking } from './helpers/fbInitIntercepts.js';
-import { setupSignedInFirebase, firestorePatchRoute } from './helpers/setupSignedInFirebase.js';
+import { setupSignedInFirebase, firestorePatchRoute, storedBaseUid } from './helpers/setupSignedInFirebase.js';
 import { authRecord } from './helpers/seedStoreRecords.js';
 import { installGlobalsStore } from './helpers/globalsStore.js';
 
@@ -1244,14 +1244,14 @@ describe('账号切换验证邮箱路径（C1 回归）', () => {
       // B 云端与 A 遗留本地冲突：items 保持 A 遗留，不得 PATCH 进 B，未决等待用户解决
       expect(fb.fbGetSyncConflict()).not.toBeNull();
       expect(globalThis.items).toEqual([{ id: 'A-secret-leftover' }]);
-      expect(storage._data._fb_sync_baseline_uid).toBe('account-a');
+      expect(storedBaseUid(storage)).toBe('account-a');
       await vi.advanceTimersByTimeAsync(2500);   // 让任何被误排的上传跑完
       expect(patches).toEqual([]);
 
       // resolve tail：选「用云端」落地 B 快照、baseline 跟进到 B、零 PATCH
       await fb.fbResolveSyncConflict('cloud');
       expect(globalThis.items).toEqual(cloudItems);
-      expect(storage._data._fb_sync_baseline_uid).toBe('account-b');
+      expect(storedBaseUid(storage)).toBe('account-b');
       expect(fb.fbGetSyncConflict()).toBeNull();
       expect(patches).toEqual([]);
     } finally {

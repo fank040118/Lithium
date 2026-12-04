@@ -43,6 +43,16 @@ export function baselineKeys(updateTime) {
   return { _fb_cloud_update_time: updateTime, _fb_cloud_sync_ts: ms };
 }
 
+// The baseline account and the baseline of a storage dump (stage 3b: the sync record lithium_sync;
+// the v1 keys above are only what a v1 device holds before its migration). The baseline in the v1
+// key's form: the Known raw, 'absent', or undefined (Unknown).
+export const syncBaseUid = (dump) => dump.lithium_sync?.baseUid ?? null;
+export function syncBaselineRaw(dump) {
+  const b = dump.lithium_sync?.baseline;
+  if (!b || b.kind === 'unknown') return undefined;
+  return b.kind === 'absent' ? 'absent' : b.raw;
+}
+
 // A signed-in device: the legacy auth keys (what a v1 migration reads for its trust check) and the
 // lithium_auth record the auth migration made from them (stage 3a; the migration keeps the keys,
 // D20, so a migrated device holds both). A store seeded at the current level (seedStoreRecords)

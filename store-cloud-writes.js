@@ -12,10 +12,10 @@
   'use strict';
 
   // ctx: the store's shared context. Reads ctx.writers (the write frame and its helpers) and
-  // ctx.events (noteOwnSyncWrites) only at call time.
+  // ctx.sync (noteOwnWrite, adoptRead) only at call time.
   function create(ctx) {
     const {
-      KEYS, MAX_CLOUD_BACKUP_KEYS, recordOptions, status, deepFreeze, isPlainObject, recordProblem,
+      KEYS, PAGE_ID, MAX_CLOUD_BACKUP_KEYS, recordOptions, status, deepFreeze, isPlainObject, recordProblem,
       parseQuarantine, adoptQuarantineRead, allocBackupKeyLocked,
     } = ctx;
 
@@ -39,6 +39,8 @@
       const R = LithiumRecords;
       const M = LithiumMigrate;
       const read = (await area.get([KEYS.data, KEYS.quarantine, ...M.SYNC_VIEW_KEYS, KEYS.auth])) || {};
+      // Addendum A0-2 (m6): below level 3 the completion has not run on this storage; zero writes.
+      if (R.migrationLevel(read) < R.MIGRATION_LEVEL) return ctx.writers.readOnlyResult();
       const prev = read[KEYS.data];
       const problem = recordProblem(prev);
       if (problem) return ctx.writers.abortForRecord(problem);
@@ -53,13 +55,13 @@
       try {
         const next = sync(deepFreeze(LithiumNormalize.deepClone(prevView)));
         // §4.6 落地行: syncedCid is the new cid, or the synthetic one (a dirty descendant).
-        set = M.syncViewWrites({ ...next, syncedCid: syntheticCid || record.cid }, read[KEYS.transit]);
+        set = M.syncViewWrites({ ...next, syncedCid: syntheticCid || record.cid }, read[KEYS.sync], { pageId: PAGE_ID });
       } catch (err) {
         console.warn('[Lithium] replace: the sync view callback failed, nothing written:', err);
         return { status: 'aborted', reason: 'sync-view-invalid' };
       }
       set[KEYS.data] = record;
-      ctx.events.noteOwnSyncWrites(set);
+      const ownSync = ctx.sync.noteOwnWrite(set);
       let quarantineRecord = null;
       if (cloudLossy) {
         // Addendum A rows 1–2: backup, quarantine record and landing in ONE set, key made here.
@@ -68,8 +70,25 @@
         set[KEYS.quarantine] = cloudLossyQuarantine(parseQuarantine(read[KEYS.quarantine]), key, ms, cloudLossy.droppedCount);
         quarantineRecord = parseQuarantine(set[KEYS.quarantine]);
       }
-      return ctx.writers.writeRecordLocked(ctx.writers.chainGrants(grant, syncGrant), area, set, record, 'landing',
+      const out = await ctx.writers.writeRecordLocked(ctx.writers.chainGrants(grant, syncGrant), area, set, record, 'landing',
         () => (quarantineRecord ? adoptQuarantineRead(quarantineRecord) : []));
+      return settleOwnSync(out, ownSync, { ...read, ...set });
+    }
+
+    // After a write holding lithium_sync (A1-5): an ok write is the page's view now; a failed one
+    // is not this page's; an uncertain one is settled by the caller after the verdict
+    // (settleOwnSyncVerdict).
+    function settleOwnSync(out, ownSync, written) {
+      if (out.status === 'ok') ctx.sync.adoptRead(written);
+      else if (out.status === 'uncertain') return { ...out, ownSync, written };
+      else ownSync.revoke();
+      return out;
+    }
+
+    function settleOwnSyncVerdict(out, result) {
+      if (out.status !== 'uncertain') return;
+      if (result.status === 'ok') ctx.sync.adoptRead(out.written);
+      else out.ownSync.revoke();
     }
 
     // A landing (D5a, D10): lithium_data (kind 'landing') and the sync view in one `set`, only while
@@ -91,6 +110,7 @@
         expectedCid, sync, sessionId, syntheticCloud: syntheticCloud === true, cloudLossy, syncGrant,
       }));
       const result = await ctx.writers.finishWrite(out);
+      settleOwnSyncVerdict(out, result);
       delete result.rev;
       return result;
     }
@@ -103,14 +123,17 @@
     // reads it), a pristine default record that chains on it (kind 'reset'), the sync view
     // { baseline, baseUid: uid, syncedCid: null } and lithium_quarantine null (what it asked about
     // is discarded; earlier backups stay, Q13).
-    // The order session -> record -> cid -> view differs from replace / updateSync (record ->
-    // session -> cid) on purpose: addendum B 0.9 puts the session check first. When both the record
-    // and the session changed, this reports session-changed rather than aborted; both write nothing.
+    // The order session -> record -> cid -> view differs on purpose from replace (record -> session
+    // -> cid) and updateSync (record -> session; it has no cid check): addendum B 0.9 puts the
+    // session check first. When both the record and the session changed, this reports
+    // session-changed rather than aborted; both write nothing. All three refuse below migration
+    // level 3 (read-only) before any of these checks (3b A0-2).
     async function resetLocked(grant, area, { expectedCid, expectedView, sessionId, uid, baseline, syncGrant }) {
       const R = LithiumRecords;
       const M = LithiumMigrate;
       const N = LithiumNormalize;
       const read = (await area.get([KEYS.data, ...M.SYNC_VIEW_KEYS, KEYS.auth])) || {};
+      if (R.migrationLevel(read) < R.MIGRATION_LEVEL) return ctx.writers.readOnlyResult(); // 3b A0-2
       // R4-1, A3-1b: signed in as `uid` in the caller's session per the locked lithium_auth (the
       // legacy auth keys are never read past the migration).
       const auth = R.usableAuthRecord(read[KEYS.auth]);
@@ -126,16 +149,16 @@
       const { record } = R.nextDataRecord(prev, {
         ...recordOptions(grant), kind: 'reset', fields: N.normalize({}, 'local').fields, syncedCid: prevView.syncedCid,
       });
-      const set = M.syncViewWrites({ baseline, baseUid: uid, syncedCid: null }, read[KEYS.transit]);
+      const set = M.syncViewWrites({ baseline, baseUid: uid, syncedCid: null }, read[KEYS.sync], { pageId: PAGE_ID });
       const { key } = await allocBackupKeyLocked(area);
       set[key] = prev;
       set[KEYS.data] = record;
       set[KEYS.quarantine] = null;
       const view = M.syncViewFromRead({ ...read, ...set });
-      ctx.events.noteOwnSyncWrites(set);
+      const ownSync = ctx.sync.noteOwnWrite(set);
       const out = await ctx.writers.writeRecordLocked(ctx.writers.chainGrants(grant, syncGrant), area, set, record, 'reset',
         () => adoptQuarantineRead(null));
-      return { ...out, view };
+      return { ...settleOwnSync(out, ownSync, { ...read, ...set }), view };
     }
 
     // { expectedCid, expectedView, sessionId, uid, baseline, syncGrant } -> { status: 'ok', view }
@@ -161,6 +184,7 @@
         return rest;
       });
       const result = await ctx.writers.finishWrite(out);
+      settleOwnSyncVerdict(out, result);
       if (result.status === 'ok') return { status: 'ok', view };
       delete result.rev;
       if (result.status !== 'local-changed') delete result.cid;

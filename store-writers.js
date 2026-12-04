@@ -223,7 +223,7 @@
 
     async function commitLocked(grant, area, kind, produce, expectRev) {
       const N = LithiumNormalize;
-      const read = (await area.get([KEYS.data, KEYS.transit])) || {};
+      const read = (await area.get([KEYS.data, ...LithiumMigrate.SYNC_VIEW_KEYS])) || {};
       const prev = read[KEYS.data];
       const problem = recordProblem(prev);
       if (problem) return abortForRecord(problem);

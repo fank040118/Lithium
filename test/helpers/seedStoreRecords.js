@@ -3,21 +3,26 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import vm from 'node:vm';
 
-// Ruling F11: storage seeds in the stage-2 shape. Returns the keys to spread into a storage seed so
-// the store loads them on its 'ok' row (spec §4.3): a valid lithium_data record over `fields` and a
-// lithium_migration marker. `fields` are merged over the defaults as given, NOT normalized, so a
-// test can seed lossy content on purpose.
+// Ruling F11: storage seeds at the current migration level (stage 3b: 3). Returns the keys to
+// spread into a storage seed so the store loads them on its 'ok' row (spec §4.3): a valid
+// lithium_data record over `fields`, a lithium_migration marker and, when any sync option is given,
+// a lithium_sync record. `fields` are merged over the defaults as given, NOT normalized, so a test
+// can seed lossy content on purpose.
 //
-// Options: `record` overrides record fields (cid, rev, anc, ...); `syncedCid` adds a
-// lithium_sync_transit with that syncedCid (true: the record's own cid, i.e. clean; null: none, a
-// record with no synced ancestor). Task 13 (ruling F11):
+// Options: `record` overrides record fields (cid, rev, anc, ...); `syncedCid` the sync record's
+// syncedCid (true: the record's own cid, i.e. clean; null: none, a record with no synced ancestor).
+// Task 13 (ruling F11):
 //  - `dirty: true`: a dirty descendant of a synced parent (anc [cid, parent], syncedCid = parent),
 //    i.e. an edit made on top of the synced record not uploaded yet; it sets syncedCid and anc
 //    itself, so passing `syncedCid` or `record.anc` too throws;
 //  - `pristine`: the record's pristine flag (D7: defaults never edited);
-//  - `baseline`: the persisted cloud baseline keys (raw updateTime, 'absent'; ms key derived), plus
-//    `baseUid` for the baseline account;
+//  - `baseline`: the cloud baseline (raw updateTime, 'absent'; omitted: Unknown), plus `baseUid` for
+//    the baseline account;
+//  - `sync`: fields of the lithium_sync record over the ones the options above give (stage 3b
+//    Task 1, A1-6), e.g. { inflight: [...] } or { seq: 7 };
 //  - `auth`: a lithium_auth record (authRecord options, or true for the default signed-in one).
+// Stage-2 seeds (the transit and v1 baseline keys at level 2) are what a level-2 device holds; a
+// test of the level-3 completion builds those by hand.
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 let defaultsCache = null;
@@ -60,7 +65,17 @@ export function authRecord({
   return { ...head, uid, refresh, email, emailVerified, writer: 'seed' };
 }
 
-export function seedStoreRecords(fields = {}, { record = {}, syncedCid = null, dirty = false, pristine, baseline, baseUid, auth } = {}) {
+// A lithium_sync record (spec §4.2): Unknown baseline and no syncedCid unless given.
+export function syncRecord({
+  baseline = { kind: 'unknown' }, baseUid = null, syncedCid = null, pending = null, hold = null, inflight = null,
+  inc = 'seed-sync-inc', seq: syncSeq = 1, ...rest
+} = {}) {
+  return {
+    schema: 1, inc, seq: syncSeq, baseUid, baseline, syncedCid, pending, hold, inflight, writer: 'seed', ...rest,
+  };
+}
+
+export function seedStoreRecords(fields = {}, { record = {}, syncedCid = null, dirty = false, pristine, baseline, baseUid, sync, auth } = {}) {
   if (dirty && syncedCid !== null) throw new TypeError('seedStoreRecords: `dirty` sets the syncedCid itself');
   if (dirty && record.anc !== undefined) throw new TypeError('seedStoreRecords: `dirty` sets the anc itself');
   seq += 1;
@@ -82,17 +97,21 @@ export function seedStoreRecords(fields = {}, { record = {}, syncedCid = null, d
       ...(pristine !== undefined ? { pristine } : {}),
       ...record,
     },
-    lithium_migration: { from: 'seed', to: 2, at: 0 },
+    lithium_migration: { from: 'seed', to: 3, at: 0 },
   };
   if (auth) seed.lithium_auth = authRecord(auth === true ? {} : auth);
   if (dirty) syncedCid = `${cid}-parent`;
-  if (syncedCid !== null) seed.lithium_sync_transit = { schema: 1, syncedCid: syncedCid === true ? seed.lithium_data.cid : syncedCid, baselineInvalid: false };
-  if (baseline === 'absent') Object.assign(seed, { _fb_cloud_update_time: 'absent', _fb_cloud_sync_ts: 0 });
-  else if (typeof baseline === 'string') {
-    const ms = Date.parse(baseline.replace(/\.(\d{1,3})\d*Z$/, (_, d) => `.${d.padEnd(3, '0')}Z`));
-    Object.assign(seed, { _fb_cloud_update_time: baseline, _fb_cloud_sync_ts: ms });
+  if (syncedCid !== null || baseline !== undefined || baseUid !== undefined || sync !== undefined) {
+    let kind = { kind: 'unknown' };
+    if (baseline === 'absent') kind = { kind: 'absent' };
+    else if (typeof baseline === 'string') kind = { kind: 'known', raw: baseline };
+    seed.lithium_sync = syncRecord({
+      baseline: kind,
+      baseUid: baseUid === undefined ? null : baseUid,
+      syncedCid: syncedCid === true ? seed.lithium_data.cid : syncedCid,
+      ...(sync || {}),
+    });
   }
-  if (baseUid !== undefined) seed._fb_sync_baseline_uid = baseUid;
   return seed;
 }
 

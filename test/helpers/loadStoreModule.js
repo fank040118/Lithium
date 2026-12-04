@@ -38,6 +38,8 @@ export function unloadStoreModule() {
   delete globalThis.LithiumStoreLoad;
   delete globalThis.LithiumStoreEvents;
   delete globalThis.LithiumStoreWriters;
+  delete globalThis.LithiumStoreSync;
+  delete globalThis.LithiumStoreCloudWrites;
   delete globalThis.LithiumStoreAuth;
   delete globalThis.LITHIUM_LOCK_PARAMS;
   delete globalThis.validateLockParams;

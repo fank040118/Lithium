@@ -160,7 +160,7 @@ async function signedInPages(n) {
   const doc = world.cloud.setDoc(S.UID, S.docFields([L1, L2]));
   world.storage.seed({
     ...S.signedInSeed({ items: [L1, L2], baselineTime: doc.updateTime }),
-    ...seedStoreRecords(S.docFields([L1, L2]), { syncedCid: true }),
+    ...seedStoreRecords(S.docFields([L1, L2]), { syncedCid: true, baseline: doc.updateTime, baseUid: S.UID }),
   });
   const pages = [];
   for (let i = 0; i < n; i += 1) pages.push(watch(await world.openPage()));
@@ -275,7 +275,7 @@ describe('R4-I5: one page\'s commit and its sync task (different holderIds) run 
     expect(json(a, '__portIn').filter((t) => t === 'grant')).toHaveLength(3);
     expect(json(b, '__portIn').filter((t) => t === 'grant')).toHaveLength(1);
     expect(stored(world).fields.items.map((i) => i.id).sort()).toEqual(['a1', 'b1', 'l1']);
-    expect(world.storage.dump().lithium_sync_transit.syncedCid).toBeNull();
+    expect(world.storage.dump().lithium_sync.syncedCid).toBeNull();
   });
 });
 

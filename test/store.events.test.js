@@ -342,7 +342,7 @@ describe('refresh()', () => {
       failures: {
         get: async (keys, real) => {
           const out = await real(keys);
-          const isRefreshRead = keys.length === 2 && keys.includes('lithium_data') && keys.includes('lithium_quarantine');
+          const isRefreshRead = keys.includes('lithium_data') && keys.includes('lithium_quarantine') && !keys.includes('lithium_auth');
           if (isRefreshRead && hold === null) await new Promise((resolve) => { hold = resolve; });
           return out;
         },
@@ -386,14 +386,13 @@ describe('sync and prefs events', () => {
   const adoptRaw = (raw) => (view) => ({ ...view, baseline: { kind: 'known', raw }, baseUid: 'u1' });
   const syncEvents = () => h.events.filter((e) => e.type === 'sync');
 
-  it('own sync write is self; another page removing a key this page never wrote is other-page', async () => {
+  it('own sync write is self; another page removing the sync record is other-page', async () => {
     const store = await loaded();
     await store.updateSync(adoptRaw(T1), { sessionId: null });
     await flush();
     expect(syncEvents()).toEqual([{ type: 'sync', source: 'self' }]);
     h.events.length = 0;
-    // Sign-out on another page removes the baseline keys (firebase.js remove path).
-    h.hub.fire({ _fb_cloud_sync_ts: { oldValue: 1, newValue: undefined }, _fb_cloud_update_time: { oldValue: T1, newValue: undefined } });
+    h.hub.fire({ lithium_sync: { oldValue: h.cs._data.lithium_sync, newValue: undefined } });
     await flush();
     expect(syncEvents()).toEqual([{ type: 'sync', source: 'other-page' }]);
   });
@@ -402,10 +401,11 @@ describe('sync and prefs events', () => {
     const store = await loaded();
     await store.updateSync(adoptRaw(T1), { sessionId: null });
     await flush();
-    const mine = h.cs._data._fb_cloud_update_time;
+    const mine = h.cs._data.lithium_sync;
+    const theirs = { ...mine, seq: mine.seq + 1, baseline: { kind: 'known', raw: T2 } };
     h.events.length = 0;
-    h.hub.fire({ _fb_cloud_update_time: { oldValue: mine, newValue: T2 } });
-    h.hub.fire({ _fb_cloud_update_time: { oldValue: T2, newValue: mine } });
+    h.hub.fire({ lithium_sync: { oldValue: mine, newValue: theirs } });
+    h.hub.fire({ lithium_sync: { oldValue: theirs, newValue: mine } });
     await flush();
     expect(syncEvents()).toEqual([{ type: 'sync', source: 'other-page' }, { type: 'sync', source: 'other-page' }]);
   });
@@ -439,7 +439,7 @@ describe('quarantine events (addendum m7 row)', () => {
       failures: {
         get: async (keys, real) => {
           const out = await real(keys);
-          const isRefreshRead = keys.length === 2 && keys.includes('lithium_data') && keys.includes('lithium_quarantine');
+          const isRefreshRead = keys.includes('lithium_data') && keys.includes('lithium_quarantine') && !keys.includes('lithium_auth');
           if (isRefreshRead && hold === null) await new Promise((resolve) => { hold = resolve; });
           return out;
         },
@@ -628,11 +628,14 @@ describe('auth events in a batch (stage 3a A1-8, review 2 N12)', () => {
     const authRecord = { schema: 1, inc: 'ai', seq: 1, sessionId: 's1', signedOut: true };
     await loaded({ lithium_data: record(), lithium_auth: authRecord });
     const next = { ...authRecord, seq: 2, sessionId: 's2' };
-    const transit = { schema: 1, syncedCid: 'c3', baselineInvalid: true };
+    const sync = {
+      schema: 1, inc: 'si', seq: 1, baseUid: null, baseline: { kind: 'unknown' }, syncedCid: 'c3',
+      pending: null, hold: null, inflight: null, writer: 'p',
+    };
     h.cs._data.lithium_auth = next;
-    h.cs._data.lithium_sync_transit = transit;
+    h.cs._data.lithium_sync = sync;
     h.hub.fire({
-      lithium_sync_transit: { oldValue: undefined, newValue: transit },
+      lithium_sync: { oldValue: undefined, newValue: sync },
       lithium_auth: { oldValue: authRecord, newValue: next },
     });
     await flush();

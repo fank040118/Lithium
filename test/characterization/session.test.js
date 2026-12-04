@@ -28,18 +28,40 @@ describe('session chain (current behavior)', () => {
     // 阶段 3a Task 2：登出写入 lithium_auth 的已登出形（新 sessionId），旧认证键随后删除。
     expect(after.lithium_auth).toMatchObject({ signedOut: true });
     expect(after.lithium_auth.sessionId).not.toBe(before.lithium_auth.sessionId);
-    // 阶段 2 Task 14 起按规格 §17 第 10 条改变（复审 #2 m10）：基线经 LithiumStore.updateSync 置为 Unknown，
-    // 两个基线键保留不删，由 lithium_sync_transit.baselineInvalid 标记失效。
+    // 阶段 2 Task 14 起按规格 §17 第 10 条改变（复审 #2 m10）：基线置为 Unknown；阶段 3b 起基线在同步记录
+    // lithium_sync 中，登出只把 baseline 置为 Unknown，baseUid 与 syncedCid 保留（A1-1）；迁移保留的 v1 基线键
+    // 冻结不动（A0-4）。
     for (const key of BASELINE_KEYS) expect(after[key]).toBe(before[key]);
-    expect(after.lithium_sync_transit.baselineInvalid).toBe(true);
-    expect(after._fb_sync_baseline_uid).toBe(S.UID);
+    expect(S.syncBaseUid(after)).toBe(S.UID);
+    expect(after.lithium_sync.baseline).toEqual({ kind: 'unknown' });
+    expect(S.syncBaseUid(after)).toBe(S.UID);
     // Stage 2 Task 13: the synced cid survives sign-out with the record (the rev keys are migration-only).
-    expect(after.lithium_sync_transit.syncedCid).toBe(before.lithium_sync_transit.syncedCid);
-    expect(after.lithium_sync_transit.syncedCid).toBe(after.lithium_data.cid);
+    expect(after.lithium_sync.syncedCid).toBe(before.lithium_sync.syncedCid);
+    expect(after.lithium_sync.syncedCid).toBe(after.lithium_data.cid);
     // The data itself is untouched by signing out.
     expect(S.storedFields(after).items).toEqual(S.LOCAL_ITEMS);
     expect(page.run('fbIsSignedIn()')).toBe(false);
     expect(S.requestsOf(world.cloud, 'PATCH')).toHaveLength(0);
+    expect(page.errors).toEqual([]);
+  });
+
+  // 阶段 3b A0-4：迁移到层级 3 之后，任何写入都不再碰冻结的 v1 基线键、基线 uid 键和过渡记录。
+  it('a level-3 lifecycle (migration, edit, upload, sign-out) never writes the frozen sync keys', async () => {
+    const world = S.newWorld();
+    const doc = world.cloud.setDoc(S.UID, S.docFields(S.LOCAL_ITEMS));
+    world.storage.seed(S.signedInSeed({ baselineTime: doc.updateTime, editRev: 3, syncedRev: 3 }));
+    const page = await world.openPage();
+    await S.runSettled(world, page, 'setMainGridColumns(10, true)');
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    expect(S.requestsOf(world.cloud, 'PATCH')).toHaveLength(1);
+    page.document.getElementById('sync-logout-btn').click();
+    await world.clock.flush();
+
+    const FROZEN = [...BASELINE_KEYS, '_fb_sync_baseline_uid', 'lithium_sync_transit'];
+    const writes = world.storage.writes.filter((w) => w.area === 'local' && (w.op === 'set' || w.op === 'remove'));
+    expect(writes.some((w) => w.keys.includes('lithium_sync'))).toBe(true);
+    for (const w of writes) for (const k of FROZEN) expect(w.keys, `${w.op} ${k}`).not.toContain(k);
+    expect(world.storage.dump().lithium_migration.to).toBe(3);
     expect(page.errors).toEqual([]);
   });
 
@@ -70,8 +92,8 @@ describe('session chain (current behavior)', () => {
       expect(S.storedFields(stored).items).toEqual(S.CLOUD_ITEMS);
       expect(S.gridNames(page)).toEqual(['CloudBeta', 'CloudGamma']);
       expect(stored.lithium_auth.uid).toBe('uid-b');
-      expect(stored._fb_sync_baseline_uid).toBe('uid-b');
-      expect(stored._fb_cloud_update_time).toBe(doc.updateTime);
+      expect(S.syncBaseUid(stored)).toBe('uid-b');
+      expect(S.syncBaselineRaw(stored)).toBe(doc.updateTime);
       expect(page.run('fbGetSyncConflict()')).toBeNull();
       expect(S.requestsOf(world.cloud, 'PATCH')).toHaveLength(0);
       expect(page.errors).toEqual([]);
@@ -100,7 +122,7 @@ describe('session chain (current behavior)', () => {
       world.cloud.setDoc('uid-b', S.docFields(S.CLOUD_ITEMS));
       world.storage.seed({ ...S.localKeys(S.LOCAL_ITEMS), _fb_edit_rev: 1, _fb_synced_rev: 1, _fb_sync_baseline_uid: 'uid-a' });
       const page = await world.openPage();
-      expect(world.storage.dump().lithium_sync_transit.syncedCid).toBeNull();
+      expect(world.storage.dump().lithium_sync.syncedCid).toBeNull();
 
       await S.signInThroughForm(world, page, 'b@example.com');
       await world.clock.advance(S.DEBOUNCE_MS * 3);
@@ -177,7 +199,7 @@ describe('session chain (current behavior)', () => {
     const after = world.storage.dump();
     expect(page.run('fbIsSignedIn()')).toBe(true);
     expect(page.run('fbGetEmail()')).toBe('user@example.com');
-    expect(after.lithium_migration).toMatchObject({ from: 'v1', to: 2 });
+    expect(after.lithium_migration).toMatchObject({ from: 'v1', to: 3 });
     expect(after.lithium_auth).toMatchObject({ schema: 1, seq: 1, uid: S.UID, email: 'user@example.com', emailVerified: true });
     expect(typeof after.lithium_auth.refresh).toBe('string'); // presence only
     expect(page.run('_sessionId')).toBe(after.lithium_auth.sessionId);
@@ -185,9 +207,9 @@ describe('session chain (current behavior)', () => {
     // pull finds the state clean (no landing rewrites the record).
     const dataWrites = world.storage.writes.filter((w) => w.area === 'local' && w.op === 'set' && w.keys.includes('lithium_data'));
     expect(dataWrites).toHaveLength(1);
-    expect(dataWrites[0].keys).toEqual(expect.arrayContaining(['lithium_auth', 'lithium_migration', 'lithium_sync_transit']));
-    expect(after.lithium_sync_transit.syncedCid).toBe(after.lithium_data.cid);
-    expect(after._fb_sync_baseline_uid).toBe(S.UID);
+    expect(dataWrites[0].keys).toEqual(expect.arrayContaining(['lithium_auth', 'lithium_migration', 'lithium_sync']));
+    expect(after.lithium_sync.syncedCid).toBe(after.lithium_data.cid);
+    expect(S.syncBaseUid(after)).toBe(S.UID);
     expect(S.storedFields(after).items).toEqual(S.LOCAL_ITEMS);
     expect(page.run('fbGetSyncConflict()')).toBeNull();
     expect(S.requestsOf(world.cloud, 'PATCH')).toHaveLength(0);
@@ -280,15 +302,15 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
     if (kind === 'pristine') {
       expect(conflictOf(page)).toBeNull();
       expect(dialogOpen(page)).toBe(false);
-      expect(stored(world).lithium_sync_transit.syncedCid).toBeNull();
-      expect(stored(world)._fb_sync_baseline_uid).toBe('uid-b');
+      expect(stored(world).lithium_sync.syncedCid).toBeNull();
+      expect(S.syncBaseUid(stored(world))).toBe('uid-b');
       expect(patches(world)).toHaveLength(0);
       return;
     }
     expect(conflictOf(page)).toMatchObject({ isAccountSwitch: true, cloudState: 'not-found' });
     expect(dialogOpen(page)).toBe(true);
     expect($(page, 'sync-conflict-text').textContent).toBe(tr(page, 'dialog.syncConflict.switchEmpty.text'));
-    expect(stored(world)._fb_sync_baseline_uid).toBe('uid-a');
+    expect(S.syncBaseUid(stored(world))).toBe('uid-a');
 
     // Put off, then edited: still nothing uploaded.
     $(page, 'sync-conflict-defer').click();
@@ -320,9 +342,9 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
     expect(backups(world)).toEqual([before]);
     expect(after.lithium_data).toMatchObject({ pristine: true, base: before.cid, inc: before.inc });
     expect(S.storedFields(after).items).not.toEqual(S.LOCAL_ITEMS);
-    expect(after.lithium_sync_transit.syncedCid).toBeNull();
-    expect(after._fb_sync_baseline_uid).toBe('uid-b');
-    expect(after._fb_cloud_update_time).toBe('absent');
+    expect(after.lithium_sync.syncedCid).toBeNull();
+    expect(S.syncBaseUid(after)).toBe('uid-b');
+    expect(S.syncBaselineRaw(after)).toBe('absent');
     expect(after.lithium_quarantine).toBeNull();
     expect(conflictOf(page)).toBeNull();
     expect(dialogOpen(page)).toBe(false);
@@ -440,7 +462,7 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
     expect(dialogOpen(page)).toBe(true);
     expect($(page, 'sync-conflict-text').textContent).toBe(tr(page, 'dialog.syncConflict.switchEmpty.text'));
     expect(stored(world).lithium_data).toEqual(before);
-    expect(stored(world)._fb_sync_baseline_uid).toBe('uid-a');
+    expect(S.syncBaseUid(stored(world))).toBe('uid-a');
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     expect(patches(world)).toHaveLength(0);
   });
@@ -482,7 +504,7 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
     await S.signInThroughForm(world, page, 'b@example.com');
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     expect(conflictOf(page)).toBeNull();
-    expect(stored(world)).toMatchObject({ _fb_sync_baseline_uid: 'uid-b', _fb_cloud_update_time: 'absent' });
+    expect(stored(world).lithium_sync).toMatchObject({ baseUid: 'uid-b', baseline: { kind: 'absent' } });
     expect(patches(world)).toHaveLength(0);
 
     await edit(world, page);
@@ -496,13 +518,13 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
     // The pull itself (and the pull after sign-in, which queues nothing for it).
     let { world, page } = await signedInOnUidA('pristine');
     expect(await S.runSettled(world, page, "_runPullTask({ mode: 'forced' }).then((r) => r.outcome)")).toBe('switch-adopted-empty');
-    expect(stored(world).lithium_sync_transit.syncedCid).toBeNull();
-    expect(stored(world)._fb_sync_baseline_uid).toBe(S.UID);
+    expect(stored(world).lithium_sync.syncedCid).toBeNull();
+    expect(S.syncBaseUid(stored(world))).toBe(S.UID);
     expect(page.run('_getSyncDebugState().uploadScheduled')).toBe(false);
     ({ world, page } = await signedInOnUidA('pristine'));
     await S.runSettled(world, page, '_pullAfterSignIn()');
     expect(page.run('_getSyncDebugState().uploadScheduled')).toBe(false);
-    expect(stored(world)._fb_sync_baseline_uid).toBe(S.UID);
+    expect(S.syncBaseUid(stored(world))).toBe(S.UID);
     // A manual upload: its baseline pull adopts, and it stops up to date.
     ({ world, page } = await signedInOnUidA('pristine'));
     expect(json(page, 'null')).toBeNull();
@@ -517,7 +539,7 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
     world.cloud.setDoc(S.UID, null);
     expect(await S.runSettled(world, page, "fbResolveSyncConflict('cloud')")).toEqual({ ok: true });
     expect(conflictOf(page)).toBeNull();
-    expect(stored(world)._fb_sync_baseline_uid).toBe(S.UID);
+    expect(S.syncBaseUid(stored(world))).toBe(S.UID);
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     expect(patches(world)).toHaveLength(0);
   });
@@ -596,7 +618,7 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
     expect(await S.runSettled(world, page, "fbResolveSyncConflict('blank')")).toEqual({ ok: true });
     expect(backups(world)).toEqual([before]);
     expect(stored(world).lithium_data).toMatchObject({ pristine: true, base: before.cid });
-    expect(stored(world).lithium_sync_transit.syncedCid).toBeNull();
+    expect(stored(world).lithium_sync.syncedCid).toBeNull();
     expect(conflictOf(page)).toBeNull();
   });
 

@@ -10,7 +10,6 @@ import { authRecord } from './helpers/seedStoreRecords.js';
 const RAW = '2024-06-01T00:00:00.123456Z';
 const RAW_MS = Date.parse('2024-06-01T00:00:00Z') + 123;
 const RAW2 = '2024-07-01T00:00:00.5Z';
-const RAW2_MS = Date.parse('2024-07-01T00:00:00Z') + 500;
 
 let h;
 
@@ -39,7 +38,13 @@ async function loaded(initial, options) {
 
 const cloudFields = () => ({ ...defaults(), items: [link({ id: 'k1', name: 'Cloud' })], grid_columns: 7 });
 const known = (raw = RAW) => ({ kind: 'known', raw });
-const baselineKeys = (raw = RAW, ms = RAW_MS) => ({ _fb_cloud_update_time: raw, _fb_cloud_sync_ts: ms });
+// The sync record lithium_sync (stage 3b Task 1) and a full SyncView over the stage-2 fields.
+const syncRec = (over = {}) => ({
+  schema: 1, inc: 'si', seq: 1, baseUid: null, baseline: { kind: 'unknown' }, syncedCid: null,
+  pending: null, hold: null, inflight: null, writer: 'p', ...over,
+});
+const syncKeys = (over) => ({ lithium_sync: syncRec(over) });
+const fullView = (v) => ({ pending: null, hold: null, inflight: null, ...v });
 const adopt = (raw, uid = 'u1') => (view) => ({ ...view, baseline: known(raw), baseUid: uid });
 const stored = () => h.cs._data.lithium_data;
 
@@ -54,7 +59,7 @@ describe('replace (landing)', () => {
   });
 
   it('replace writes data and sync view in one set', async () => {
-    const store = await loaded({ lithium_sync_transit: { schema: 1, syncedCid: 'c2', baselineInvalid: true } });
+    const store = await loaded(syncKeys({ syncedCid: 'c2' }));
     let prevView;
     const result = await store.replace(cloudFields(), {
       sessionId: null,
@@ -63,14 +68,15 @@ describe('replace (landing)', () => {
     });
 
     expect(result).toEqual({ status: 'ok', cid: stored().cid });
-    expect(prevView).toEqual({ baseline: { kind: 'unknown' }, baseUid: null, syncedCid: 'c2' });
+    expect(prevView).toEqual(fullView({ baseline: { kind: 'unknown' }, baseUid: null, syncedCid: 'c2' }));
     expect(Object.isFrozen(prevView.baseline)).toBe(true);
     expect(h.setSpy).toHaveBeenCalledTimes(1);
-    expect(h.setKeys()).toEqual(['_fb_cloud_sync_ts', '_fb_cloud_update_time', '_fb_sync_baseline_uid', 'lithium_data', 'lithium_sync_transit']);
+    expect(h.setKeys()).toEqual(['lithium_data', 'lithium_sync']);
     expect(stored()).toMatchObject({ inc: 'inc0', rev: 4, base: 'c3', pristine: false, fields: cloudFields() });
     expect(stored().anc.slice(0, 3)).toEqual([result.cid, 'c3', 'c2']);
-    expect(h.cs._data).toMatchObject({ ...baselineKeys(), _fb_sync_baseline_uid: 'u1' });
-    expect(h.cs._data.lithium_sync_transit).toEqual({ schema: 1, syncedCid: result.cid, baselineInvalid: false });
+    expect(h.cs._data.lithium_sync).toEqual({
+      ...syncRec(), seq: 2, writer: expect.any(String), baseline: known(RAW), baseUid: 'u1', syncedCid: result.cid,
+    });
     expect(h.events).toEqual([{ type: 'data', source: 'self', kind: 'landing', cid: result.cid }]);
   });
 
@@ -83,7 +89,7 @@ describe('replace (landing)', () => {
     expect(rec.anc[0]).toBe(rec.cid);
     const synthetic = rec.anc[1];
     expect(synthetic).not.toBe('c3');
-    expect(h.cs._data.lithium_sync_transit.syncedCid).toBe(synthetic);
+    expect(h.cs._data.lithium_sync.syncedCid).toBe(synthetic);
     expect((await store.readSyncView()).view.syncedCid).toBe(synthetic);
   });
 
@@ -141,7 +147,7 @@ describe('cloud lossy landing (addendum A rows 1–2; spec §17 rows 23, 24, 31;
     expect(result.status).toBe('ok');
     const backupKey = `lithium_backup_${NOW}`;
     expect(h.setSpy).toHaveBeenCalledTimes(1);
-    expect(h.setKeys()).toEqual(expect.arrayContaining([backupKey, 'lithium_quarantine', 'lithium_data', 'lithium_sync_transit']));
+    expect(h.setKeys()).toEqual(expect.arrayContaining([backupKey, 'lithium_quarantine', 'lithium_data', 'lithium_sync']));
     expect(h.cs._data[backupKey]).toEqual(cloudRaw);
     expect(h.cs._data.lithium_quarantine).toEqual({
       origin: 'cloud', droppedCount: 1, backupKey, consent: null, at: NOW, cloudBackupKeys: [],
@@ -152,7 +158,7 @@ describe('cloud lossy landing (addendum A rows 1–2; spec §17 rows 23, 24, 31;
   });
 
   it('cloud lossy landing set failure writes nothing and does not adopt the baseline', async () => {
-    const before = { ...baselineKeys(RAW2, RAW2_MS), lithium_sync_transit: { schema: 1, syncedCid: 'c3', baselineInvalid: false } };
+    const before = syncKeys({ baseline: known(RAW2), syncedCid: 'c3' });
     const store = await loaded(before, { failures: { set: () => Promise.reject(new Error('quota')) } });
     const snapshotBefore = store.snapshot();
     const result = await store.replace(cloudFields(), {
@@ -212,30 +218,30 @@ describe('cloud lossy landing (addendum A rows 1–2; spec §17 rows 23, 24, 31;
 });
 
 describe('updateSync and readSyncView (spec §17 row 10; ruling F9)', () => {
-  it('updateSync writes the baseline keys, baseline uid and transit in one set', async () => {
-    const store = await loaded({ lithium_sync_transit: { schema: 1, syncedCid: 'c2', baselineInvalid: true } });
+  it('updateSync writes lithium_sync in one set on the read inc and seq', async () => {
+    const store = await loaded(syncKeys({ syncedCid: 'c2', seq: 6 }));
     const result = await store.updateSync((view) => ({ ...view, baseline: known(RAW), baseUid: 'u1', syncedCid: 'c3' }), { sessionId: null });
-    const view = { baseline: known(RAW), baseUid: 'u1', syncedCid: 'c3' };
+    const view = fullView({ baseline: known(RAW), baseUid: 'u1', syncedCid: 'c3' });
     expect(result).toEqual({ status: 'ok', view });
     expect(h.setSpy).toHaveBeenCalledTimes(1);
-    expect(h.setKeys()).toEqual(['_fb_cloud_sync_ts', '_fb_cloud_update_time', '_fb_sync_baseline_uid', 'lithium_sync_transit']);
-    expect(h.cs._data).toMatchObject({ ...baselineKeys(), _fb_sync_baseline_uid: 'u1' });
-    expect(h.cs._data.lithium_sync_transit).toEqual({ schema: 1, syncedCid: 'c3', baselineInvalid: false });
+    expect(h.setKeys()).toEqual(['lithium_sync']);
+    expect(h.cs._data.lithium_sync).toEqual({ ...syncRec({ ...view, seq: 7 }), writer: expect.any(String) });
     expect(await store.readSyncView()).toEqual({ view, authPresent: false, authSessionId: null });
     expect(stored().cid).toBe('c3'); // the data record is untouched
   });
 
-  it('an Unknown baseline keeps the two keys and flags the transit; Absent clears the flag', async () => {
-    const store = await loaded(baselineKeys());
+  it('an Unknown or Absent baseline is stored as such; no stage-2 key is written', async () => {
+    const store = await loaded(syncKeys({ baseline: known(RAW) }));
     await store.updateSync((view) => ({ ...view, baseline: { kind: 'unknown' } }), { sessionId: null });
-    expect(h.cs._data).toMatchObject(baselineKeys());
-    expect(h.cs._data.lithium_sync_transit).toMatchObject({ baselineInvalid: true });
+    expect(h.cs._data.lithium_sync.baseline).toEqual({ kind: 'unknown' });
     expect((await store.readSyncView()).view.baseline).toEqual({ kind: 'unknown' });
 
     await store.updateSync((view) => ({ ...view, baseline: { kind: 'absent' } }), { sessionId: null });
-    expect(h.cs._data).toMatchObject({ _fb_cloud_update_time: 'absent', _fb_cloud_sync_ts: 0 });
-    expect(h.cs._data.lithium_sync_transit).toMatchObject({ baselineInvalid: false });
+    expect(h.cs._data.lithium_sync.baseline).toEqual({ kind: 'absent' });
     expect((await store.readSyncView()).view.baseline).toEqual({ kind: 'absent' });
+    for (const key of ['lithium_sync_transit', '_fb_cloud_update_time', '_fb_cloud_sync_ts', '_fb_sync_baseline_uid']) {
+      expect(h.cs._data).not.toHaveProperty(key);
+    }
   });
 
   it('updateSync: a throwing mutator or an invalid view is aborted with zero writes', async () => {
@@ -256,16 +262,26 @@ describe('updateSync and readSyncView (spec §17 row 10; ruling F9)', () => {
   });
 
   it('readSyncView reads once, with the I1 check and authPresent', async () => {
-    const store = await loaded({ ...baselineKeys(RAW, RAW_MS + 1), lithium_auth: authRecord({ sessionId: 's1' }), _fb_sync_baseline_uid: 'u1' });
+    const store = await loaded({ ...syncKeys({ baseline: known('2024-06-01T00:00:00'), baseUid: 'u1' }), lithium_auth: authRecord({ sessionId: 's1' }) });
     const getSpy = vi.spyOn(h.cs.storage.local, 'get');
     expect(await store.readSyncView()).toEqual({
-      view: { baseline: { kind: 'unknown' }, baseUid: 'u1', syncedCid: null }, // ms key does not match: Unknown
+      view: fullView({ baseline: { kind: 'unknown' }, baseUid: 'u1', syncedCid: null }), // raw does not parse: Unknown
       authPresent: true,
       authSessionId: 's1',
     });
     expect(getSpy).toHaveBeenCalledTimes(1);
-    h.cs._data._fb_cloud_sync_ts = RAW_MS;
+    h.cs._data.lithium_sync = syncRec({ baseline: known(RAW), baseUid: 'u1', seq: 2 });
     expect((await store.readSyncView()).view.baseline).toEqual(known(RAW)); // never from a cache
+  });
+
+  it('below level 3 readSyncView reads the stage-2 keys with the I1 check (A1-1b)', async () => {
+    const store = await loaded({ lithium_auth: authRecord({ sessionId: 's1' }) });
+    Object.assign(h.cs._data, {
+      lithium_migration: { from: 'v1', to: 2, at: 1 }, _fb_cloud_update_time: RAW, _fb_cloud_sync_ts: RAW_MS + 1, _fb_sync_baseline_uid: 'u1',
+    });
+    expect((await store.readSyncView()).view).toEqual(fullView({ baseline: { kind: 'unknown' }, baseUid: 'u1', syncedCid: null }));
+    h.cs._data._fb_cloud_sync_ts = RAW_MS;
+    expect((await store.readSyncView()).view.baseline).toEqual(known(RAW));
   });
 
   // Stage 3a Task 2 (A1-7): authPresent is a signed-in lithium_auth; the legacy keys are not read.
@@ -285,9 +301,9 @@ describe('updateSync and readSyncView (spec §17 row 10; ruling F9)', () => {
 // quarantine is cleared — all in ONE set, after the session, record, cid and view checks in the
 // lock. Since stage 3a Task 2 the session is the locked lithium_auth (R4-1).
 describe('resetToDefaults (addendum B 0.9)', () => {
-  const VIEW = { baseline: known(RAW), baseUid: 'old-uid', syncedCid: 'c2' };
+  const VIEW = fullView({ baseline: known(RAW), baseUid: 'old-uid', syncedCid: 'c2' });
   const signedIn = (uid = 'new-uid') => ({ lithium_auth: authRecord({ uid }) });
-  const viewKeys = { ...baselineKeys(), _fb_sync_baseline_uid: 'old-uid', lithium_sync_transit: { schema: 1, syncedCid: 'c2', baselineInvalid: false } };
+  const viewKeys = syncKeys({ baseline: known(RAW), baseUid: 'old-uid', syncedCid: 'c2' });
   const reset = (store, over = {}) => store.resetToDefaults({
     expectedCid: 'c3', expectedView: VIEW, sessionId: 'seed-session', uid: 'new-uid', baseline: { kind: 'absent' }, ...over,
   });
@@ -300,13 +316,10 @@ describe('resetToDefaults (addendum B 0.9)', () => {
 
     const result = await reset(store);
 
-    expect(result).toEqual({ status: 'ok', view: { baseline: { kind: 'absent' }, baseUid: 'new-uid', syncedCid: null } });
+    expect(result).toEqual({ status: 'ok', view: fullView({ baseline: { kind: 'absent' }, baseUid: 'new-uid', syncedCid: null }) });
     expect(h.setSpy).toHaveBeenCalledTimes(1);
     const backupKey = `lithium_backup_${NOW}`;
-    expect(h.setKeys()).toEqual([
-      '_fb_cloud_sync_ts', '_fb_cloud_update_time', '_fb_sync_baseline_uid', backupKey, 'lithium_data',
-      'lithium_quarantine', 'lithium_sync_transit',
-    ]);
+    expect(h.setKeys()).toEqual([backupKey, 'lithium_data', 'lithium_quarantine', 'lithium_sync']);
     expect(h.cs._data[backupKey]).toEqual(before);
     expect(stored()).toMatchObject({ inc: 'inc0', rev: 4, base: 'c3', pristine: true, editTs: NOW, fields: defaults() });
     expect(stored().anc.slice(0, 3)).toEqual([stored().cid, 'c3', 'c2']);
@@ -344,9 +357,9 @@ describe('resetToDefaults (addendum B 0.9)', () => {
   });
 
   it('view-changed is not reported when the view is unchanged in a different raw form', async () => {
-    // An extra transit field and a reordered view: the same SyncView.
-    const store = await loaded({ ...viewKeys, lithium_sync_transit: { schema: 1, baselineInvalid: false, syncedCid: 'c2', extra: 1 }, ...signedIn() });
-    const reordered = { syncedCid: 'c2', baseUid: 'old-uid', baseline: { raw: RAW, kind: 'known' } };
+    // An extra record field and a reordered view: the same SyncView.
+    const store = await loaded({ lithium_sync: { ...viewKeys.lithium_sync, extra: 1 }, ...signedIn() });
+    const reordered = { inflight: null, hold: null, pending: null, syncedCid: 'c2', baseUid: 'old-uid', baseline: { raw: RAW, kind: 'known' } };
     expect(await reset(store, { expectedView: reordered })).toMatchObject({ status: 'ok' });
   });
 

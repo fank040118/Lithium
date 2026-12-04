@@ -191,7 +191,7 @@ describe('following another page (D9)', () => {
 
     expect(stored(world).lithium_auth.uid).toBe('uid-b');
     expect(S.storedFields(stored(world)).items).toEqual(S.CLOUD_ITEMS);
-    expect(stored(world)._fb_sync_baseline_uid).toBe('uid-b');
+    expect(stored(world).lithium_sync?.baseUid).toBe('uid-b');
     expect(page.run('fbGetSyncConflict()')).toBeNull();
     expect(patches(world)).toHaveLength(0);
   });
@@ -217,14 +217,14 @@ describe('following another page (D9)', () => {
   });
 
   // Review I6: authCleared comes from lithium_auth, so a migrated device that signs in uploads.
-  it('after the level-2 migration, sign-in then an edit uploads', async () => {
+  it('after the v1 migration (level 3), sign-in then an edit uploads', async () => {
     const accounts = { 'user@example.com': { password: 'pw', uid: S.UID } };
     const world = S.newWorld({ accounts });
     world.cloud.setDoc(S.UID, S.docFields(S.LOCAL_ITEMS));
-    // A v1 device, signed out: the load migrates it (lithium_auth signed out at level 2).
+    // A v1 device, signed out: the load migrates it (lithium_auth signed out at level 3).
     world.storage.seed({ ...S.localKeys(S.LOCAL_ITEMS), _fb_edit_rev: 1, _fb_synced_rev: 1 });
     const page = await world.openPage();
-    expect(stored(world).lithium_migration.to).toBe(2);
+    expect(stored(world).lithium_migration.to).toBe(3);
     expect(stored(world)).not.toHaveProperty('_fb_refresh');
 
     await S.signInThroughForm(world, page, 'user@example.com');
@@ -349,7 +349,7 @@ describe('the switch decision after a missed baseline account (final review I1, 
 
     await S.signInThroughForm(world, q, 'x@example.com');
     await world.clock.advance(S.DEBOUNCE_MS * 3);
-    expect(stored(world)._fb_sync_baseline_uid).toBe('uid-x');
+    expect(stored(world).lithium_sync?.baseUid).toBe('uid-x');
     expect(world.cloud.getDoc('uid-x')).toBeFalsy();
     expect(patches(world)).toHaveLength(1); // the one failed import: no failure is left queued
     expect(p.run('fbGetEmail()')).toBe('x@example.com');
@@ -379,7 +379,7 @@ describe('the switch decision after a missed baseline account (final review I1, 
     expect(page.run('fbGetSyncConflict()')).toBeNull();
     expect(patches(world)).toHaveLength(1);
     expect(world.cloud.getDoc('uid-x').fields.items).toEqual(S.docFields(S.LOCAL_ITEMS).items);
-    expect(stored(world)._fb_sync_baseline_uid).toBe('uid-x');
+    expect(stored(world).lithium_sync?.baseUid).toBe('uid-x');
   });
 });
 
@@ -582,7 +582,7 @@ describe('the resolved-switch rule and the stored session (R4-7, world)', () => 
     await S.runSettled(world, a, "LithiumStore.updateSync((view) => ({ ...view, baseUid: 'uid-b' }), { sessionId: LithiumStore.readAuth().sessionId })");
     await world.clock.advance(200);
 
-    expect(stored(world)._fb_sync_baseline_uid).toBe('uid-b');
+    expect(stored(world).lithium_sync?.baseUid).toBe('uid-b');
     expect(json(b, 'fbGetSyncConflict()')).toMatchObject({ isAccountSwitch: true });
     expect(dialogOpen(b)).toBe(true);
     expect(b.run('_baselineUid')).toBe('uid-a');

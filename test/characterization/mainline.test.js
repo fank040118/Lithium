@@ -30,9 +30,9 @@ describe('sync main chain (current behavior)', () => {
     expect(world.cloud.getDoc(S.UID).fields.grid_columns).toBe(10);
     const stored = world.storage.dump();
     // Stage 2 Task 13: synced is the uploaded record's cid (rev keys are migration-only, D20).
-    expect(stored.lithium_sync_transit.syncedCid).toBe(stored.lithium_data.cid);
-    expect(stored._fb_cloud_update_time).toBe(world.cloud.getDoc(S.UID).updateTime);
-    expect(stored._fb_cloud_update_time).not.toBe(doc.updateTime);
+    expect(stored.lithium_sync.syncedCid).toBe(stored.lithium_data.cid);
+    expect(S.syncBaselineRaw(stored)).toBe(world.cloud.getDoc(S.UID).updateTime);
+    expect(S.syncBaselineRaw(stored)).not.toBe(doc.updateTime);
     expect(page.errors).toEqual([]);
     expect(world.storage.listenerErrors).toEqual([]);
   });
@@ -47,8 +47,8 @@ describe('sync main chain (current behavior)', () => {
     const stored = world.storage.dump();
     expect(S.storedFields(stored).items).toEqual(S.CLOUD_ITEMS);
     expect(S.gridNames(page)).toEqual(['CloudBeta', 'CloudGamma']);
-    expect(stored._fb_cloud_update_time).toBe(doc.updateTime);
-    expect(stored.lithium_sync_transit.syncedCid).toBe(stored.lithium_data.cid);
+    expect(S.syncBaselineRaw(stored)).toBe(doc.updateTime);
+    expect(stored.lithium_sync.syncedCid).toBe(stored.lithium_data.cid);
     expect(S.requestOps(world.cloud).filter(Boolean)).toEqual(['token', 'GET']);
     expect(page.run('fbGetSyncConflict()')).toBeNull();
     expect(page.errors).toEqual([]);
@@ -83,7 +83,7 @@ describe('sync main chain (current behavior)', () => {
     const stored = world.storage.dump();
     expect(S.storedFields(stored).items).toEqual(S.LOCAL_ITEMS);
     // Still dirty: the migrated record is a dirty descendant of a synthetic synced cid.
-    expect(stored.lithium_sync_transit.syncedCid).not.toBe(stored.lithium_data.cid);
+    expect(stored.lithium_sync.syncedCid).not.toBe(stored.lithium_data.cid);
     expect(page.run('_isDirty()')).toBe(true);
     expect(S.gridNames(page)).toEqual(['LocalAlpha']);
     // Automatic uploads are paused while the conflict is pending.
@@ -104,8 +104,8 @@ describe('sync main chain (current behavior)', () => {
     const stored = world.storage.dump();
     expect(S.storedFields(stored).items).toEqual(S.CLOUD_ITEMS);
     expect(S.gridNames(page)).toEqual(['CloudBeta', 'CloudGamma']);
-    expect(stored._fb_cloud_update_time).toBe(doc.updateTime);
-    expect(stored._fb_sync_baseline_uid).toBe(S.UID);
+    expect(S.syncBaselineRaw(stored)).toBe(doc.updateTime);
+    expect(S.syncBaseUid(stored)).toBe(S.UID);
     expect(page.run('fbGetSyncConflict()')).toBeNull();
     expect(page.document.getElementById('sync-conflict-overlay').classList.contains('hidden')).toBe(true);
     await world.clock.advance(S.DEBOUNCE_MS * 3);

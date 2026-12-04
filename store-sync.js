@@ -1,25 +1,113 @@
-// Lithium data store: the sync view's entries (spec §4.2 sync representation, §4.3; D8, A3-1;
-// stage 2 Task 8). Split out of store-writers.js (stage 3b Task 0, a pure relocation).
+// Lithium data store: the sync record lithium_sync (spec §4.2 lithium_sync row, §4.3 readConsistent,
+// updateSync and the invalid-sync-record row; D5b, D8, D22, A3-1; stage 2 Task 8, stage 3b Task 1,
+// addendum A0-2, A1-1b, A1-3, A1-5). Split out of store-writers.js (stage 3b Task 0).
 //
-// updateSync writes the sync representation in one `set` under the data lock (and the caller's
-// sync grant, when it passes one); readSyncView reads it without a lock. Both build on the write
-// frame of store-writers.js (ctx.writers), reached at call time.
+// updateSync writes lithium_sync in one `set` under the data lock (and the caller's sync grant,
+// when it passes one); readSyncView and readConsistent read it without a lock, never from a cache.
+// Below migration level 3 the view is read from the transit keys (LithiumMigrate.syncViewFromRead).
+// Also owns the page's own-sync-write bookkeeping ((inc, seq), as the auth record's) and the last
+// sync view this page saw, which the storage events (store-events.js) and refresh() compare
+// against. Builds on the write frame of store-writers.js (ctx.writers), reached at call time.
 //
 // Classic script, mounted as globalThis.LithiumStoreSync. Creates nothing by itself: store.js
 // calls create(ctx) once with its shared context (see store.js "context"). Loads before store.js.
 (function (root) {
   'use strict';
 
-  // ctx: the store's shared context. Reads ctx.writers (the write frame and its helpers) and
-  // ctx.events (noteOwnSyncWrites) only at call time.
+  // ctx: the store's shared context. Reads ctx.writers (the write frame and its helpers) only at
+  // call time.
   function create(ctx) {
     const {
-      KEYS, getArea, status, deepFreeze, recordProblem,
+      KEYS, PAGE_ID, getArea, status, deepFreeze, recordProblem, parseQuarantine,
     } = ctx;
+
+    // ---- the page's view of lithium_sync (A1-5) --------------------------------------------------
+
+    // The lithium_sync value last seen (load, own write, event, refresh): the cache the event
+    // ordering compares against; and the canonical JSON of the view it showed, which refresh()
+    // compares against. `generation` is bumped on every adoption, so an unlocked re-read that
+    // started earlier never overwrites a newer one.
+    let cachedRaw;
+    let viewKey = null;
+    let generation = 0;
+    // `${inc}:${seq}` of this page's sync writes: their storage events are 'self' (D17). Kept only
+    // while the write is ok or may still be; used up by its event.
+    const ownKeys = new Set();
+
+    function keyOf(view) {
+      return LithiumNormalize.canonicalJson(view);
+    }
+
+    // Takes in a read of the sync view keys (or one merged with a write's `set`); true when the view
+    // changed.
+    function adoptRead(read) {
+      generation += 1;
+      cachedRaw = read[KEYS.sync];
+      const next = keyOf(LithiumMigrate.syncViewFromRead(read));
+      const changed = next !== viewKey;
+      viewKey = next;
+      return changed;
+    }
+
+    // The load's read (or its read merged with its initialization write): the first view, no event.
+    function adoptLoaded(read) {
+      if (read) adoptRead(read);
+    }
+
+    // Registers the sync record in `set` (if any) as this page's own, before the `set` is issued
+    // (its storage event may arrive first). revoke() when the write is not known to have landed, so
+    // a late landing is followed like another page's write (A1-5).
+    function noteOwnWrite(set) {
+      const record = set[KEYS.sync];
+      if (!record || typeof record !== 'object') return { revoke() {} };
+      const key = `${record.inc}:${record.seq}`;
+      ownKeys.add(key);
+      return { revoke: () => ownKeys.delete(key) };
+    }
+
+    // A lithium_sync onChanged event: dropped when unchanged (LithiumRecords.classifySyncEvent),
+    // else reported as { type: 'sync', source } ('self' for an own write). The cache follows a later
+    // seq of its inc; anything else re-reads the keys (D9: the result is accepted; the event above
+    // already told the page).
+    function onEvent({ oldValue, newValue }) {
+      const c = LithiumRecords.classifySyncEvent(oldValue, newValue, { cache: cachedRaw, ownKeys });
+      if (c.drop) return [];
+      if (c.source === 'self') ownKeys.delete(`${newValue.inc}:${newValue.seq}`);
+      if (c.action === 'accept') adoptRead({ [KEYS.sync]: newValue, [KEYS.migration]: { to: LithiumRecords.MIGRATION_LEVEL } });
+      else rereadQuietly();
+      return [{ type: 'sync', source: c.source }];
+    }
+
+    function rereadQuietly() {
+      const gen = generation;
+      Promise.resolve()
+        .then(() => getArea().get([...LithiumMigrate.SYNC_VIEW_KEYS]))
+        .then((read) => {
+          if (gen === generation) adoptRead(read || {});
+        })
+        .catch((err) => console.warn('[Lithium] Sync record re-read failed, keeping the cached view:', err));
+    }
+
+    // refresh() (store-events.js refreshRecords): `read` holds the sync view keys, read without the
+    // lock after `gen` (currentGeneration()). The refresh event when the view changed; a view
+    // adopted meanwhile is newer and kept.
+    function adoptRefreshed(read, gen) {
+      if (gen !== generation) return [];
+      return adoptRead(read) ? [{ type: 'sync', source: 'refresh' }] : [];
+    }
+
+    function currentGeneration() {
+      return generation;
+    }
+
+    // ---- updateSync --------------------------------------------------------------------------------
 
     async function updateSyncLocked(grant, area, mutator, sessionId, syncGrant) {
       const M = LithiumMigrate;
+      const R = LithiumRecords;
       const read = (await area.get([KEYS.data, ...M.SYNC_VIEW_KEYS, KEYS.auth])) || {};
+      // Addendum A0-2 (m6): below level 3 the completion has not run on this storage; zero writes.
+      if (R.migrationLevel(read) < R.MIGRATION_LEVEL) return ctx.writers.readOnlyResult();
       const problem = recordProblem(read[KEYS.data]);
       if (problem) return ctx.writers.abortForRecord(problem);
       if (ctx.writers.lockedSessionId(read[KEYS.auth]) !== sessionId) return { status: 'session-changed' }; // D8
@@ -32,25 +120,29 @@
       }
       let set;
       try {
-        set = M.syncViewWrites(next, read[KEYS.transit]);
+        set = M.syncViewWrites(next, read[KEYS.sync], { pageId: PAGE_ID });
       } catch (err) {
         console.warn('[Lithium] updateSync: invalid sync view, nothing written:', err);
         return { status: 'aborted', reason: 'sync-view-invalid' };
       }
-      const view = M.syncViewFromRead({ ...read, ...set });
-      ctx.events.noteOwnSyncWrites(set);
+      const written = { ...read, ...set };
+      const view = M.syncViewFromRead(written);
+      const own = noteOwnWrite(set);
       const w = await ctx.writers.writeLocked(ctx.writers.chainGrants(grant, syncGrant), () => area.set(set));
-      if (w === 'ok') return { status: 'ok', view };
-      if (w === 'uncertain') return { status: 'uncertain-sync', view };
+      if (w === 'ok') {
+        adoptRead(written);
+        return { status: 'ok', view };
+      }
+      if (w === 'uncertain') return { status: 'uncertain-sync', view, written, own };
+      own.revoke();
       return ctx.writers.writeStatus(w);
     }
 
-    // Writes the sync representation (stage 2: the two v1 baseline keys, the baseline uid and
-    // lithium_sync_transit) in ONE `set` under the data lock: `mutator(prevView) -> nextView`
-    // (SyncView, see LithiumMigrate.syncViewFromRead). An Unknown baseline is written as
-    // transit.baselineInvalid (spec §17 row 10). 3b moves it to lithium_sync under the sync lock.
-    // `sessionId` (required, D8, A3-1): written only while the lithium_auth read in the lock has
-    // that sessionId, else session-changed with zero writes (the mutator is not called).
+    // Writes lithium_sync in ONE `set` under the data lock: `mutator(prevView) -> nextView`
+    // (SyncView, see LithiumMigrate.syncViewFromRead; a field left out is null). The record is
+    // derived from the one read in the lock (inc / seq, LithiumRecords.nextSyncRecord).
+    // Checks in the lock, each with zero writes: the migration level (below 3: read-only, A0-2), the
+    // record, the session (`sessionId`, required, D8, A3-1: the mutator is not called).
     // Resolves { status: 'ok' | 'session-changed' | 'aborted' | 'read-only' | 'lock-unavailable'
     //   | 'lock-timeout' | 'lock-lost' | 'write-failed' | 'write-unknown', reason?, view? }.
     async function updateSync(mutator, { sessionId, syncGrant = null } = {}) {
@@ -65,28 +157,78 @@
           now = (await readSyncView()).view;
         } catch { /* unknown */ }
         const N = LithiumNormalize;
-        return now && N.canonicalJson(now) === N.canonicalJson(out.view)
-          ? { status: 'ok', view: out.view }
-          : { status: 'write-unknown' };
+        if (now && N.canonicalJson(now) === N.canonicalJson(out.view)) {
+          adoptRead(out.written);
+          return { status: 'ok', view: out.view };
+        }
+        out.own.revoke();
+        return { status: 'write-unknown' };
       }
       return ctx.writers.finishWrite(out);
     }
 
-    // The sync representation, whether auth is present and the sessionId of a usable lithium_auth
-    // (null when none), in ONE `get`, no lock, never from a cache (review I6, A1-7). Rejects when
-    // the read does. authPresent: a usable lithium_auth of the signed-in shape (a higher schema or
-    // an invalid value reads as signed out, A1-5); the legacy auth keys are never read here.
-    async function readSyncView() {
-      const read = (await getArea().get([...LithiumMigrate.SYNC_VIEW_KEYS, KEYS.auth])) || {};
-      const auth = LithiumRecords.usableAuthRecord(read[KEYS.auth]);
+    // ---- unlocked reads ----------------------------------------------------------------------------
+
+    function authOf(raw) {
+      const auth = LithiumRecords.usableAuthRecord(raw);
       return {
-        view: LithiumMigrate.syncViewFromRead(read),
         authPresent: !!auth && auth.signedOut !== true,
         authSessionId: auth ? auth.sessionId : null,
+        uid: auth && auth.signedOut !== true ? auth.uid : null,
       };
     }
 
-    return Object.freeze({ updateSync, readSyncView });
+    // The sync view, whether auth is present and the sessionId of a usable lithium_auth (null when
+    // none), in ONE `get`, no lock, never from a cache (review I6, A1-7). Rejects when the read
+    // does. authPresent: a usable lithium_auth of the signed-in shape (a higher schema or an
+    // invalid value reads as signed out, A1-5); the legacy auth keys are never read here.
+    async function readSyncView() {
+      const read = (await getArea().get([...LithiumMigrate.SYNC_VIEW_KEYS, KEYS.auth])) || {};
+      const { authPresent, authSessionId } = authOf(read[KEYS.auth]);
+      return { view: LithiumMigrate.syncViewFromRead(read), authPresent, authSessionId };
+    }
+
+    // The I4 block's single source (spec §4.3, D22; addendum A1-3): lithium_data, lithium_sync,
+    // lithium_auth and lithium_quarantine in ONE `get` (with the transit keys a store below level 3
+    // reads its view from, A1-1b), no lock, never from a cache; it updates no cache and dispatches
+    // no event. Rejects when the read does (callers fail closed, A0-6 item 4). Resolves (frozen):
+    //   data: the lithium_data record, null when unusable (recordProblem);
+    //   sync: the SyncView;
+    //   auth: { state: 'signed-in' | 'signed-out', uid, sessionId } (no token);
+    //   authPresent, authSessionId: as readSyncView;
+    //   quarantined: a lithium_quarantine record without consent;
+    //   clean: data.cid === sync.syncedCid, or pristine data (D7);
+    //   descends: data.anc holds sync.syncedCid;
+    //   baselineValid: signed in as sync.baseUid with a baseline other than Unknown;
+    //   sessionOk(sessionId): the lithium_auth read has that sessionId (null: none), the store
+    //   writes' session CAS (D8).
+    async function readConsistent() {
+      const R = LithiumRecords;
+      const read = (await getArea().get([KEYS.data, KEYS.auth, KEYS.quarantine, ...LithiumMigrate.SYNC_VIEW_KEYS])) || {};
+      const raw = read[KEYS.data];
+      const data = recordProblem(raw) === null ? LithiumNormalize.deepClone(raw) : null;
+      const sync = LithiumMigrate.syncViewFromRead(read);
+      const { authPresent, authSessionId, uid } = authOf(read[KEYS.auth]);
+      const quarantine = parseQuarantine(read[KEYS.quarantine]);
+      const clean = !!data && (data.pristine === true || (sync.syncedCid !== null && data.cid === sync.syncedCid));
+      return deepFreeze({
+        data,
+        sync,
+        auth: { state: authPresent ? 'signed-in' : 'signed-out', uid, sessionId: authSessionId },
+        authPresent,
+        authSessionId,
+        quarantined: quarantine !== null && quarantine.consent === null,
+        clean,
+        descends: !!data && R.descends(data.anc, sync.syncedCid),
+        baselineValid: authPresent && sync.baseUid === uid && sync.baseline.kind !== 'unknown',
+        sessionOk: (sessionId) => sessionId === authSessionId,
+      });
+    }
+
+    return Object.freeze({
+      updateSync, readSyncView, readConsistent,
+      noteOwnWrite, adoptRead, adoptLoaded, adoptRefreshed, currentGeneration, onEvent,
+    });
   }
 
   root.LithiumStoreSync = Object.freeze({ create });

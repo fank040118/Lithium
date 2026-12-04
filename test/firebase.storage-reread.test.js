@@ -8,6 +8,9 @@ import {
   preconditionOf,
   SEED_UPDATE_TIME,
   SEED_UPDATE_MS,
+  storedBaselineRaw,
+  storeBaseline,
+  patchStoredSync,
 } from './helpers/setupSignedInFirebase.js';
 import { authRecord } from './helpers/seedStoreRecords.js';
 
@@ -62,11 +65,11 @@ async function seedDirty(fb, storage, items = [{ id: 'local' }]) {
   globalThis.items = items;
 }
 
-// Another tab signed out: one updateAuth wrote the signed-out lithium_auth and flagged the baseline
-// invalid (stage 3a Task 2; spec §17 row 10: the two keys stay).
+// Another tab signed out: one updateAuth wrote the signed-out lithium_auth and set the baseline
+// Unknown (stage 3a Task 2; stage 3b: in lithium_sync, the account and synced cid kept).
 function otherTabSignedOut(storage) {
   storage._data.lithium_auth = authRecord({ signedOut: true, sessionId: 'other-page-session' });
-  storage._data.lithium_sync_transit = { ...storage._data.lithium_sync_transit, baselineInvalid: true };
+  patchStoredSync(storage, { baseline: { kind: 'unknown' } });
 }
 
 function breakStorageReads(storage) {
@@ -212,7 +215,7 @@ describe('§8 re-read in the upload body', () => {
       .resolves.toEqual({ ok: true, skipped: true, reason: 'baseline-cleared' });
     await flush();
     expect(fetchSpy).not.toHaveBeenCalled();
-    expect(storage._data.lithium_sync_transit.baselineInvalid).toBe(true);
+    expect(storage._data.lithium_sync.baseline).toEqual({ kind: 'unknown' });
     expect((await globalThis.LithiumStore.readSyncView()).view.baseline).toEqual({ kind: 'unknown' });
   });
 
@@ -221,13 +224,12 @@ describe('§8 re-read in the upload body', () => {
     const { routes, log } = recordingRoutes();
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes });
     await seedDirty(fb, storage);
-    delete storage._data[RAW_KEY];
-    delete storage._data[MS_KEY];
+    storeBaseline(storage, null);
 
     await expect(fb.syncToCloud())
       .resolves.toEqual({ ok: true, skipped: true, reason: 'baseline-cleared' });
     expect(log).toEqual([]);
-    expect(RAW_KEY in storage._data).toBe(false);
+    expect(storedBaselineRaw(storage)).toBeUndefined();
   });
 
   it('baseline keys missing, memory Unknown → baseline pull (one GET)', async () => {
@@ -269,8 +271,7 @@ describe('§8 re-read in the upload body', () => {
     });
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes });
     await seedDirty(fb, storage);
-    storage._data[RAW_KEY] = OTHER_TAB_TS;
-    storage._data[MS_KEY] = OTHER_TAB_MS;
+    storeBaseline(storage, OTHER_TAB_TS);
 
     await expect(fb.syncToCloud())
       .resolves.toEqual({ ok: true, skipped: true, reason: 'retry-exhausted' });
@@ -292,7 +293,7 @@ describe('§8 re-read in the upload body', () => {
     const realGet = storage.storage.local.get;
     let syncReads = 0;
     storage.storage.local.get = async (keys) => {
-      if (Array.isArray(keys) && keys.includes('lithium_auth') && keys.includes(RAW_KEY)) {
+      if (Array.isArray(keys) && keys.includes('lithium_auth') && keys.includes('lithium_sync')) {
         syncReads += 1;
         if (syncReads === 2) await gate.promise;
       }
@@ -326,8 +327,7 @@ describe('§8 check before a pull lands', () => {
 
     await expect(pull).resolves.toBe(false);
     expect(globalThis.render).not.toHaveBeenCalled();
-    expect(storage._data[RAW_KEY]).toBe(SEED_UPDATE_TIME);
-    expect(storage._data[MS_KEY]).toBe(SEED_UPDATE_MS);
+    expect(storedBaselineRaw(storage)).toBe(SEED_UPDATE_TIME);
     expect(storage._data.startpage_items).toBeUndefined();
   });
 
@@ -379,7 +379,7 @@ describe('§7.3 dequeue guard order and matrix', () => {
       const fb = loadFirebaseModule();
       const { routes, log } = recordingRoutes();
       const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes });
-      storage._data._fb_sync_baseline_uid = 'previous-uid';
+      patchStoredSync(storage, { baseUid: 'previous-uid' });
       await fb._loadCloudBaseline();
       await seedDirty(fb, storage);
 
@@ -415,7 +415,7 @@ describe('§7.3 dequeue guard order and matrix', () => {
       const fb = loadFirebaseModule();
       const { routes, log } = recordingRoutes();
       const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes });
-      storage._data._fb_sync_baseline_uid = 'previous-uid';
+      patchStoredSync(storage, { baseUid: 'previous-uid' });
       await fb._loadCloudBaseline();
       await seedDirty(fb, storage);
 

@@ -5,7 +5,7 @@ import { bootV2, record, atLevel, defaults, link } from './helpers/storeV2.js';
 import { authRecord } from './helpers/seedStoreRecords.js';
 import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
 import { jsonResponse } from './helpers/mockFetch.js';
-import { setupSignedInFirebase, firestoreGetRoute } from './helpers/setupSignedInFirebase.js';
+import { setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute } from './helpers/setupSignedInFirebase.js';
 import { bootRealStore } from './helpers/firebaseRealStore.js';
 
 // Stage 3a Task 3 (D8, spec §10.3; addendum A3-1, A3-1b, D row 13): replace, updateSync and
@@ -43,8 +43,8 @@ async function loaded(initial = {}) {
 const signedIn = (sessionId = 's1', uid = 'u1') => ({ lithium_auth: authRecord({ sessionId, uid }) });
 const cloudFields = () => ({ ...defaults(), items: [link({ id: 'k1', name: 'Cloud' })] });
 const adopt = (view) => ({ ...view, baseline: { kind: 'known', raw: RAW }, baseUid: 'u1' });
-const viewKeys = { _fb_cloud_update_time: RAW, _fb_cloud_sync_ts: RAW_MS, _fb_sync_baseline_uid: 'u0', lithium_sync_transit: { schema: 1, syncedCid: 'c2', baselineInvalid: false } };
-const VIEW = { baseline: { kind: 'known', raw: RAW }, baseUid: 'u0', syncedCid: 'c2' };
+const VIEW = { baseline: { kind: 'known', raw: RAW }, baseUid: 'u0', syncedCid: 'c2', pending: null, hold: null, inflight: null };
+const viewKeys = { lithium_sync: { schema: 1, inc: 'si', seq: 1, ...VIEW, writer: 'p' } };
 
 describe('replace: sessionId CAS (A3-1)', () => {
   it('replace with a stale sessionId is session-changed with zero writes', async () => {
@@ -114,7 +114,18 @@ describe('updateSync: sessionId CAS (A3-1)', () => {
     expect(await store.updateSync(mutator, { sessionId: 's1' })).toEqual({ status: 'session-changed' });
     expect(mutator).not.toHaveBeenCalled();
     expect(h.writes()).toBe(0);
-    expect(h.cs._data.lithium_sync_transit.syncedCid).toBe('c2');
+    expect(h.cs._data.lithium_sync.syncedCid).toBe('c2');
+  });
+
+  it('the in-lock record check comes before the session (A0-6 item 2, A1-6)', async () => {
+    const store = await loaded({ ...viewKeys, ...signedIn('s1') });
+    // Both changed under the store: an unusable record and another session.
+    h.cs._data.lithium_data = { schema: 1, junk: true };
+    h.cs._data.lithium_auth = authRecord({ sessionId: 's2', seq: 2 });
+    const mutator = vi.fn((v) => v);
+    expect(await store.updateSync(mutator, { sessionId: 's1' })).toEqual({ status: 'aborted', reason: 'record-invalid' });
+    expect(mutator).not.toHaveBeenCalled();
+    expect(h.writes()).toBe(0);
   });
 
   it('updateSync with the stored sessionId writes the view', async () => {
@@ -261,6 +272,20 @@ describe('firebase.js callers pass the session (A3-2)', () => {
 
     expect(await fb._runPullTask({ mode: 'forced' })).toMatchObject({ applied: true });
     expect(store.calls.replace.map((c) => c.sessionId)).toEqual([sessionId]);
+  });
+
+  it('an upload\'s sync view write carries the task session (A1-6)', async () => {
+    const fb = loadFirebaseModule();
+    await setupSignedInFirebase(fb, {
+      extraRoutes: [firestorePatchRoute(() => jsonResponse(200, { updateTime: '2024-06-03T00:00:00.000000000Z' }))],
+    });
+    const store = globalThis.LithiumStore;
+    const sessionId = store.readAuth().sessionId;
+    const before = store.calls.updateSync.length;
+    globalThis.items = [{ id: 'local-edit' }];
+
+    expect(await fb.syncToCloud({ force: true })).toMatchObject({ ok: true });
+    expect(store.calls.updateSync.slice(before).map((c) => c.sessionId)).toEqual([sessionId]);
   });
 
   it('re-landing after consent stops silently when the session changed', async () => {

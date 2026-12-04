@@ -5,11 +5,12 @@
 //    legacy weather cities merged into items (spec 8.2), and the `sp_*` localStorage copies that
 //    join only where extension storage has no value (spec 8.1, 8.2 row 1);
 //  - the migration plan (spec 8.2): the record to write (via LithiumRecords.nextDataRecord), the
-//    "trust v1" syncedCid, the ms-only baseline flag, the baseline-uid upgrade seed (review I7),
-//    and what the caller must back up when the legacy data is lossy;
-//  - the stage-2 sync view (baseline, baseline uid, syncedCid) read from and written to the v1
-//    baseline keys and lithium_sync_transit (store.js updateSync / replace / readSyncView), until
-//    lithium_sync replaces them in 3b;
+//    "trust v1" syncedCid, the lithium_sync it writes (a ms-only baseline as Unknown, the
+//    baseline-uid upgrade seed as baseUid, review I7), and what the caller must back up when the
+//    legacy data is lossy;
+//  - the sync view (SyncView) read from and written to lithium_sync (stage 3b Task 1), and below
+//    migration level 3 read from the stage-2 representation it is completed from: the v1 baseline
+//    keys and lithium_sync_transit (planSyncFromTransit, addendum A0-2, A1-1b);
 //  - the auth record planned from the four legacy auth keys (planAuthFromLegacy, stage 3a Task 1),
 //    which the load writes once with its initialization (D20: the legacy keys are read only there,
 //    and removed only by a sign-out, LEGACY_AUTH_KEYS).
@@ -235,19 +236,33 @@
     };
   }
 
-  // ---- the stage-2 sync view over the v1 keys (Task 8; replaced by lithium_sync in 3b) ---------
+  // ---- the sync view (stage 2 Task 8; lithium_sync from stage 3b Task 1) -----------------------
 
-  // What a sync view is read from: the two v1 baseline keys, the baseline uid and the transit
-  // record (`{ schema, syncedCid, baselineInvalid }`).
+  // What a sync view is read from: lithium_sync and, below migration level 3 (addendum A1-1b), the
+  // stage-2 representation it is completed from: the transit record (`{ schema, syncedCid,
+  // baselineInvalid }`), the two v1 baseline keys and the baseline uid. lithium_migration says which
+  // applies. The last four are only read, never written; stage 5 drops them with the transit key.
   const SYNC_VIEW_KEYS = Object.freeze([
-    META.cloudUpdateTime, META.cloudSyncTs, META.baselineUid, 'lithium_sync_transit',
+    'lithium_sync', 'lithium_migration', 'lithium_sync_transit', META.cloudUpdateTime, META.cloudSyncTs, META.baselineUid,
   ]);
 
   // SyncView = { baseline: { kind: 'unknown' } | { kind: 'absent' } | { kind: 'known', raw },
-  //              baseUid: string | null, syncedCid: string | null }.
-  // The baseline keys go through the I1 check (v1Baseline); a ms-only migration state, or a
-  // transit flagged baselineInvalid (spec 17 row 10, ruling F9), reads as Unknown.
-  function syncViewFromRead(read) {
+  //              baseUid: string | null, syncedCid: string | null,
+  //              pending: object | null, hold: object | null,
+  //              inflight: null | [{ uid, payloadHash, cidAtStart }] (at most 3) }.
+  // pending and hold stay null until stage 4 (Global Constraints).
+  function defaultSyncView() {
+    return { baseline: { kind: 'unknown' }, baseUid: null, syncedCid: null, pending: null, hold: null, inflight: null };
+  }
+
+  function nonEmptyOrNull(v) {
+    return typeof v === 'string' && v !== '' ? v : null;
+  }
+
+  // The stage-2 view of the transit record and the v1 keys. The baseline keys go through the I1
+  // check (v1Baseline); a ms-only migration state, or a transit flagged baselineInvalid (spec §17
+  // row 10, ruling F9), reads as Unknown.
+  function transitView(read) {
     const transit = isPlainObject(read.lithium_sync_transit) ? read.lithium_sync_transit : {};
     const v1 = v1Baseline(read[META.cloudUpdateTime], read[META.cloudSyncTs]);
     let baseline = { kind: 'unknown' };
@@ -255,49 +270,89 @@
       if (v1.kind === 'known') baseline = { kind: 'known', raw: read[META.cloudUpdateTime] };
       else if (v1.kind === 'absent') baseline = { kind: 'absent' };
     }
-    const uid = read[META.baselineUid];
+    return { ...defaultSyncView(), baseline, baseUid: nonEmptyOrNull(read[META.baselineUid]), syncedCid: nonEmptyOrNull(transit.syncedCid) };
+  }
+
+  // The view of a usable lithium_sync record; a Known baseline whose raw does not parse reads as
+  // Unknown (the I1 rule, as for the v1 keys).
+  function recordView(rec) {
+    const baseline = rec.baseline.kind === 'known' && parseUpdateTimeNs(rec.baseline.raw) === null
+      ? { kind: 'unknown' } : rec.baseline;
     return {
-      baseline,
-      baseUid: typeof uid === 'string' && uid !== '' ? uid : null,
-      syncedCid: typeof transit.syncedCid === 'string' && transit.syncedCid !== '' ? transit.syncedCid : null,
+      baseline: baseline.kind === 'known' ? { kind: 'known', raw: baseline.raw } : { kind: baseline.kind },
+      baseUid: rec.baseUid,
+      syncedCid: rec.syncedCid,
+      pending: rec.pending === null ? null : N().deepClone(rec.pending),
+      hold: rec.hold === null ? null : N().deepClone(rec.hold),
+      inflight: rec.inflight === null || rec.inflight.length === 0 ? null : rec.inflight.map(({ uid, payloadHash, cidAtStart }) => ({ uid, payloadHash, cidAtStart })),
     };
   }
 
-  // The keys to `set` for `view` in one write. A storage `set` cannot delete a key, so an
-  // Unknown baseline keeps the two keys and flags the transit baselineInvalid; Known / Absent
-  // write both keys (ms key derived from the raw string, the I1 rule) and clear the flag.
-  // Other transit fields are kept. Throws TypeError for a view that is not of the shape above.
-  function syncViewWrites(view, prevTransit) {
+  // The sync view of a read of SYNC_VIEW_KEYS:
+  //  - a usable lithium_sync -> its view;
+  //  - lithium_sync missing below migration level 3 (a level-2 or v1 store whose completion is not
+  //    written yet, e.g. a load pending on lock-timeout; A1-1b) -> the view of the transit and v1
+  //    keys, the same one the completion writes (planSyncFromTransit), so it does not change when
+  //    the completion lands;
+  //  - otherwise (missing at level 3: a fresh store, m6; or an invalid / other-schema record, spec
+  //    §4.3) -> the default view: Unknown baseline, no syncedCid. Never written back.
+  function syncViewFromRead(read) {
+    const raw = read[R().KEYS.sync];
+    const rec = R().usableSyncRecord(raw);
+    if (rec) return recordView(rec);
+    if (raw === undefined && R().migrationLevel(read) < R().MIGRATION_LEVEL) return transitView(read);
+    return defaultSyncView();
+  }
+
+  // The lithium_sync record completing a store below level 3 from the transit and v1 keys
+  // (addendum A0-2): baselineInvalid becomes an Unknown baseline. A new inc, seq 1.
+  function planSyncFromTransit(read, { pageId }) {
+    return R().nextSyncRecord(null, transitView(read), { pageId });
+  }
+
+  // What the completion of a store below level 3 writes for the sync record: nothing when
+  // lithium_sync is present (valid or not: a newer record is never overwritten), else the record
+  // planned from the transit keys.
+  function planSyncCompletion(read, { pageId }) {
+    const K = R().KEYS;
+    if (read[K.sync] !== undefined) return {};
+    return { [K.sync]: planSyncFromTransit(read, { pageId }) };
+  }
+
+  // The keys to `set` for `view` in one write: lithium_sync derived from `prevSync`, the value read
+  // under the data lock (inc / seq, LithiumRecords.nextSyncRecord). A view field left undefined is
+  // null. Throws TypeError for a view of another shape (including a Known baseline whose raw does
+  // not parse).
+  function syncViewWrites(view, prevSync, { pageId }) {
     if (!isPlainObject(view) || !isPlainObject(view.baseline)) throw new TypeError('sync view must be an object with a baseline');
-    const { baseline, baseUid = null, syncedCid = null } = view;
-    if (!(baseUid === null || (typeof baseUid === 'string' && baseUid !== ''))) throw new TypeError('sync view baseUid must be a non-empty string or null');
-    if (!(syncedCid === null || (typeof syncedCid === 'string' && syncedCid !== ''))) throw new TypeError('sync view syncedCid must be a non-empty string or null');
-    const out = {};
-    let baselineInvalid = false;
-    if (baseline.kind === 'known') {
-      const ns = parseUpdateTimeNs(baseline.raw);
-      if (ns === null) throw new TypeError('known baseline needs a parsable raw updateTime');
-      out[META.cloudUpdateTime] = baseline.raw;
-      out[META.cloudSyncTs] = Number(ns / 1000000n);
-    } else if (baseline.kind === 'absent') {
-      out[META.cloudUpdateTime] = CLOUD_ABSENT;
-      out[META.cloudSyncTs] = 0;
-    } else if (baseline.kind === 'unknown') {
-      baselineInvalid = true;
-    } else {
-      throw new TypeError(`unknown baseline kind: ${baseline.kind}`);
+    const full = { ...defaultSyncView(), ...view };
+    for (const key of Object.keys(full)) if (full[key] === undefined) full[key] = null;
+    if (full.baseline.kind === 'known' && parseUpdateTimeNs(full.baseline.raw) === null) {
+      throw new TypeError('known baseline needs a parsable raw updateTime');
     }
-    out[META.baselineUid] = baseUid;
-    out.lithium_sync_transit = {
-      ...(isPlainObject(prevTransit) ? prevTransit : {}),
-      schema: R().SCHEMA,
-      syncedCid,
-      baselineInvalid,
-    };
-    return out;
+    if (!['unknown', 'absent', 'known'].includes(full.baseline.kind)) throw new TypeError(`unknown baseline kind: ${full.baseline.kind}`);
+    return { [R().KEYS.sync]: R().nextSyncRecord(prevSync, full, { pageId }) };
   }
 
   // ---- the plan -------------------------------------------------------------------------------
+
+  // The sync view a v1 migration writes (spec 8.2, addendum A0-2): the v1 baseline (a ms-only one,
+  // spec 17 row 10, reads as Unknown), the trusted syncedCid and the stored baseline uid.
+  function v1SyncView(read, v1, syncedCid) {
+    const b = v1.baseline;
+    let baseline = { kind: 'unknown' };
+    if (b.kind === 'known') baseline = { kind: 'known', raw: read[META.cloudUpdateTime] };
+    else if (b.kind === 'absent') baseline = { kind: 'absent' };
+    return { ...defaultSyncView(), baseline, baseUid: nonEmptyOrNull(read[META.baselineUid]), syncedCid };
+  }
+
+  // The baseline-uid upgrade seed (review I7): without a baseline uid and without lithium_auth, the
+  // legacy _fb_uid is the baseline account. Written into lithium_sync.baseUid (A0-2), no longer into
+  // the baseline uid key.
+  function withUidSeed(read, view) {
+    if (view.baseUid !== null || read[R().KEYS.auth] !== undefined) return view;
+    return { ...view, baseUid: nonEmptyOrNull(read[META.uid]) };
+  }
 
   // `read`: the values read under the data lock (legacy keys, lithium_* keys, `sp`).
   // Options: pageId, grant, params, wallNow (as nextDataRecord); `view`: a legacyView of an
@@ -346,13 +401,13 @@
       [K.data]: record,
       [K.migration]: { from: 'v1', to: R().MIGRATION_LEVEL, at: wallNow() },
     };
-    // Records already present are newer than the legacy keys: kept, never overwritten.
-    if (read[K.transit] === undefined) {
-      // A ms-only baseline cannot be deleted in one `set` (spec 17 row 10): flag it instead.
-      set[K.transit] = { schema: R().SCHEMA, syncedCid, baselineInvalid: v1.baseline.msOnly };
+    // Records already present are newer than the legacy keys: kept, never overwritten. A transit
+    // record (a stage-2 store whose data record is missing or broken) is the sync view's source as
+    // in the level-3 completion; otherwise the v1 keys with the trusted syncedCid.
+    if (read[K.sync] === undefined) {
+      const syncView = read[K.transit] !== undefined ? transitView(read) : v1SyncView(read, v1, syncedCid);
+      set[K.sync] = R().nextSyncRecord(null, withUidSeed(read, syncView), { pageId });
     }
-    const uid = read[META.uid];
-    if (read[K.auth] === undefined && uid && !read[META.baselineUid]) set[META.baselineUid] = uid;
 
     return {
       set,
@@ -421,8 +476,11 @@
     legacyView,
     planFromLegacy,
     SYNC_VIEW_KEYS,
+    defaultSyncView,
     syncViewFromRead,
     syncViewWrites,
+    planSyncFromTransit,
+    planSyncCompletion,
     LEGACY_AUTH_KEYS,
     planAuthFromLegacy,
   });

@@ -182,7 +182,7 @@ describe('cloud landing through replace (D10, review I2)', () => {
     const doc = world.cloud.setDoc(S.UID, S.docFields(S.LOCAL_ITEMS));
     world.storage.seed({
       ...S.signedInSeed({ baselineTime: doc.updateTime }),
-      ...seedStoreRecords(S.docFields(S.LOCAL_ITEMS), { syncedCid: true }),
+      ...seedStoreRecords(S.docFields(S.LOCAL_ITEMS), { syncedCid: true, baseline: doc.updateTime, baseUid: S.UID }),
     });
     const opened = [];
     for (let i = 0; i < pages; i += 1) opened.push(await world.openPage());
@@ -200,7 +200,7 @@ describe('cloud landing through replace (D10, review I2)', () => {
     const landing = world.storage.writes.slice(before).filter((w) => w.area === 'local' && w.keys.includes('lithium_data'));
     expect(landing).toHaveLength(1);
     expect(landing[0].file).toBe('store.js');
-    expect(landing[0].keys).toEqual(expect.arrayContaining(['lithium_data', '_fb_cloud_update_time', 'lithium_sync_transit']));
+    expect(landing[0].keys).toEqual(expect.arrayContaining(['lithium_data', 'lithium_sync']));
     expect(world.storage.writes.slice(before).some((w) => w.keys.some((k) => k.startsWith('startpage_')))).toBe(false);
     expect(stored(world).items).toEqual(S.CLOUD_ITEMS);
     expect(S.gridNames(page)).toEqual(['CloudBeta', 'CloudGamma']);
@@ -259,7 +259,7 @@ describe('cloud landing through replace (D10, review I2)', () => {
     await S.runSettled(world, b, "LithiumStore.commit((d) => { d.items[0].name = 'EditedOnB'; })");
     const afterCommit = world.storage.dump();
     expect(afterCommit.lithium_data.cid).not.toBe(before.lithium_data.cid);
-    expect(afterCommit.lithium_sync_transit).toEqual(before.lithium_sync_transit); // no marker written
+    expect(afterCommit.lithium_sync).toEqual(before.lithium_sync); // no marker written
     const landed = await S.runSettled(world, a, "syncFromCloud({ mode: 'forced' })");
 
     expect(landed).toBe(false);
@@ -291,7 +291,7 @@ describe('cloud landing through replace (D10, review I2)', () => {
     const afterUpload = world.storage.dump();
     expect(world.cloud.getDoc(S.UID).fields.items.find((i) => i.id === 'l1').name).toBe('EditedOnC');
     expect(world.cloud.getDoc(S.UID).fields.grid_columns).toBe(8);
-    expect(afterUpload.lithium_sync_transit.syncedCid).toBe(cidOfC);
+    expect(afterUpload.lithium_sync.syncedCid).toBe(cidOfC);
     expect(afterUpload.lithium_data.cid).not.toBe(cidOfC); // B's edit: still dirty
     expect(afterUpload.lithium_data.fields.grid_columns).toBe(10);
 
@@ -367,7 +367,7 @@ describe('cloud landing through replace (D10, review I2)', () => {
     // Dirty local state against a newer cloud: the startup pull raises a conflict.
     world.storage.seed({
       ...S.signedInSeed({ baselineTime: S.STALE_UPDATE_TIME, editRev: 2, syncedRev: 1 }),
-      ...seedStoreRecords(S.docFields(S.LOCAL_ITEMS)),
+      ...seedStoreRecords(S.docFields(S.LOCAL_ITEMS), { baseline: S.STALE_UPDATE_TIME, baseUid: S.UID }),
     });
     const page = await world.openPage();
     await world.clock.advance(S.DEBOUNCE_MS * 3);

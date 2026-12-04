@@ -9,6 +9,8 @@ import {
   SEED_UPDATE_TIME,
   TEST_UID,
   markSynced,
+  storedBaselineRaw,
+  storedBaseUid,
 } from './helpers/setupSignedInFirebase.js';
 import { canonLink } from './helpers/canonicalItems.js';
 
@@ -282,7 +284,7 @@ describe('§5.3 baseline pull for an Unknown baseline', () => {
     await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'network' });
 
     expect(count(log, 'PATCH')).toBe(0);
-    expect(storage._data[RAW_KEY]).toBeUndefined();
+    expect(storedBaselineRaw(storage)).toBeUndefined();
     expect(fb._getCloudBaseline().baseline).toEqual({ kind: 'unknown' });
     expect(fb._isDirty()).toBe(true);
     expect(vi.getTimerCount()).toBe(0);
@@ -455,7 +457,7 @@ describe('Review Focus 4: an unpersisted baseline is never used as a preconditio
     const realSet = local.set;
     let failNext = true;
     local.set = async (values) => {
-      if (failNext && RAW_KEY in values) {
+      if (failNext && 'lithium_sync' in values) {
         failNext = false;
         throw new Error('quota');
       }
@@ -534,7 +536,7 @@ describe('§6.2 recovery pull after a failed precondition', () => {
     expect(fb._isDirty()).toBe(false);
     expect(fb.fbGetSyncConflict()).toBeNull();
     expect(fb._getCloudBaseline().baseline).toMatchObject({ kind: 'known', raw: CLOUD_TS });
-    expect(storage._data[RAW_KEY]).toBe(CLOUD_TS);
+    expect(storedBaselineRaw(storage)).toBe(CLOUD_TS);
   });
 
   it('recovery GET 404 → Absent baseline persisted, retry PATCH with exists=false, then clean', async () => {
@@ -544,8 +546,8 @@ describe('§6.2 recovery pull after a failed precondition', () => {
     const { log, patches, routes } = recordingRoutes({
       get: get404,
       patch: inSequence(preconditionFailed, async () => {
-        atRetry.raw = storage._data[RAW_KEY];
-        atRetry.uid = storage._data._fb_sync_baseline_uid;
+        atRetry.raw = storedBaselineRaw(storage);
+        atRetry.uid = storedBaseUid(storage);
         return okPatch();
       }),
     });

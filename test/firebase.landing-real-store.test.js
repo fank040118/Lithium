@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
 import { jsonResponse } from './helpers/mockFetch.js';
-import { setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute, TEST_UID } from './helpers/setupSignedInFirebase.js';
+import { setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute, TEST_UID, storedBaselineRaw, patchStoredSync } from './helpers/setupSignedInFirebase.js';
 import { canonLink } from './helpers/canonicalItems.js';
 import { bootRealStore, realSetTimeout, realClearTimeout } from './helpers/firebaseRealStore.js';
 import { unloadStoreModule } from './helpers/loadStoreModule.js';
@@ -32,7 +32,7 @@ function otherPageWrites(storage, f, { synced = false } = {}) {
   otherSeq += 1;
   const seed = seedStoreRecords({ ...defaultFields(), ...f }, { record: { cid: `other-${otherSeq}`, anc: [`other-${otherSeq}`], writer: 'other-page' } });
   storage._data.lithium_data = seed.lithium_data;
-  if (synced) storage._data.lithium_sync_transit = { schema: 1, syncedCid: seed.lithium_data.cid, baselineInvalid: false };
+  if (synced) patchStoredSync(storage, { syncedCid: seed.lithium_data.cid });
   return seed.lithium_data.cid;
 }
 
@@ -70,7 +70,7 @@ async function boot(fb, { docFields = fields(CLOUD_ITEMS), onGet = () => {}, onD
     local.get = async (keys) => {
       const read = await realGet(keys);
       const dataRead = Array.isArray(keys) ? keys.includes('lithium_data') : keys === 'lithium_data';
-      const syncViewRead = Array.isArray(keys) && keys.includes('lithium_sync_transit') && !dataRead;
+      const syncViewRead = Array.isArray(keys) && keys.includes('lithium_sync') && !dataRead;
       if (decideArmed && dataRead) refreshed = true;
       if (decideArmed && refreshed && syncViewRead) {
         decideArmed = false;
@@ -104,8 +104,8 @@ describe('local-changed re-judge (_afterLocalChanged; review #2 m8, #3 m6)', () 
     expect(await fb._runPullTask({ mode: 'forced' })).toEqual({ applied: true, outcome: 'adopted' });
 
     expect(storage._data.lithium_data.cid).toBe(otherCid);
-    expect(storage._data.lithium_sync_transit.syncedCid).toBe(otherCid);
-    expect(storage._data._fb_cloud_update_time).toBe(CLOUD_TIME);
+    expect(storage._data.lithium_sync.syncedCid).toBe(otherCid);
+    expect(storedBaselineRaw(storage)).toBe(CLOUD_TIME);
     expect(fb.fbGetSyncConflict()).toBeNull();
     expect(net.gets).toBe(1);
     expect(globalThis.items).toEqual(CLOUD_ITEMS);
@@ -170,7 +170,7 @@ describe('local-changed re-judge (_afterLocalChanged; review #2 m8, #3 m6)', () 
     expect(record.base).toBe(otherCid);
     expect(record.fields.clocks).toEqual(localClocks);
     expect(fb._isDirty()).toBe(true);
-    const { syncedCid } = storage._data.lithium_sync_transit;
+    const { syncedCid } = storage._data.lithium_sync;
     expect(syncedCid).not.toBe(record.cid);
     expect(record.anc).toContain(syncedCid);
   });
@@ -186,7 +186,7 @@ describe('local-changed re-judge (_afterLocalChanged; review #2 m8, #3 m6)', () 
     expect(await fb._runPullTask({ mode: 'forced' })).toEqual({ applied: true, outcome: 'adopted' });
 
     expect(fb._isDirty()).toBe(true);
-    expect(storage._data.lithium_sync_transit.syncedCid).not.toBe(otherCid);
+    expect(storage._data.lithium_sync.syncedCid).not.toBe(otherCid);
   });
 });
 
@@ -203,7 +203,7 @@ describe('a landing that is not written (_landingNotWritten; addendum A row 1)',
     await expect(fb._runPullTask({ mode: 'forced' })).rejects.toMatchObject({ code: 'storage-unavailable' });
 
     expect(storage._data.lithium_data).toBe(before);
-    expect(storage._data._fb_cloud_update_time).not.toBe(CLOUD_TIME);
+    expect(storedBaselineRaw(storage)).not.toBe(CLOUD_TIME);
   });
 
   it('lock-unavailable: storage-read-only, nothing written', async () => {
@@ -215,7 +215,7 @@ describe('a landing that is not written (_landingNotWritten; addendum A row 1)',
     expect(await fb._runPullTask({ mode: 'forced' })).toEqual({ applied: false, outcome: 'storage-read-only' });
 
     expect(storage._data.lithium_data).toBe(before);
-    expect(storage._data._fb_cloud_update_time).not.toBe(CLOUD_TIME);
+    expect(storedBaselineRaw(storage)).not.toBe(CLOUD_TIME);
   });
 
   it('a page that failed closed during the GET: storage-read-only, nothing written', async () => {
@@ -244,13 +244,13 @@ describe('a landing that is not written (_landingNotWritten; addendum A row 1)',
       extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, firestoreDoc(fb, fields(CLOUD_ITEMS))))],
     });
     globalThis.LithiumStore.nextReplaceResult = result;
-    const baseline = storage._data._fb_cloud_update_time;
+    const baseline = storedBaselineRaw(storage);
 
     const pull = fb._runPullTask({ mode: 'forced' });
     if (expected.code) await expect(pull).rejects.toMatchObject(expected);
     else expect(await pull).toEqual({ applied: false, ...expected });
 
-    expect(storage._data._fb_cloud_update_time).toBe(baseline);
+    expect(storedBaselineRaw(storage)).toBe(baseline);
     expect(storage._data).not.toHaveProperty('lithium_data');
   });
 });
@@ -266,10 +266,12 @@ describe('the landing write (R-T11d retired by Task 13 / F8, D5a)', () => {
     expect(await fb._runPullTask({ mode: 'forced' })).toMatchObject({ applied: true });
 
     const landing = sets.find((obj) => 'lithium_data' in obj);
-    expect(landing).toMatchObject({ _fb_cloud_update_time: CLOUD_TIME, _fb_sync_baseline_uid: TEST_UID });
-    expect(sets.filter((obj) => '_fb_cloud_update_time' in obj)).toEqual([landing]);
+    expect(landing.lithium_sync).toMatchObject({
+      baseline: { kind: 'known', raw: CLOUD_TIME }, baseUid: TEST_UID, syncedCid: landing.lithium_data.cid,
+    });
+    expect(sets.filter((obj) => 'lithium_sync' in obj)).toEqual([landing]);
+    for (const k of ['_fb_cloud_update_time', '_fb_sync_baseline_uid', 'lithium_sync_transit']) expect(landing).not.toHaveProperty(k);
     expect(fb._getCloudBaseline().baseline).toMatchObject({ kind: 'known', raw: CLOUD_TIME });
-    expect(landing.lithium_sync_transit).toMatchObject({ baselineInvalid: false, syncedCid: landing.lithium_data.cid });
   });
 
   it('a reshaped cloud lands as a dirty descendant and its canonical form is uploaded', async () => {
@@ -282,7 +284,7 @@ describe('the landing write (R-T11d retired by Task 13 / F8, D5a)', () => {
     expect(await fb._runPullTask({ mode: 'forced' })).toMatchObject({ applied: true });
 
     const record = storage._data.lithium_data;
-    const { syncedCid } = storage._data.lithium_sync_transit;
+    const { syncedCid } = storage._data.lithium_sync;
     expect(syncedCid).not.toBe(record.cid);
     expect(record.anc).toEqual([record.cid, syncedCid]);
     expect(fb._isDirty()).toBe(true);

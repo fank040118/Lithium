@@ -7,6 +7,7 @@ import {
   firestorePatchRoute,
   preconditionOf,
   TEST_UID,
+  storedBaselineRaw,
 } from './helpers/setupSignedInFirebase.js';
 import { authRecord } from './helpers/seedStoreRecords.js';
 
@@ -286,7 +287,7 @@ describe('fbDeleteAccount as an executor task', () => {
     const fb = loadFirebaseModule();
     const { log, routes } = deletionRoutes();
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes });
-    expect(storage._data._fb_cloud_update_time).toBeTruthy();
+    expect(storedBaselineRaw(storage)).toBeTruthy();
 
     await expect(fb.fbDeleteAccount()).resolves.toBeUndefined();
     expect(log).toEqual(['DELETE', 'ACCOUNT_DELETE']);
@@ -295,7 +296,7 @@ describe('fbDeleteAccount as an executor task', () => {
     expect(storage._data.lithium_auth).toMatchObject({ signedOut: true });
     expect(globalThis.LithiumStore.calls.updateAuth.at(-1)).toEqual({ next: { signedOut: true }, expectSessionId: 'seed-session', newSession: true });
     // Stage 2 Task 14 (spec §17 row 10): flagged invalid through the store's sync view, keys kept.
-    expect(storage._data.lithium_sync_transit.baselineInvalid).toBe(true);
+    expect(storage._data.lithium_sync.baseline).toEqual({ kind: 'unknown' });
     expect((await globalThis.LithiumStore.readSyncView()).view.baseline).toEqual({ kind: 'unknown' });
     expect(deleting(fb)).toBe(false);
   });

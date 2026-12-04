@@ -8,6 +8,7 @@ import { cleanupFbInitIntercepts, installFbInitEventTracking } from './helpers/f
 import { setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute } from './helpers/setupSignedInFirebase.js';
 import { createInProcessLockClient } from './helpers/inProcessLockClient.js';
 import { seedStoreRecords } from './helpers/seedStoreRecords.js';
+import { assignSeed } from './helpers/firebaseRealStore.js';
 
 // Stage 1 Task 5: firebase.js respects the store (spec §9 stage 1, §6.7, D11, D12, S-L6).
 //   - a read-only page never syncs: no startup pull, every queued task skips with storage-read-only;
@@ -79,7 +80,7 @@ async function boot({ localItems = [link('a')], gridColumns = 8, patch, dirty = 
     ],
   }));
   // A clean record: its syncedCid is its own cid (stage 2 Task 13).
-  Object.assign(storage._data, seedStoreRecords({
+  assignSeed(storage._data, seedStoreRecords({
     items: localItems, engines: [], selected_engine: 'google', clocks: [], grid_columns: gridColumns,
   }, dirty ? { dirty: true } : { syncedCid: true }));
   globalThis.items = localItems;

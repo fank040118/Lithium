@@ -7,6 +7,7 @@ import {
   firestorePatchRoute,
   preconditionOf,
   SEED_UPDATE_TIME,
+  storedBaselineRaw,
 } from './helpers/setupSignedInFirebase.js';
 
 // Spec §6.3 (an upload whose outcome is unknown), §7.3 (an in-flight snapshot
@@ -143,14 +144,14 @@ describe('recording the in-flight snapshot (§6.3)', () => {
     await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'network' });
     expect(inflight(fb)).toMatchObject({ cidAtStart: cidOf(LOCAL_ITEMS) });
     expect(fb._isDirty()).toBe(true);
-    expect(storage._data[RAW_KEY]).toBe(SEED_UPDATE_TIME);
+    expect(storedBaselineRaw(storage)).toBe(SEED_UPDATE_TIME);
 
     const landingKeys = trackStorageWrites(storage);
     globalThis.render = vi.fn();
     net.get = getDoc(landedDoc(net.patches[0]));
     await expect(fb.syncFromCloud()).resolves.toBe(true);
 
-    expect(storage._data[RAW_KEY]).toBe(CLOUD_V2);
+    expect(storedBaselineRaw(storage)).toBe(CLOUD_V2);
     expect(fb._getCloudBaseline().baseline).toMatchObject({ kind: 'known', raw: CLOUD_V2 });
     expect(globalThis.render).not.toHaveBeenCalled();
     expect(landingKeys()).toEqual([]);
@@ -173,7 +174,7 @@ describe('recording the in-flight snapshot (§6.3)', () => {
     const r = await fb._runPullTask();
     expect(r).toMatchObject({ applied: true, outcome: 'adopted' });
     expect(landingKeys()).toEqual([]);
-    expect(storage._data[RAW_KEY]).toBe(CLOUD_V2);
+    expect(storedBaselineRaw(storage)).toBe(CLOUD_V2);
     expect(fb._isDirty()).toBe(true);
     expect(fb.fbGetSyncConflict()).toBeNull();
 
@@ -299,7 +300,7 @@ describe('in-flight snapshot while a conflict is pending (§7.3)', () => {
     expect(fb.fbGetSyncConflict()).toBeNull();
     expect(overlay.classList.contains('hidden')).toBe(true);
     expect(fb._isDirty()).toBe(false);
-    expect(storage._data[RAW_KEY]).toBe(CLOUD_V2);
+    expect(storedBaselineRaw(storage)).toBe(CLOUD_V2);
     expect(globalThis.render).not.toHaveBeenCalled();
     expect(landingKeys()).toEqual([]);
     expect(hook).not.toHaveBeenCalled();
@@ -321,7 +322,7 @@ describe('in-flight snapshot while a conflict is pending (§7.3)', () => {
     expect(fb.fbGetSyncConflict()).toBeNull();
     expect(hook).not.toHaveBeenCalled();
     expect(fb._isDirty()).toBe(true);
-    expect(storage._data[RAW_KEY]).toBe(CLOUD_V2);
+    expect(storedBaselineRaw(storage)).toBe(CLOUD_V2);
 
     net.patches.length = 0;
     await vi.advanceTimersByTimeAsync(2000);

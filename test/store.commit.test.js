@@ -41,7 +41,9 @@ const addItem = (id) => (draft) => { draft.items.push(link({ id, name: id.toUppe
 const stored = () => h.cs._data.lithium_data;
 const dataSets = () => h.setSpy.mock.calls.filter(([obj]) => 'lithium_data' in obj);
 // The commit's own locked read: lithium_data and the transit, nothing else.
-const isCommitRead = (keys) => Array.isArray(keys) && keys.length === 2 && keys.includes('lithium_data') && keys.includes('lithium_sync_transit');
+// The commit's locked read: lithium_data and the sync view keys (stage 3b: lithium_sync), no auth or quarantine.
+const isCommitRead = (keys) => Array.isArray(keys) && keys.includes('lithium_data') && keys.includes('lithium_sync')
+  && !keys.includes('lithium_auth') && !keys.includes('lithium_quarantine');
 
 describe('commit results (§10.3 "commit 返回值")', () => {
   it('ok: one set of the next record, based on the locked read, snapshot and self event after release', async () => {
@@ -323,14 +325,18 @@ describe('the commit verdict after a lost grant (§4.4; Review Focus 2)', () => 
 
 describe('rebuild', () => {
   it('writes a new ancestor chain (kind rebuild) and no sync representation (D5a)', async () => {
-    const store = await loaded({ lithium_data: record(), lithium_sync_transit: { schema: 1, syncedCid: 'c2', baselineInvalid: false } });
+    const sync = {
+      schema: 1, inc: 'si', seq: 1, baseUid: null, baseline: { kind: 'unknown' }, syncedCid: 'c2',
+      pending: null, hold: null, inflight: null, writer: 'p',
+    };
+    const store = await loaded({ lithium_data: record(), lithium_sync: sync });
     const fields = { ...defaults(), items: [link({ id: 'r1' })] };
     const result = await store.rebuild(fields, { reason: 'test' });
     expect(result).toMatchObject({ status: 'ok', rev: 4 });
     expect(h.setKeys()).toEqual(['lithium_data']);
     expect(stored()).toMatchObject({ inc: 'inc0', rev: 4, base: 'c3', pristine: false });
     expect(stored().anc).toEqual([result.cid]);
-    expect(h.cs._data.lithium_sync_transit.syncedCid).toBe('c2');
+    expect(h.cs._data.lithium_sync).toEqual(sync);
     expect(h.events).toEqual([{ type: 'data', source: 'self', kind: 'rebuild', cid: result.cid }]);
   });
 
@@ -630,8 +636,7 @@ describe('writes during a pending initialization (review B1; review #2 I1, #3 I1
 
   it.each([
     ['replace', (store) => store.replace({ ...defaults() }, { sessionId: null, expectedCid: 'x', sync: (v) => v })],
-    ['updateSync', (store) => store.updateSync((v) => v, {
-  sessionId: null })],
+    ['updateSync', (store) => store.updateSync((v) => v, { sessionId: null })],
   ])('%s whose in-lock initialization loses the grant returns lock-lost without writing', async (_n, call) => {
     const store = await bootBusy({ startpage_items: [link()] }, loseGrantOnLockedInitRead(1));
     expect(await settle(call(store))).toEqual({ status: 'lock-lost' });

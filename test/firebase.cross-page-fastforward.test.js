@@ -20,19 +20,28 @@ const conflictOf = (page) => json(page, 'fbGetSyncConflict()');
 const memBaseline = (page) => json(page, '_getCloudBaseline().baseline.raw');
 const cloudNames = (world) => world.cloud.getDoc(S.UID).fields.items.map((i) => i.name);
 const storedRecord = (world) => world.storage.dump().lithium_data;
-const storedSync = (world) => world.storage.dump().lithium_sync_transit;
+const storedSync = (world) => world.storage.dump().lithium_sync;
 const opsSince = (world, n) => world.cloud.requests.slice(n).map((r) => r.op);
 const dialogOpen = (page) => !page.document.getElementById('sync-conflict-overlay').classList.contains('hidden');
 const hintShown = (page) => !page.document.getElementById('sync-conflict-hint').classList.contains('hidden');
 
 afterEach(() => S.assertWorldsClean());
 
+// Stage 3b A1-5: refresh() also reports a changed sync view ({ type: 'sync', source: 'refresh' }),
+// which the page adopts. The tests of a stale in-memory baseline hold that adoption back for the
+// refresh, so the page takes in the other page's data record but its memory stays stale.
+const REFRESH_DATA_ONLY = `(async () => {
+  const real = _afterSyncEvent;
+  _afterSyncEvent = async () => {};
+  try { await LithiumStore.refresh(); } finally { _afterSyncEvent = real; }
+})()`;
+
 async function signedInPages(n) {
   const world = S.newWorld();
   const doc = world.cloud.setDoc(S.UID, S.docFields([L1, L2]));
   world.storage.seed({
     ...S.signedInSeed({ items: [L1, L2], baselineTime: doc.updateTime }),
-    ...seedStoreRecords(S.docFields([L1, L2]), { syncedCid: true }),
+    ...seedStoreRecords(S.docFields([L1, L2]), { syncedCid: true, baseline: doc.updateTime, baseUid: S.UID }),
   });
   const pages = [];
   for (let i = 0; i < n; i += 1) pages.push(await world.openPage());
@@ -133,7 +142,7 @@ describe('R-DC1: cross-page descendant fast-forward', () => {
     expect(memBaseline(a)).not.toBe(t1);
     const req0 = world.cloud.requests.length;
 
-    await S.runSettled(world, a, 'LithiumStore.refresh()');
+    await S.runSettled(world, a, REFRESH_DATA_ONLY);
     await S.runSettled(world, a, editItem('l1', { name: 'FromA' }));
     await world.clock.advance(S.DEBOUNCE_MS * 3);
 
@@ -199,7 +208,7 @@ describe('R-DC1: cross-page descendant fast-forward', () => {
     await S.runSettled(world, b, editItem('l2', { name: 'FromB' }));
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     world.storage.dropEvents(a.id, 0);
-    await S.runSettled(world, a, 'LithiumStore.refresh()');
+    await S.runSettled(world, a, REFRESH_DATA_ONLY);
     // The explicit action below runs before A's own debounced upload of this edit would.
     await S.runSettled(world, a, editItem('l1', { name: 'FromA' }));
     expect(memBaseline(a)).not.toBe(world.cloud.getDoc(S.UID).updateTime);
@@ -282,7 +291,7 @@ describe('R-DC1: cross-page descendant fast-forward', () => {
     // but the baseline belongs to another account.
     world.storage.seed({
       ...S.signedInSeed({ items: [L1, L2], baselineTime: doc.updateTime, baselineUid: 'other-uid' }),
-      ...seedStoreRecords(S.docFields([L1, L2]), { dirty: true }),
+      ...seedStoreRecords(S.docFields([L1, L2]), { dirty: true, baseline: doc.updateTime, baseUid: 'other-uid' }),
     });
     const a = await world.openPage();
     await world.openPage();
@@ -348,7 +357,7 @@ describe('R-DC2: a stale pending conflict is dropped', () => {
     world.cloud.setDoc(S.UID, S.docFields([{ ...L1, name: 'Remote' }, L2]));
     world.storage.seed({
       ...S.signedInSeed({ items: [L1, L2], baselineTime: S.STALE_UPDATE_TIME, baselineUid: 'other-uid' }),
-      ...seedStoreRecords(S.docFields([L1, L2]), { dirty: true }),
+      ...seedStoreRecords(S.docFields([L1, L2]), { dirty: true, baseline: S.STALE_UPDATE_TIME, baseUid: 'other-uid' }),
     });
     const a = await world.openPage();
     const b = await world.openPage();
@@ -561,7 +570,7 @@ describe('R-DC1 direction 2: store gates', () => {
     const doc = world.cloud.setDoc(S.UID, S.docFields([L1, L2]));
     world.storage.seed({
       ...S.signedInSeed({ items: [L1, L2], baselineTime: doc.updateTime }),
-      ...seedStoreRecords(S.docFields([L1, L2]), { syncedCid: true }),
+      ...seedStoreRecords(S.docFields([L1, L2]), { syncedCid: true, baseline: doc.updateTime, baseUid: S.UID }),
       lithium_quarantine: { origin: 'local', droppedCount: 1, backupKey: 'lithium_backup_9', consent: null, at: 1 },
     });
     const a = await world.openPage();

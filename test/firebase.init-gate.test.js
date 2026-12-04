@@ -3,12 +3,14 @@ import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
 import { jsonResponse, deferred } from './helpers/mockFetch.js';
 import {
   setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute, TEST_UID,
+  patchStoredSync,
+  storedBaseUid,
 } from './helpers/setupSignedInFirebase.js';
 import { canonLink } from './helpers/canonicalItems.js';
 import { installUiMocks } from './helpers/uiMocks.js';
 import { mountAuthDom } from './helpers/authDomFixture.js';
 import { cleanupFbInitIntercepts, installFbInitEventTracking } from './helpers/fbInitIntercepts.js';
-import { realSetTimeout, realClearTimeout } from './helpers/firebaseRealStore.js';
+import { realSetTimeout, realClearTimeout, assignSeed } from './helpers/firebaseRealStore.js';
 import { loadStoreModule, unloadStoreModule } from './helpers/loadStoreModule.js';
 import { createInProcessLockClient } from './helpers/inProcessLockClient.js';
 import { seedStoreRecords } from './helpers/seedStoreRecords.js';
@@ -119,7 +121,7 @@ describe('the pending pull (review #3 I2, check #4)', () => {
     // The stored baseline is the cloud's current version (an auto pull would take the fast path and
     // keep the local data), but it belongs to another account: the re-run must be forced.
     const { fb, net, storage, store } = await boot({ status: INITIALIZING, baseline: CLOUD_TIME });
-    storage._data._fb_sync_baseline_uid = 'previous-account';
+    patchStoredSync(storage, { baseUid: 'previous-account' });
     await fb._loadAuth();
     await fb._loadCloudBaseline();
     expect(fb._needsSwitchPull()).toBe(true);
@@ -132,7 +134,7 @@ describe('the pending pull (review #3 I2, check #4)', () => {
 
     expect(net.log).toEqual(['GET']);
     expect(globalThis.items).toEqual([canonLink('cloud')]);
-    expect(storage._data._fb_sync_baseline_uid).toBe(TEST_UID);
+    expect(storedBaseUid(storage)).toBe(TEST_UID);
   });
 
   it('cloud-empty from the re-run pull schedules an upload', async () => {
@@ -301,7 +303,7 @@ describe('a conflict choice refused during initialization (0.5)', () => {
   // task began on a switch: no re-arm) is reached here through a pull stubbed to cloud-empty.
   it('a switch import refused during initialization is not replayed automatically', async () => {
     const { fb, net, store, storage } = await bootConflict();
-    storage._data._fb_sync_baseline_uid = 'account-a';
+    patchStoredSync(storage, { baseUid: 'account-a' });
     await fb._loadCloudBaseline();
     await fb._runPullTask({ mode: 'forced' });
     expect(fb.fbGetSyncConflict()).toMatchObject({ isAccountSwitch: true, cloudState: 'doc' });
@@ -361,7 +363,7 @@ describe('D12: a lossy pendingInit never uploads (real store)', () => {
     const fb = loadFirebaseModule();
     const net = cloud();
     const { storage } = await setupSignedInFirebase(fb, { store: false, extraRoutes: net.routes });
-    Object.assign(storage._data, seedStoreRecords(fields([canonLink('a'), { id: 'x', type: 'mystery', name: 'Future' }]), { dirty: true }));
+    assignSeed(storage._data, seedStoreRecords(fields([canonLink('a'), { id: 'x', type: 'mystery', name: 'Future' }]), { dirty: true }));
     // Another page holds the data lock: the load's lossy initialization times out and waits.
     const lockClient = createInProcessLockClient({ setTimeout: realSetTimeout, clearTimeout: realClearTimeout, waitTimeout: 30 });
     await lockClient.acquire('data', { holderId: 'other-page' });
@@ -385,7 +387,7 @@ describe('ruling F7, the sync part', () => {
     // Signed in from a store that read lithium_auth (the globals double); the real store module
     // replaces it below, not loaded yet.
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: net.routes });
-    Object.assign(storage._data, seedStoreRecords(fields([canonLink('a')]), { dirty: true }));
+    assignSeed(storage._data, seedStoreRecords(fields([canonLink('a')]), { dirty: true }));
     const store = loadStoreModule({ storage: storage.storage, lockClient: createInProcessLockClient({ setTimeout: realSetTimeout, clearTimeout: realClearTimeout }) });
     expect(store.status().canWrite).toBe(false);
 

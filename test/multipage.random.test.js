@@ -135,7 +135,7 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
     cloudVersions.push({ updateTime: doc.updateTime, items: doc.fields.items });
     storage.seed({
       ...S.signedInSeed({ items: [DEFAULT_ITEM], baselineTime: doc.updateTime }),
-      ...seedStoreRecords(S.docFields([DEFAULT_ITEM]), { syncedCid: true }),
+      ...seedStoreRecords(S.docFields([DEFAULT_ITEM]), { syncedCid: true, baseline: doc.updateTime, baseUid: S.UID }),
     });
   } else {
     storage.seed(seedStoreRecords({ items: [DEFAULT_ITEM] }));
