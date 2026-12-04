@@ -17,6 +17,7 @@
     const {
       KEYS, PAGE_ID, MAX_CLOUD_BACKUP_KEYS, recordOptions, status, deepFreeze, isPlainObject, recordProblem,
       parseQuarantine, adoptQuarantineRead, allocBackupKeyLocked, cloudRelandMark, adoptCloudRelandMark,
+      noteOwnQuarantineWrite,
     } = ctx;
 
     // A cloud lossy landing's quarantine record (spec §17 rows 24, 31): over a pending record
@@ -82,28 +83,39 @@
         mark = cloudRelandMark(read[KEYS.quarantine]);
         if (mark) set[KEYS.quarantine] = mark;
       }
+      const ownMark = mark ? noteOwnQuarantineWrite(mark) : { revoke() {} };
       const out = await ctx.writers.writeRecordLocked(ctx.writers.chainGrants(grant, syncGrant), area, set, record, 'landing',
         () => {
           if (mark) adoptCloudRelandMark(mark);
           return quarantineRecord ? adoptQuarantineRead(quarantineRecord) : [];
         });
-      return settleOwnSync(out, ownSync, { ...read, ...set });
+      return settleOwnSync(out, ownSync, { ...read, ...set }, { mark, ownMark });
     }
 
     // After a write holding lithium_sync (A1-5): an ok write is the page's view now; a failed one
     // is not this page's; an uncertain one is settled by the caller after the verdict
     // (settleOwnSyncVerdict).
-    function settleOwnSync(out, ownSync, written) {
+    // `mark` / `ownMark`: a re-land mark written in the same set and its own-write registration
+    // (A2-5), settled alike.
+    function settleOwnSync(out, ownSync, written, { mark = null, ownMark = { revoke() {} } } = {}) {
       if (out.status === 'ok') ctx.sync.adoptRead(written);
-      else if (out.status === 'uncertain') return { ...out, ownSync, written };
-      else ownSync.revoke();
+      else if (out.status === 'uncertain') return { ...out, ownSync, written, mark, ownMark };
+      else {
+        ownSync.revoke();
+        ownMark.revoke();
+      }
       return out;
     }
 
     function settleOwnSyncVerdict(out, result) {
       if (out.status !== 'uncertain') return;
-      if (result.status === 'ok') ctx.sync.adoptRead(out.written);
-      else out.ownSync.revoke();
+      if (result.status === 'ok') {
+        ctx.sync.adoptRead(out.written);
+        if (out.mark) adoptCloudRelandMark(out.mark);
+      } else {
+        out.ownSync.revoke();
+        out.ownMark.revoke();
+      }
     }
 
     // A landing (D5a, D10): lithium_data (kind 'landing') and the sync view in one `set`, only while

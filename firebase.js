@@ -1833,7 +1833,7 @@ async function _resolveCloudImport(ctx, { switching = false } = {}) {
 // After a write-unknown "start blank": the stored sync view when the reset is
 // what storage holds (the view names `uid` with no synced cid, the record is
 // pristine and chains on `expectedCid`), else null (unreadable included).
-async function _blankResetLanded(uid, expectedCid) {
+async function _blankResetLanded(uid, expectedCid, sessionId) {
   let c;
   try {
     c = await LithiumStore.readConsistent();
@@ -1842,7 +1842,8 @@ async function _blankResetLanded(uid, expectedCid) {
   }
   const data = c.data;
   const reset = !!data && data.pristine === true && data.cid !== expectedCid && data.anc.includes(expectedCid);
-  return reset && c.sync.baseUid === uid && c.sync.syncedCid === null ? c.sync : null;
+  // A view read under another session is never adopted (A0-6 item 4; review 1 m1).
+  return reset && c.sessionOk(sessionId) && c.sync.baseUid === uid && c.sync.syncedCid === null ? c.sync : null;
 }
 
 // "Start blank" task body (addendum B 0.9, R3-1 .. R3-5, R4-2, R4-5), after
@@ -1895,7 +1896,7 @@ async function _resolveBlankTask(ctx, expectedCid) {
     // stored view (this account) and the record on display (the pristine
     // reset record, chained on the one replaced) are adopted here instead of
     // asking again.
-    const landed = await _blankResetLanded(uid, expectedCid);
+    const landed = await _blankResetLanded(uid, expectedCid, ctx.sessionId);
     if (!ctx.alive()) return stop('session-changed');
     if (landed) {
       _adoptSyncView(landed, ctx.epoch);
@@ -2229,6 +2230,7 @@ function _resetSession() {
   _sessionAbort.abort();
   _sessionAbort = new AbortController();
   _clearFirstPullRetry();
+  _clearRelandRetry();
   _dropQueuedSyncTasks('session-changed');
   clearTimeout(_syncTimer);
   _syncTimer = null;
@@ -3467,13 +3469,38 @@ function _maybeReland() {
     .then((r) => {
       if (r && _AUTO_RETRY_REASONS.has(r.reason)) {
         // A2-3: as any automatic task, tried again (decided anew: once more
-        // while still owed).
-        setTimeout(_maybeReland, FB_FIRST_PULL_RETRY_MS[0]);
+        // while still owed), by the backoff.
+        _armRelandRetry();
         return;
       }
+      if (r && r.reason !== 'session-changed') _relandRetryIndex = 0;
       if (_isDirty()) scheduleSyncToCloud();
     })
     .catch((err) => console.error('[firebase] re-landing after consent failed', err));
+}
+
+// The re-landing's retry after a busy / pre-empted / lock-lost task (A2-3,
+// review 1 m3): one timer per page (merged callers of the same task arm it
+// once), the session that armed it only, on the first-pull backoff steps;
+// cleared by _resetSession.
+let _relandRetryTimer = null;
+let _relandRetryIndex = 0;
+
+function _armRelandRetry() {
+  if (_relandRetryTimer !== null) return;
+  const ms = FB_FIRST_PULL_RETRY_MS[Math.min(_relandRetryIndex, FB_FIRST_PULL_RETRY_MS.length - 1)];
+  _relandRetryIndex += 1;
+  const epoch = _authEpoch;
+  _relandRetryTimer = setTimeout(() => {
+    _relandRetryTimer = null;
+    if (epoch === _authEpoch) _maybeReland();
+  }, ms);
+}
+
+function _clearRelandRetry() {
+  if (_relandRetryTimer !== null) clearTimeout(_relandRetryTimer);
+  _relandRetryTimer = null;
+  _relandRetryIndex = 0;
 }
 
 // The 'reland' task body (A2-5, ruling R-T13c), after the dequeue guards: the
@@ -3784,6 +3811,9 @@ function _getSyncDebugState() {
     uploadScheduled: _syncTimer !== null,
     uploadDeferredForInit: _uploadDeferredForInit,
     syncBusy: _syncCurrent !== null || _syncQueue.length > 0,
+    // The running task waits for the sync lock (stage 3b A2-1; not the same as syncBusy).
+    syncLockWaiting: !!(_syncCurrent && _syncCurrent.lockWait),
+    relandRetryArmed: _relandRetryTimer !== null,
   };
 }
 

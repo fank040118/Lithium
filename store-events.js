@@ -22,6 +22,7 @@
     const {
       KEYS, state, PAGE_ID, PREF_KEYS, status, emitAll, getArea, listenLocalChanges, getLockClient,
       ownCids, forkedCids, adoptRecord, adoptQuarantineRead, parseQuarantine, recordProblem, generations,
+      takeOwnQuarantineWrite, adoptCloudRelandMark,
     } = ctx;
 
     let listening = false;
@@ -184,6 +185,11 @@
     // (its initialization reads it under the lock).
     function quarantineEvents({ newValue }) {
       if (!following()) return [];
+      // This page's own re-land mark (stage 3b A2-5, registered as A1-5 does): taken in, no event.
+      if (takeOwnQuarantineWrite(newValue)) {
+        adoptCloudRelandMark(newValue);
+        return [];
+      }
       return adoptQuarantineRead(parseQuarantine(newValue));
     }
 

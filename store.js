@@ -276,9 +276,29 @@
   }
 
   // The mark written: this page's view of the record, without an event (nothing on display
-  // changed; the storage event that follows finds the same record and reports nothing either).
+  // changed).
   function adoptCloudRelandMark(next) {
     if (!state.readOnly) adoptQuarantine(parseQuarantine(next));
+  }
+
+  // A2-5 / A1-5: a quarantine record this page writes (the re-land mark) is registered as its own
+  // before the `set` is issued (its storage event may arrive first); the event that brings it is
+  // then taken in silently (takeOwnQuarantineWrite), never reported as another page's. revoke()
+  // when the write is not known to have landed, so a late landing is followed like another page's.
+  const ownQuarantineKeys = new Set();
+  const quarantineKey = (raw) => LithiumNormalize.canonicalJson(parseQuarantine(raw));
+
+  function noteOwnQuarantineWrite(record) {
+    const key = quarantineKey(record);
+    ownQuarantineKeys.add(key);
+    return { revoke: () => ownQuarantineKeys.delete(key) };
+  }
+
+  // True (and the registration spent) when `raw`, a lithium_quarantine storage event value, is one
+  // of this page's own registered writes.
+  function takeOwnQuarantineWrite(raw) {
+    if (ownQuarantineKeys.size === 0) return false;
+    return ownQuarantineKeys.delete(quarantineKey(raw));
   }
 
   // Backup keys are timestamped; never reuse one within this page.
@@ -603,7 +623,7 @@
     getLockClient, acquireDataLock, isLockError, recordOptions, lockState,
     status, emitAll, ownCids, forkedCids, deepFreeze, isPlainObject, freezeSnapshot, setRecord, adoptRecord, recordProblem, generations,
     parseQuarantine, adoptQuarantine, adoptQuarantineRead, allocBackupKeyLocked, nextBackupStamp,
-    cloudRelandMark, adoptCloudRelandMark,
+    cloudRelandMark, adoptCloudRelandMark, noteOwnQuarantineWrite, takeOwnQuarantineWrite,
     load: null, // store-load.js
     events: null, // store-events.js
     writers: null, // store-writers.js

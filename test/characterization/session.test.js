@@ -278,13 +278,13 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
     page.run(`globalThis.__toasts = [];
       (() => { const show = showToast; showToast = (m, v) => { __toasts.push([m, v]); return show(m, v); }; })();`);
   }
-  // Holds this page's next `nth` _readSyncStorage (counting from now) after (`after`) or before its
-  // read; window.__release() lets it go. Classic-script binding, as other tests swap _readSyncView.
   // Page code: a lithium_sync write straight to storage (no store, no lock), with `patch` (object
   // literal entries) over the stored record and the next seq.
   const rawSyncWrite = (patch) => `chrome.storage.local.get('lithium_sync').then(({ lithium_sync: s }) =>
     chrome.storage.local.set({ lithium_sync: { ...s, seq: s.seq + 1, ${patch} } }))`;
 
+  // Holds this page's next `nth` _readSyncStorage (counting from now) after (`after`) or before its
+  // read; window.__release() lets it go. Classic-script binding, as other tests swap _readSyncView.
   function holdStorageRead(page, nth, { after }) {
     page.run(`(() => {
       const orig = _readSyncStorage;
@@ -752,9 +752,9 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
       holdStorageRead(a, 2, { after: true });
       $(a, 'sync-conflict-use-cloud').click();
       await world.clock.advance(200);
-      // Every page's sync view write waits for the sync lock A's task holds (stage 3b A2-4), so the
-      // change comes from a writer outside it (a raw write, as a page of an older version would make);
-      // the view check stays the defence.
+      // Every sync task's view write waits for the sync lock A's task holds (stage 3b A2-4); the only
+      // writer that may still change the view meanwhile is an auth write (updateAuth, D5b). A raw
+      // write stands in for such a change, so the view check (the defence) stays covered.
       await S.runSettled(world, b, rawSyncWrite("syncedCid: 'moved-by-b'"));
 
       a.run('__release()');
@@ -777,7 +777,7 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
       $(a, 'sync-conflict-use-cloud').click();
       await world.clock.advance(200);
       // Another page names the new account in the sync view (it resolved the switch).
-      // A raw write (see the test above): a same-version page waits for A's sync lock.
+      // A raw write stands in for a change outside the sync lock (see the test above).
       await S.runSettled(world, b, rawSyncWrite("baseUid: 'uid-b'"));
       await world.clock.advance(200);
       expect(conflictOf(a)).toBeNull(); // the resolved-switch rule

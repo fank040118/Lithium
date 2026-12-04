@@ -197,3 +197,24 @@ describe('the reland task across pages (world)', () => {
     for (const page of [a, b]) expect(page.run('fbGetSyncConflict()')).toBeNull();
   });
 });
+
+describe('the reland retry (review 1 m3)', () => {
+  afterEach(disposeLockedBoot);
+
+  it('busy re-landings arm one backoff timer, cleared by a session reset', async () => {
+    const b = await bootLocked({ seed: consentedSeed(), lockOptions: { waitTimeout: 30 } });
+    await tick(20);
+    await idle(b); // fbInit's re-landing ran; take the mark away again to owe one
+    const q = { ...b.storage._data.lithium_quarantine };
+    delete q.cloudRelandAt;
+    b.storage._data.lithium_quarantine = q;
+    await globalThis.LithiumStore.refresh();
+    const other = await b.lockClient.acquire('sync', { holderId: 'other-page-task' });
+    // Three decision points merge into one task: one timer.
+    await Promise.all([globalThis._maybeReland(), globalThis._maybeReland(), globalThis._maybeReland()]);
+    expect(b.fb._getSyncDebugState().relandRetryArmed).toBe(true);
+    b.fb._resetSession();
+    expect(b.fb._getSyncDebugState().relandRetryArmed).toBe(false);
+    other.release();
+  });
+});

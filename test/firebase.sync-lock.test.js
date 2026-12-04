@@ -92,7 +92,7 @@ describe('the executor holds the sync lock (A0-5, A2-1)', () => {
     expect(b.fb._getSyncDebugState().uploadScheduled).toBe(false);
   });
 
-  it('an auto pull hitting sync-busy is retried as a pending pull', async () => {
+  it('an auto pull hitting sync-busy is retried by the first-pull backoff', async () => {
     const b = await boot({ lockOptions: { waitTimeout: 30 } });
     b.net.doc = firestoreDoc(b.fb, fields(LOCAL_ITEMS));
     const other = await holdSyncLock(b);
@@ -139,7 +139,7 @@ describe('the executor holds the sync lock (A0-5, A2-1)', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     b.fb.scheduleSyncToCloud();
     await vi.advanceTimersByTimeAsync(2100);
-    await until(() => b.fb._getSyncDebugState().syncBusy, 'the auto upload waiting');
+    await until(() => b.fb._getSyncDebugState().syncLockWaiting, 'the auto upload waiting');
     // A manual pull pre-empts it; the auto upload comes back after it.
     const pull = b.fb._runPullTask({ mode: 'forced', trigger: 'manual-pull', manual: true });
     await until(() => b.fb._getSyncDebugState().uploadScheduled, 'the re-armed upload');
@@ -176,7 +176,7 @@ describe('session changes and the sync lock (A2-2, A2-10)', () => {
     // The next session's task waits for the lock (the session signal was renewed, m2).
     const next = b.fb.syncToCloud({ force: true });
     await tick();
-    expect(b.fb._getSyncDebugState().syncBusy).toBe(true);
+    expect(b.fb._getSyncDebugState().syncLockWaiting).toBe(true);
     other.release();
     expect(await next).toMatchObject({ ok: true, skipped: false });
   });
@@ -355,6 +355,38 @@ describe('the I4 block reads readConsistent and rechecks the grant (A2-7, A2-8, 
     // The identity write before the PATCH is the only sync write; nothing after it.
     expect(b.storage._data.lithium_sync.inflight).toBeNull();
     expect(JSON.parse(JSON.stringify(b.storage._data.lithium_sync)).seq).toBe(JSON.parse(before).seq + 1);
+  });
+
+  // A2-8 / review 2 m-e: the pre-PATCH write may settle 'ok' by its re-read after the grant was lost
+  // (uncertain-sync); segment 2's invalidated check is then the only guard (review 1 I1).
+  it('a pre-PATCH write that settles ok after the grant was lost sends no PATCH', async () => {
+    const b = await boot();
+    const real = globalThis.LithiumStore;
+    let preWrites = 0;
+    globalThis.LithiumStore = {
+      ...real,
+      updateSync: async (mutator, options) => {
+        const r = await real.updateSync(mutator, options);
+        preWrites += 1;
+        b.lockClient.forceInvalidate(options.syncGrant.grantId);
+        expect(options.syncGrant.invalidated).toBe(true);
+        return r;
+      },
+    };
+    expect(await b.fb.syncToCloud({ force: true })).toEqual({ ok: true, skipped: true, reason: 'lock-lost' });
+    expect(preWrites).toBe(1);
+    expect(b.net.patches).toEqual([]);
+    expect(b.net.log).not.toContain('PATCH');
+  });
+
+  // A2-7: the payload is the stored record normalized (review 1: a lossless, non-canonical stored
+  // item is sent in its canonical form, not as stored and not refused).
+  it('a non-canonical but lossless stored item is uploaded normalized', async () => {
+    const b = await boot({ seed: seedStoreRecords(fields([{ id: 'sparse', type: 'link', name: 'Sparse' }]), { dirty: true }) });
+    expect(b.storage._data.lithium_data.fields.items).toEqual([{ id: 'sparse', type: 'link', name: 'Sparse' }]);
+    b.net.doc = firestoreDoc(b.fb, fields([]), SEED_UPDATE_TIME);
+    expect(await b.fb.syncToCloud({ force: true })).toMatchObject({ ok: true, skipped: false });
+    expect(JSON.parse(b.net.patches[0].fields.items.stringValue)).toEqual([canonLink('sparse', { name: 'Sparse' })]);
   });
 
   it('a long-queued sync grant is not judged lost before PATCH', async () => {

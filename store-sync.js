@@ -19,6 +19,7 @@
   function create(ctx) {
     const {
       KEYS, PAGE_ID, getArea, status, deepFreeze, recordProblem, parseQuarantine, cloudRelandMark, adoptCloudRelandMark,
+      noteOwnQuarantineWrite,
     } = ctx;
 
     // ---- the page's view of lithium_sync (A1-5) --------------------------------------------------
@@ -134,14 +135,16 @@
       const written = { ...read, ...set };
       const view = M.syncViewFromRead(written);
       const own = noteOwnWrite(set);
+      const ownMark = mark ? noteOwnQuarantineWrite(mark) : { revoke() {} };
       const w = await ctx.writers.writeLocked(ctx.writers.chainGrants(grant, syncGrant), () => area.set(set));
       if (w === 'ok') {
         adoptRead(written);
         if (mark) adoptCloudRelandMark(mark);
         return { status: 'ok', view };
       }
-      if (w === 'uncertain') return { status: 'uncertain-sync', view, written, own };
+      if (w === 'uncertain') return { status: 'uncertain-sync', view, written, own, mark, ownMark };
       own.revoke();
+      ownMark.revoke();
       return ctx.writers.writeStatus(w);
     }
 
@@ -175,9 +178,11 @@
         const N = LithiumNormalize;
         if (now && N.canonicalJson(now) === N.canonicalJson(out.view)) {
           adoptRead(out.written);
+          if (out.mark) adoptCloudRelandMark(out.mark); // as the ok path (review 1 m4)
           return { status: 'ok', view: out.view };
         }
         out.own.revoke();
+        out.ownMark.revoke();
         return { status: 'write-unknown' };
       }
       return ctx.writers.finishWrite(out);
