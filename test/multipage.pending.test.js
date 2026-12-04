@@ -508,3 +508,89 @@ describe('the first sign-in import ask across pages (A2-4, A2-7, A2-8)', () => {
     expect(world.cloud.requests.slice(r0).filter((r) => r.op === 'PATCH')).toHaveLength(0);
   });
 });
+
+// The single-page cases of firebase.pending-shared.test.js again, with the real sync lock of the
+// broker and a second page: the hidden requeue, and a choose-local whose PATCH landed while its
+// answer was lost.
+describe('the real sync lock across pages', () => {
+  const FETCH_TIMEOUT_MS = 20000; // firebase.js FB_FETCH_TIMEOUT_MS
+  const badgeShown = (page) => !page.document.getElementById('sync-alert-badge').classList.contains('hidden');
+  // `page` takes the sync lock as a sync task would and keeps it until __releaseSync().
+  async function holdSyncLockOn(world, page) {
+    page.run(`globalThis.__syncHeld = false;
+      LithiumStore.withSyncLock(() => new Promise((resolve) => { globalThis.__syncHeld = true; globalThis.__releaseSync = resolve; }));`);
+    await advanceUntil(world, () => page.run('__syncHeld'));
+  }
+
+  it('a pull granted the lock after its page turned hidden gives it back unused and runs once shown', async () => {
+    const { world, pages: [a, b] } = await signedInPages(2);
+    world.cloud.setDoc(S.UID, S.docFields([L1, L2, L3]));
+    await holdSyncLockOn(world, b);
+    const result = start(a, "syncFromCloud({ mode: 'forced', trigger: 'manual-pull' })");
+    await world.clock.advance(500);
+    expect(debugOf(a).syncLockWaiting).toBe(true);
+    const req0 = world.cloud.requests.length;
+
+    a.hide();
+    b.run('__releaseSync()');
+    await world.clock.advance(2000);
+
+    // Granted on a hidden page: back to the queue head, unrun, and the lock is free for others.
+    expect(cloudOps(world, req0)).toEqual([]);
+    expect(result()).toBeNull();
+    expect(debugOf(a)).toMatchObject({ syncBusy: true, syncLockWaiting: false });
+    await holdSyncLockOn(world, b);
+    b.run('__releaseSync()');
+
+    a.show();
+    await advanceUntil(world, () => result() !== null);
+    await idle(world, [a, b]);
+
+    expect(cloudOps(world, req0)).toEqual(['GET']);
+    expect(json(a, 'items.map((i) => i.id)')).toEqual(['l1', 'l2', 'l3']);
+    expect(storedSync(world).pending).toBeNull();
+  });
+
+  it('a choose-local whose PATCH landed with its answer lost is recognised by another page\'s pull, which settles every page', async () => {
+    const { world, opener: a, others: [b], pending } = await sharedConflict(2);
+    expect(dialogOpen(a)).toBe(true);
+    world.cloud.hangNext('PATCH', { apply: true });
+    const req0 = world.cloud.requests.length;
+    const inflight0 = (storedSync(world).inflight || []).length;
+
+    const choice = start(a, `fbResolveSyncConflict('local', { pendingId: ${JSON.stringify(pending.id)} })`);
+    await world.clock.advance(FETCH_TIMEOUT_MS + 1000);
+    await advanceUntil(world, () => choice() !== null);
+
+    // The cloud holds A's content; A never heard so: the pending stays, with the in-flight entry.
+    expect(choice().r.ok).toBe(false);
+    expect(cloudOps(world, req0)).toEqual(['PATCH']);
+    expect(world.cloud.getDoc(S.UID).fields.items.map((i) => i.name)).toEqual(['Local', 'Two']);
+    expect(storedSync(world).pending).toMatchObject({ id: pending.id });
+    expect(storedSync(world).inflight).toHaveLength(inflight0 + 1);
+    // A later edit: the local record no longer equals what landed, so only the in-flight entry
+    // tells B's pull that the cloud holds this profile's own write. Its upload waits on the pending.
+    await S.runSettled(world, b, editItem('l2', { name: 'FromB' }));
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    await idle(world, [a, b]);
+    expect(cloudOps(world, req0)).toEqual(['PATCH']);
+    const req1 = world.cloud.requests.length;
+
+    await S.runSettled(world, b, "syncFromCloud({ mode: 'forced', trigger: 'manual-pull' })");
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    await idle(world, [a, b]);
+
+    // B's GET finds A's own payload: adopted with the pending and the in-flight list cleared, then
+    // the later edit uploads over it.
+    expect(cloudOps(world, req1)).toEqual(['GET', 'PATCH']);
+    expect(world.cloud.getDoc(S.UID).fields.items.map((i) => i.name)).toEqual(['Local', 'FromB']);
+    expect(storedSync(world)).toMatchObject({
+      pending: null, inflight: null, baseline: { kind: 'known', raw: world.cloud.getDoc(S.UID).updateTime },
+    });
+    for (const page of [a, b]) {
+      expect(conflictOf(page)).toBeNull();
+      expect(dialogOpen(page)).toBe(false);
+      expect(badgeShown(page)).toBe(false);
+    }
+  });
+});
