@@ -1784,6 +1784,18 @@ describe('_updateSyncUI conflict state', () => {
     expect(hintEl().dataset.i18n).toBe(hint);
     expect(badgeEl().classList.contains('hidden')).toBe(false);
     expect(badgeEl().getAttribute('aria-label')).toBe(aria);
+    // A language change re-applies the kind's own label, as the hint's.
+    expect(badgeEl().dataset.i18nAriaLabel).toBe(aria);
+  });
+
+  it('the static badge markup carries its i18n aria key in the page and the app fixture', async () => {
+    const fs = await import('node:fs');
+    const { installAppDomFixture } = await import('./helpers/appDomFixture.js');
+    const html = fs.readFileSync(`${process.cwd()}/newtab.html`, 'utf8');
+    const pageBadge = new DOMParser().parseFromString(html, 'text/html').getElementById('sync-alert-badge');
+    expect(pageBadge.dataset.i18nAriaLabel).toBe('sidebar.sync.alertBadgeAria');
+    installAppDomFixture();
+    expect(badgeEl().dataset.i18nAriaLabel).toBe('sidebar.sync.alertBadgeAria');
   });
 
   it('an unverified email hides the badge with the hint', () => {

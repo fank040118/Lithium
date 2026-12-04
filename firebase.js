@@ -4466,7 +4466,10 @@ function _updateSyncAlertBadge() {
   if (!badge) return;
   const kind = _shownPendingKind();
   badge.classList.toggle('hidden', !kind);
-  if (kind) badge.setAttribute('aria-label', t(_PENDING_SIDEBAR_KEYS[kind].badge));
+  if (!kind) return;
+  // The key too, so a language change re-applies this kind's label (as the hint's data-i18n).
+  badge.dataset.i18nAriaLabel = _PENDING_SIDEBAR_KEYS[kind].badge;
+  badge.setAttribute('aria-label', t(_PENDING_SIDEBAR_KEYS[kind].badge));
 }
 
 async function _handleSyncBtn(direction) {
