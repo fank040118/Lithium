@@ -307,11 +307,10 @@
     return lastBackupMs;
   }
 
-  // SHA-256 hex of the canonical JSON of a backup's raw content (P11).
-  async function rawHashOf(raw) {
-    const bytes = new TextEncoder().encode(LithiumNormalize.canonicalJson(raw));
-    const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
-    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+  // SHA-256 hex of the canonical JSON of a backup's raw content (P11; the digest firebase.js's
+  // payloadHash shares, addendum A3-3).
+  function rawHashOf(raw) {
+    return LithiumNormalize.sha256Canonical(raw);
   }
 
   function adoptQuarantine(record) {

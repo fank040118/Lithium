@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
@@ -52,7 +53,7 @@ describe('module surface', () => {
       'MIN_MAIN_GRID_COLUMNS', 'MAX_MAIN_GRID_COLUMNS', 'DEFAULT_MAIN_GRID_COLUMNS',
       'getDefaultData', 'getCityKeyForTz', 'migrateClocks', 'clampMainGridColumns', 'getItemSize',
       'normalizeFolderChildItemSizes', 'generateId', 'deepClone', 'normalize', 'canonicalJson',
-      'isPristineContent',
+      'sha256Canonical', 'isPristineContent',
     ]) {
       expect(N[name], name).toBeDefined();
     }
@@ -79,6 +80,19 @@ describe('module surface', () => {
     expect(N.canonicalJson({ b: 1, a: { d: 2, c: [{ z: 1, y: 2 }, 3] } }))
       .toBe('{"a":{"c":[{"y":2,"z":1},3],"d":2},"b":1}');
     expect(N.canonicalJson({ a: 1, b: 2 })).toBe(N.canonicalJson({ b: 2, a: 1 }));
+  });
+
+  // Stage 3b A3-3: the one digest of a backup's rawHash and an upload's payloadHash; synchronous, so
+  // the upload's I4 block hashes its payload without an await (A3-2).
+  it('sha256Canonical is the SHA-256 hex of the UTF-8 canonicalJson, synchronously', () => {
+    const ref = (v) => createHash('sha256').update(N.canonicalJson(v), 'utf8').digest('hex');
+    // Lengths around the 55 / 56 / 64-byte padding boundaries, non-ASCII, and a payload-sized value.
+    for (const v of [null, {}, 'x'.repeat(53), 'x'.repeat(54), 'x'.repeat(62), { b: ['中文', 'é'], a: 1 }, 'é'.repeat(50000)]) {
+      expect(N.sha256Canonical(v)).toBe(ref(v));
+    }
+    expect(N.sha256Canonical({ a: 1, b: 2 })).toBe(N.sha256Canonical({ b: 2, a: 1 }));
+    // A fixed vector: canonicalJson({}) is "{}".
+    expect(N.sha256Canonical({})).toBe('44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a');
   });
 
   it('generateId returns distinct non-empty strings', () => {
