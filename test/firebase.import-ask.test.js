@@ -312,6 +312,41 @@ describe('§7.1: an empty cloud asks when the baseline account is not this one (
       expect(conflictHook).toHaveBeenCalledTimes(1);
       expect(net.patches).toEqual([]);
     });
+
+    // The ask opens on the page where the user consented: another page's consent only lifts the
+    // pause here (that page pulls and asks), and this page's own consent re-opens an ask it finds
+    // stored already (as the sign-in page's pull does).
+    it('another page\'s consent pulls nothing here; this page\'s own consent re-opens an ask stored already', async () => {
+      vi.useFakeTimers();
+      const fb = loadFirebaseModule();
+      const { storage, net, conflictHook, store } = await signedIn(fb, { baseUid });
+      fb._subscribeStore();
+      store.setStatus({ quarantined: true });
+      await firstPull(fb, { trigger: 'startup', force: isSwitch });
+      const gets = net.gets;
+
+      store.setStatus({ quarantined: false });
+      store.emit({ type: 'quarantine' });
+      // Before the upload debounce: the consent pull would have run at once.
+      await vi.advanceTimersByTimeAsync(0);
+      expect(net.gets).toBe(gets);
+      expect(fb._getSyncDebugState().syncBusy).toBe(false);
+
+      // Another page recorded the ask meanwhile; this page's own consent event comes after.
+      await firstPull(fb, { trigger: 'startup', force: true });
+      const ask = storedSync(storage).pending;
+      expect(ask).toMatchObject({ kind: 'import' });
+      patchStoredSync(storage, { pending: { ...ask, initiator: 'other-page' } });
+      conflictHook.mockClear();
+
+      store.emit({ type: 'quarantine', source: 'self' });
+      await vi.advanceTimersByTimeAsync(5000);
+
+      expect(storedSync(storage).pending).toMatchObject({ id: ask.id, initiator: 'other-page' });
+      expect(conflictHook).toHaveBeenCalledTimes(1);
+      expect(conflictHook.mock.calls[0][0]).toMatchObject({ id: ask.id, trigger: 'consent' });
+      expect(net.patches).toEqual([]);
+    });
   });
 
   it('an automatic upload\'s baseline pull over an empty cloud with no baseline account asks once', async () => {

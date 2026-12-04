@@ -1799,10 +1799,12 @@ function _conflictInfoFor(ctx, {
   };
 }
 
-// The task is the user's own (a manual pull or upload, a choice) or the sign-in page's first pull:
-// a pending it finds already stored opens the dialog again on this page (A1-3 step 4).
+// The task is the user's own (a manual pull or upload, a choice), the sign-in page's first pull or
+// the consenting page's pull (only that page runs it, _afterQuarantineLifted): a pending it finds
+// already stored opens the dialog again on this page (A1-3 step 4), so the ask shows where the
+// user acted.
 function _reopensKeptPending(ctx, info) {
-  return ctx.manual === true || info.trigger === 'sign-in';
+  return ctx.manual === true || info.trigger === 'sign-in' || info.trigger === 'consent';
 }
 
 // A1-3: records the pending for a cloud version a pull did not land (its markCloudAbsent and
@@ -3254,7 +3256,7 @@ async function _pullCore(ctx, {
   //    (the resetToDefaults CAS), whatever the local record;
   //  - a quarantine (§7.1 condition ④, A2-6, review 2 n1): nothing is asked and
   //    nothing adopted, the forced switch first pull included ('quarantined');
-  //    the consent pulls again at once (_afterQuarantineLifted);
+  //    the consenting page pulls again at once (_afterQuarantineLifted);
   //  - a pristine local record (condition ②, Q2, D7), judged on this pull's
   //    in-lock read (A2-5, review 1 m11: the page snapshot may lag another
   //    page's committed edit): nothing to bring along; the empty baseline is
@@ -3816,7 +3818,7 @@ function _onStoreEvent(event) {
       // close before it re-lands or uploads): a cloud-origin record is re-landed, a local-origin
       // one is dirty already and uploaded. Both pages may queue the work; the sync lock serializes
       // it, and the second finds nothing left (the re-landing mark, a clean record).
-      if (!_storeQuarantined()) _afterQuarantineLifted();
+      if (!_storeQuarantined()) _afterQuarantineLifted({ ownConsent: event.source === 'self' });
       break;
     }
     case 'fork':
@@ -4006,12 +4008,15 @@ function _subscribeStore() {
 // A local lossy record is already dirty (a rebuilt chain): it is uploaded. A
 // cloud lossy record was landed as the synced one (no resync before consent,
 // spec §17 row 27), so it reads clean: ruling R-T13c re-lands it (_maybeReland).
-// And the empty-cloud ask the quarantine held back (_pullAfterConsent).
+// And, on the page whose own consent this was (ownConsent: the store's
+// source 'self' event), the empty-cloud ask the quarantine held back
+// (_pullAfterConsent): the ask opens where the user consented, and every other
+// page only mirrors it (one GET, one dialog).
 // Resolves once the re-landing it queued (if any) settled.
-function _afterQuarantineLifted() {
+function _afterQuarantineLifted({ ownConsent = false } = {}) {
   const relanding = _maybeReland();
   if (_isDirty()) scheduleSyncToCloud();
-  _pullAfterConsent();
+  if (ownConsent) _pullAfterConsent();
   return relanding;
 }
 

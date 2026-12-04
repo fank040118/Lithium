@@ -475,10 +475,13 @@ describe('the first sign-in import ask across pages (A2-4, A2-7, A2-8)', () => {
     }
   });
 
-  // Review (Task 2) m2: the consent's pull runs on every page that hears the quarantine lift; only
-  // the page that records the ask opens it ('consent' is an automatic trigger: a 'kept' pull does
-  // not re-open).
-  it('after the quarantine consent two visible pages open exactly one dialog', async () => {
+  // The consent's pull runs on the page whose own consent lifted the quarantine, so the ask opens
+  // where the user consented (as the sign-in page's); every other page only mirrors it and shows the
+  // badge.
+  it.each([
+    ['the first page', 0],
+    ['the second page', 1],
+  ])('after the quarantine consent on %s the ask opens there and only there', async (_n, consenting) => {
     const world = S.newWorld({ accounts });
     world.storage.seed(seedStoreRecords(S.docFields([L1, L2, { id: 'x', type: 'mystery', name: 'Future' }]), { dirty: true }));
     const a = await world.openPage();
@@ -489,18 +492,19 @@ describe('the first sign-in import ask across pages (A2-4, A2-7, A2-8)', () => {
     await idle(world, [a, b]);
     expect(storedSync(world).pending).toBeNull();
     const r0 = world.cloud.requests.length;
+    const page = [a, b][consenting];
+    const other = [a, b][1 - consenting];
 
-    await S.runSettled(world, a, "handleQuarantineChoice('continue')");
+    await S.runSettled(world, page, "handleQuarantineChoice('continue')");
     await world.clock.advance(S.DEBOUNCE_MS * 4);
     await idle(world, [a, b]);
 
     const pending = storedSync(world).pending;
     expect(pending).toMatchObject({ kind: 'import', info: { isAccountSwitch: false, trigger: 'consent' } });
-    const opened = [a, b].filter(dialogOpen);
-    expect(opened).toHaveLength(1);
-    expect(pageIdOf(opened[0])).toBe(pending.initiator);
-    // The pull that recorded the ask was the only one to write it: the other found it 'kept'.
-    expect(world.cloud.requests.slice(r0).filter((r) => r.op === 'GET')).toHaveLength(2);
+    expect([a, b].map(dialogOpen)).toEqual([consenting === 0, consenting === 1]);
+    expect(pending.initiator).toBe(pageIdOf(page));
+    expect(badgeShown(other)).toBe(true);
+    expect(world.cloud.requests.slice(r0).filter((r) => r.op === 'GET')).toHaveLength(1);
     expect(world.cloud.requests.slice(r0).filter((r) => r.op === 'PATCH')).toHaveLength(0);
   });
 });
