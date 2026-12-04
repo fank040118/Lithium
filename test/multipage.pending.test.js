@@ -1,0 +1,218 @@
+import { describe, it, expect, afterEach, vi } from 'vitest';
+import { seedStoreRecords } from './helpers/seedStoreRecords.js';
+import * as S from './characterization/support.js';
+
+// Stage 4 Task 1 (plan addendum A1, rulings S1 / S2): one conflict / import pending per profile,
+// stored in the sync record and mirrored by every page, against the cloud double and the real lock
+// broker in the stage-0 world, fake clock.
+//  - it is written once, inside the sync lock, by the page whose task found it (its initiator); every
+//    other page's upload stops at its dequeue guard with no request;
+//  - only the initiator page opens the dialog on its own (A1-7); a manual trigger elsewhere re-opens
+//    it there;
+//  - a choice on any page clears it in the same write as its landing, and every page's dialog follows;
+//    an open dialog re-renders when another page records a newer version;
+//  - every choice re-checks the id it captured inside the sync lock: a page that resolves late (its
+//    mirror not yet caught up, or behind a frozen predecessor's write) gets no-conflict and writes
+//    nothing.
+vi.setConfig({ testTimeout: 60000 });
+
+const L1 = { id: 'l1', type: 'link', name: 'One', url: 'https://one.example/', size: '1x1' };
+const L2 = { id: 'l2', type: 'link', name: 'Two', url: 'https://two.example/', size: '1x1' };
+const L3 = { id: 'l3', type: 'link', name: 'Three', url: 'https://three.example/', size: '1x1' };
+const json = (page, code) => JSON.parse(page.run(`JSON.stringify(${code})`));
+const editItem = (id, patch) => `runCommit(LithiumMutations.setItemFields(${JSON.stringify(id)}, ${JSON.stringify(patch)}))`;
+const conflictOf = (page) => json(page, 'fbGetSyncConflict()');
+const debugOf = (page) => json(page, '_getSyncDebugState()');
+const stored = (world) => world.storage.dump();
+const storedSync = (world) => stored(world).lithium_sync;
+const dialogOpen = (page) => !page.document.getElementById('sync-conflict-overlay').classList.contains('hidden');
+const pageIdOf = (page) => page.run('LithiumStore.pageId()');
+const cloudOps = (world, since) => world.cloud.requests.slice(since).map((r) => r.op).filter((op) => op === 'GET' || op === 'PATCH');
+const syncWritesBy = (world, page, since) => world.storage.writes.slice(since)
+  .filter((w) => w.ctxId === page.id && w.area === 'local' && w.keys.some((k) => k === 'lithium_data' || k === 'lithium_sync'));
+
+afterEach(() => S.assertWorldsClean());
+
+async function advanceUntil(world, cond, { stepMs = 10, maxMs = 120000 } = {}) {
+  for (let waited = 0; !cond() && waited < maxMs; waited += stepMs) await world.clock.advance(stepMs);
+  if (!cond()) throw new Error('advanceUntil: condition not reached');
+}
+const idle = (world, pages) => advanceUntil(world, () => pages.every((p) => !debugOf(p).syncBusy), { stepMs: 50 });
+
+// Starts `code` on the page; returns a getter of its settled result (null while pending).
+function start(page, code) {
+  page.run(`globalThis.__result = undefined; Promise.resolve(${code}).then((r) => { globalThis.__result = { r }; });`);
+  return () => json(page, 'globalThis.__result === undefined ? null : __result');
+}
+
+// `n` signed-in pages over a clean, synced record of [L1, L2] (the cloud holds the same).
+async function signedInPages(n) {
+  const world = S.newWorld();
+  const doc = world.cloud.setDoc(S.UID, S.docFields([L1, L2]));
+  world.storage.seed({
+    ...S.signedInSeed({ items: [L1, L2], baselineTime: doc.updateTime }),
+    ...seedStoreRecords(S.docFields([L1, L2]), { syncedCid: true, baseline: doc.updateTime, baseUid: S.UID }),
+  });
+  const pages = [];
+  for (let i = 0; i < n; i += 1) pages.push(await world.openPage());
+  await world.clock.advance(S.DEBOUNCE_MS * 3);
+  return { world, pages };
+}
+
+// Another device wrote the cloud, then pages[0] edits: whichever page's upload runs first records
+// the pending. Returns the initiator (`opener`) and the other pages.
+async function sharedConflict(n) {
+  const { world, pages } = await signedInPages(n);
+  world.cloud.setDoc(S.UID, S.docFields([L1, L2, L3]));
+  const req0 = world.cloud.requests.length;
+  await S.runSettled(world, pages[0], editItem('l1', { name: 'Local' }));
+  await world.clock.advance(S.DEBOUNCE_MS * 3);
+  await idle(world, pages);
+  const pending = storedSync(world).pending;
+  expect(pending).not.toBeNull();
+  const opener = pages.find((p) => pageIdOf(p) === pending.initiator);
+  expect(opener).toBeDefined();
+  return { world, pages, opener, others: pages.filter((p) => p !== opener), pending, req0 };
+}
+
+describe('one pending for the profile (A1-3, A1-7)', () => {
+  it('three visible pages: one PATCH, one GET, one stored pending, one dialog (the initiator\'s)', async () => {
+    const { world, pages, opener, pending, req0 } = await sharedConflict(3);
+
+    expect(cloudOps(world, req0)).toEqual(['PATCH', 'GET']);
+    expect(pending).toMatchObject({ kind: 'conflict', uid: S.UID, sessionId: stored(world).lithium_auth.sessionId });
+    for (const page of pages) expect(conflictOf(page)).toMatchObject({ id: pending.id, kind: 'conflict' });
+    expect(pages.filter(dialogOpen)).toEqual([opener]);
+  });
+
+  it('a queued upload on another page skips without a request while the pending is stored', async () => {
+    const { world, others: [b] } = await sharedConflict(2);
+    const req0 = world.cloud.requests.length;
+    const w0 = world.storage.writes.length;
+
+    await S.runSettled(world, b, editItem('l2', { name: 'FromB' }));
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    await idle(world, [b]);
+
+    expect(cloudOps(world, req0)).toEqual([]);
+    expect(syncWritesBy(world, b, w0).filter((w) => w.keys.includes('lithium_sync'))).toEqual([]);
+  });
+
+  it('another page\'s pull on the same cloud version keeps the pending\'s id and initiator', async () => {
+    const { world, others: [b], pending } = await sharedConflict(2);
+    const req0 = world.cloud.requests.length;
+
+    await S.runSettled(world, b, "syncFromCloud({ mode: 'forced' })");
+
+    expect(cloudOps(world, req0)).toEqual(['GET']);
+    expect(storedSync(world).pending).toEqual(pending);
+    expect(conflictOf(b)).toMatchObject({ id: pending.id });
+  });
+});
+
+describe('a choice on one page settles every page (A1-5, A1-6)', () => {
+  it('a choice on another page closes the initiator\'s dialog', async () => {
+    const { world, opener, others: [b] } = await sharedConflict(2);
+    expect(dialogOpen(opener)).toBe(true);
+
+    expect(await S.runSettled(world, b, "fbResolveSyncConflict('cloud')")).toEqual({ ok: true });
+    await world.clock.advance(200);
+
+    expect(storedSync(world).pending).toBeNull();
+    for (const page of [opener, b]) {
+      expect(conflictOf(page)).toBeNull();
+      expect(dialogOpen(page)).toBe(false);
+    }
+  });
+
+  it('an open dialog on another page re-renders when a newer cloud version is recorded', async () => {
+    const { world, opener, others: [b], pending } = await sharedConflict(2);
+    await S.runSettled(world, b, 'syncToCloud({ force: true })'); // a manual trigger opens B's dialog
+    expect(dialogOpen(b)).toBe(true);
+    expect(json(b, '_conflictInfo.id')).toBe(pending.id);
+
+    world.cloud.setDoc(S.UID, S.docFields([L1, L2, L3, { ...L3, id: 'l4', name: 'Four' }]));
+    await S.runSettled(world, opener, "syncFromCloud({ mode: 'forced', trigger: 'manual-pull' })");
+    await world.clock.advance(200);
+
+    const next = storedSync(world).pending;
+    expect(next.id).not.toBe(pending.id);
+    expect(dialogOpen(b)).toBe(true);
+    expect(json(b, '_conflictInfo')).toMatchObject({ id: next.id, cloudShortcutCount: 4 });
+  });
+
+  it('the second resolver gets no-conflict and writes nothing', async () => {
+    const { world, opener, others: [b], pending } = await sharedConflict(2);
+    // B hears nothing of A's choice yet: its mirror still holds the pending it would resolve.
+    world.storage.delayEvents(b.id, 10000);
+    expect(await S.runSettled(world, opener, "fbResolveSyncConflict('cloud')")).toEqual({ ok: true });
+    expect(storedSync(world).pending).toBeNull();
+    expect(conflictOf(b)).toMatchObject({ id: pending.id });
+    const req0 = world.cloud.requests.length;
+    const w0 = world.storage.writes.length;
+
+    const result = start(b, "fbResolveSyncConflict('local')");
+    await advanceUntil(world, () => result() !== null);
+
+    expect(result().r).toEqual({ ok: false, code: 'no-conflict' });
+    expect(cloudOps(world, req0)).toEqual([]);
+    expect(syncWritesBy(world, b, w0)).toEqual([]);
+    world.storage.delayEvents(b.id, 0);
+    await world.clock.advance(10000);
+    expect(conflictOf(b)).toBeNull();
+  });
+
+  it('a resolver queued behind a frozen predecessor whose landing was in flight gets no-conflict', async () => {
+    const { world, opener: a, others: [b], pending } = await sharedConflict(2);
+    const { L_MS, Q_MS } = json(a, 'LITHIUM_LOCK_PARAMS');
+    // A's landing set (lithium_data + lithium_sync, clearing the pending) commits late; A freezes
+    // with it in flight and the broker revokes A's lease, waits Q, then grants B.
+    world.storage.delayNext('set', { commitMs: Math.floor(Q_MS / 2) });
+    const w0 = world.storage.writes.length;
+    const aResult = start(a, "fbResolveSyncConflict('cloud')");
+    await advanceUntil(world, () => world.storage.writes.slice(w0)
+      .some((w) => w.ctxId === a.id && w.keys.includes('lithium_data')), { stepMs: 1 });
+    a.freeze();
+    expect(conflictOf(b)).toMatchObject({ id: pending.id });
+    const req0 = world.cloud.requests.length;
+    const w1 = world.storage.writes.length;
+
+    const bResult = start(b, "fbResolveSyncConflict('local')");
+    await advanceUntil(world, () => bResult() !== null, { stepMs: 50, maxMs: L_MS + Q_MS + 30000 });
+
+    expect(bResult().r).toEqual({ ok: false, code: 'no-conflict' });
+    expect(storedSync(world).pending).toBeNull();
+    expect(cloudOps(world, req0)).toEqual([]);
+    expect(syncWritesBy(world, b, w1)).toEqual([]);
+    await a.thaw();
+    await advanceUntil(world, () => aResult() !== null);
+  });
+});
+
+describe('the sign-in page and a follower (A1-3 kept, A1-7)', () => {
+  it('the sign-in page opens the dialog when a follower recorded the pending first', async () => {
+    const accounts = { 'y@example.com': { password: 'pw', uid: 'uid-y' } };
+    const world = S.newWorld({ accounts });
+    // This device's data belongs to uid-x; uid-y's cloud is empty: an account-switch import pending.
+    world.storage.seed(seedStoreRecords(S.docFields([L1, L2]), { dirty: true, baseUid: 'uid-x' }));
+    const a = await world.openPage();
+    const b = await world.openPage();
+    // B signs in hidden: its sign-in task waits for the page to be shown, so A's follow pull records
+    // the pending first.
+    b.hide();
+    await S.signInThroughForm(world, b, 'y@example.com');
+    await world.clock.advance(S.DEBOUNCE_MS * 4);
+    const pending = storedSync(world).pending;
+    expect(pending).toMatchObject({ kind: 'import', initiator: pageIdOf(a), info: { trigger: 'follow' } });
+    expect(dialogOpen(a)).toBe(true);
+    expect(dialogOpen(b)).toBe(false);
+
+    b.show();
+    await world.clock.advance(S.DEBOUNCE_MS * 4);
+    await idle(world, [a, b]);
+
+    expect(storedSync(world).pending).toEqual(pending); // kept: same id, same initiator
+    expect(dialogOpen(b)).toBe(true); // the 'sign-in' trigger re-opens it on B
+    expect(json(b, '_conflictInfo.id')).toBe(pending.id);
+  });
+});
