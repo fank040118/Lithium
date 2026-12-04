@@ -58,7 +58,7 @@ import * as S from './characterization/support.js';
 // and the live pages' console logs of the (last) run to a file.
 
 const DEFAULT_SEEDS = [1, 2, 3, 4, 5, 6, 7, 8];
-const DEFAULT_SYNC_SEEDS = [1, 2, 3, 4, 5, 6];
+const DEFAULT_SYNC_SEEDS = [1, 2, 3, 4, 5, 6, 7, 9];
 const ROUNDS = Number(process.env.ROUNDS) || 200;
 const MAX_PAGES = 5;
 const MIN_PAGES = 2;
@@ -82,7 +82,7 @@ const MUST_REACH = ['lock-lost', 'write-unknown', 'write-failed', 'aborted', 'la
 const aggregate = { runs: 0, counts: {} };
 // The same for the sync seeds (Task 6): every new operation, a descent check that ran, and a run
 // that closed a page holding an unuploaded edit and still ended with that edit in the cloud.
-const SYNC_MUST_REACH = ['manualUpload', 'otherDevice', 'offChain', 'hide', 'closedDirty', 'descentChecked', 'closedDirtyThenSynced'];
+const SYNC_MUST_REACH = ['manualUpload', 'otherDevice', 'offChain', 'offChainCompared', 'hide', 'closedDirty', 'descentChecked', 'closedDirtyThenSynced'];
 // The context of a stage-2 page's raw sync view write (offChain): allowed by the writer check.
 const LEGACY_WRITER = 'legacy-page';
 const syncAggregate = { runs: 0, counts: {} };
@@ -290,6 +290,9 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
   // page may move the synced cid, and the precondition is what stops that PATCH (multipage.sync).
   const descent = { checked: 0 };
   function checkDescent(pageId) {
+    // A PATCH sent after its page lost the sync grant is exempt: another page may have moved the
+    // synced cid meanwhile, and that PATCH is stopped by its precondition (multipage.sync, "A's
+    // PATCH outlives its lease ...").
     if (!ledger.validGrants(pageId, 'sync', { L, delta: DELTA }).length) return;
     const dump = storage.dump();
     const view = dump.lithium_sync || {};
@@ -315,6 +318,13 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
       window.fetch = (url, options = {}) => {
         const method = String(options.method || 'GET').toUpperCase();
         if (method === 'PATCH' && String(url).includes('currentDocument.updateTime')) checkDescent(pageId);
+        // After an off-chain write, the next cloud request any page sends must be the compare GET
+        // (counted, so the default seeds show the guarded situation is reached), not a PATCH (which
+        // the descent check above would judge).
+        if (offChainPending && String(url).includes('firestore.googleapis.com')) {
+          offChainPending = false;
+          if (method === 'GET') tally.offChainCompared += 1;
+        }
         return realFetch(url, options);
       };
     }
@@ -391,7 +401,10 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
     const dump = storage.dump();
     return !dump.lithium_sync || dump.lithium_sync.syncedCid !== dump.lithium_data.cid;
   };
-  const tally = { manualUpload: 0, otherDevice: 0, offChain: 0, hide: 0, closedDirty: 0, finalClosedDirty: 0 };
+  const tally = {
+    manualUpload: 0, otherDevice: 0, offChain: 0, offChainCompared: 0, hide: 0, closedDirty: 0, finalClosedDirty: 0,
+  };
+  let offChainPending = false; // an off-chain write no page has sent a cloud request after yet
   let otherSeq = 0;
   let offChainSeq = 0;
 
@@ -592,6 +605,7 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
       const { lithium_sync: view } = storage.dump();
       offChainSeq += 1;
       tally.offChain += 1;
+      offChainPending = true;
       note(`legacy page moves the synced cid off the chain (off-chain-${offChainSeq})`);
       storage.api(LEGACY_WRITER).local.set({ lithium_sync: { ...view, seq: view.seq + 1, syncedCid: `off-chain-${offChainSeq}` } });
     },

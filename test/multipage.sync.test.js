@@ -128,7 +128,16 @@ describe('K5: edits on two pages upload without a conflict (§9 stage 3b)', () =
 });
 
 describe('a concurrent PATCH only after a lost lease, caught by the precondition (R5-m6, Task 2 m5)', () => {
-  it('A\'s PATCH outlives its lease, B uploads meanwhile: A\'s PATCH is rejected and A fast-forwards without a conflict', async () => {
+  // A's PATCH is held on the wire while A is frozen past its lease, so the broker hands the sync
+  // lock to B (after L + Q = 23 s), whose upload lands first; then A's held PATCH reaches the cloud
+  // and its precondition rejects it (400, server side). A never sees that 400: its 20 s request
+  // timeout (FB_FETCH_TIMEOUT_MS) is due before the broker can re-grant, and it fires at the thaw
+  // whichever of the timer and the response is delivered first (reading the response body is a new
+  // delivery, behind the held timer). So A's upload fails as a network error.
+  // Not covered: a 400 that reaches a page whose grant was lost. With the lease L = 20 s equal to the
+  // request timeout, only a broker restart or a port disconnect could re-grant early enough, and
+  // that depends on heartbeat and `unsettled` timing.
+  async function lostLeaseRace(thawFirst) {
     const { world, pages: [a, b], net } = await signedInPages(2);
     const { L_MS: L, Q_MS: Q } = a.window.LITHIUM_LOCK_PARAMS;
     const n0 = net.log.length;
@@ -139,8 +148,6 @@ describe('a concurrent PATCH only after a lost lease, caught by the precondition
     await S.runSettled(world, a, editItem('l1', { name: 'FromA' }));
     await advanceUntil(world, () => gate.held);
     expect(net.log.slice(n0).filter((e) => e.op === 'PATCH').map((e) => e.page)).toEqual([a.id]);
-    // A stops (frozen) past its lease while its PATCH is on the wire, so the broker gives the sync
-    // lock on to B.
     a.freeze();
     b.show();
     await S.runSettled(world, b, editItem('l2', { name: 'FromB' }));
@@ -153,20 +160,20 @@ describe('a concurrent PATCH only after a lost lease, caught by the precondition
     expect(net.maxConcurrentPatches).toBe(2);
     gate.release();
     await world.clock.advance(10);
-    expect(world.cloud.getDoc(S.UID).updateTime).toBe(afterB); // A's stale PATCH did not land
+    expect(world.cloud.getDoc(S.UID).updateTime).toBe(afterB); // rejected by its precondition
 
-    await a.thaw();
+    const others = ['timer', 'fetch-resolve', 'storage', 'storage-resolve', 'port-message', 'port-disconnect', 'crypto-resolve']
+      .filter((l) => l !== thawFirst);
+    await a.thaw({ order: [thawFirst, ...others] });
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     await idle(world, [a, b]);
-    // After the rejection A's task ends with its grant lost: no recovery GET, no retry, no conflict
-    // (B's upload already carried A's edit, so the stored record is clean).
-    expect(net.ops(a.id, n0)).toEqual(['PATCH']);
-    expect(conflictOf(a)).toBeNull();
-    expect(isClean(world)).toBe(true);
+    return { world, a, b, net, n0, afterB };
+  }
 
-    // A edits again (B hidden, so A uploads it): A goes on from B's version, the cross-page
-    // fast-forward (the view A adopted from B's sync event, or D5c on the I4 read, A3-1): one PATCH
-    // whose precondition is B's version, no GET, no compare dialog.
+  // A edits again (B hidden, so A uploads it): A goes on from B's version, the cross-page
+  // fast-forward (the view A adopted from B's sync event, or D5c on the I4 read, A3-1): one PATCH
+  // whose precondition is B's version, no GET, no compare dialog.
+  async function nextEditFastForwards({ world, a, b, net, afterB }) {
     b.hide();
     const n1 = net.log.length;
     await S.runSettled(world, a, editItem('l1', { name: 'FromA2' }));
@@ -174,15 +181,32 @@ describe('a concurrent PATCH only after a lost lease, caught by the precondition
     await idle(world, [a]);
     b.show();
     await idle(world, [a, b]);
-
     expect(net.log.slice(n1).map((e) => [e.page, e.op, e.status])).toEqual([[a.id, 'PATCH', 200]]);
     expect(net.log[n1].url).toContain(`currentDocument.updateTime=${encodeURIComponent(afterB)}`);
-    const rejected = net.log.slice(n0).filter((e) => e.op === 'PATCH' && e.status !== 200);
-    expect(rejected).toEqual([expect.objectContaining({ page: a.id, status: 400 })]);
     expect(conflictOf(a)).toBeNull();
     expect(conflictOf(b)).toBeNull();
     expect(cloudNames(world)).toEqual(['FromA2', 'FromB']);
     expect(isClean(world)).toBe(true);
+  }
+
+  it.each([
+    ['its timeout timer', 'timer'],
+    ['the held response', 'fetch-resolve'],
+  ])('A\'s PATCH outlives its lease while B uploads: the cloud rejects it, A shows a sync failure (thaw delivers %s first), and A\'s next edit fast-forwards', async (_, first) => {
+    const r = await lostLeaseRace(first);
+    const { a, b, net, n0, world } = r;
+    // What A shows: the upload failed (a network error), no conflict, no dialog, no recovery GET;
+    // B's upload carried A's edit, so the stored record is clean and nothing is lost.
+    expect(net.ops(a.id, n0)).toEqual(['PATCH']);
+    expect(a.document.getElementById('sync-status-text').textContent).toBe(a.run("t('sidebar.sync.status.error')"));
+    expect(a.consoleLog.some((l) => l.includes('scheduled upload failed') && l.includes('"code":"network"'))).toBe(true);
+    expect(conflictOf(a)).toBeNull();
+    expect(a.document.getElementById('sync-conflict-overlay').classList.contains('hidden')).toBe(true);
+    expect(conflictOf(b)).toBeNull();
+    expect(isClean(world)).toBe(true);
+
+    await nextEditFastForwards(r);
+    expect(a.document.getElementById('sync-status-text').textContent).not.toBe(a.run("t('sidebar.sync.status.error')"));
   });
 });
 
@@ -266,6 +290,9 @@ describe('pending conflicts are per page (S6, plan m11, Task 4 m4)', () => {
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     await idle(world, [a, b]);
 
+    // N visible pages pay N rejected PATCHes, N GETs and N dialogs (S6: pending is shared in stage 4).
+    // Noted for the final review: choose-cloud on one page then leaves the others' conflicts stale
+    // until used (harmless: their choose-local PATCHes the same content); choose-local clears them.
     for (const page of [a, b]) {
       expect(net.ops(page.id, n0)).toEqual(['PATCH', 'GET']);
       expect(conflictOf(page)).toMatchObject({ trigger: 'upload-precondition' });
@@ -371,8 +398,18 @@ describe('§10.3: the session changes on another page while a task waits for the
 
   it('a sign-out on page B while page A\'s task with an expired token waits: A sends no token refresh', async () => {
     const { world, pages: [a, b], net } = await signedInPages(2);
+    // Positive control: with the id token expired and the lock free, A's task refreshes it first.
+    b.hide(); // A uploads its own edit
+    await S.runSettled(world, a, editItem('l1', { name: 'Control' }));
+    a.run('_tokenExpiry = 0');
+    const c0 = net.log.length;
+    await S.runSettled(world, a, 'syncToCloud({ force: true })');
+    expect(net.log.slice(c0).filter((e) => e.page === a.id).map((e) => e.op)).toEqual(['token', 'PATCH']);
+    b.show();
+    await idle(world, [a, b]);
+
     await S.runSettled(world, a, editItem('l1', { name: 'FromA' }));
-    a.run('_tokenExpiry = 0'); // A's id token has expired: its task would refresh it first
+    a.run('_tokenExpiry = 0'); // A's id token has expired again: its task would refresh it first
     await holdSyncLockOn(world, b);
     const result = start(a, 'syncToCloud({ force: true })');
     await world.clock.advance(500);

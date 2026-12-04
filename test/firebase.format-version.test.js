@@ -318,11 +318,14 @@ describe('a cloud format_version higher than this build pauses sync (D25, §6.5)
     a.run('_enqueueSync = (task) => { __noteEnqueue(task.kind); return __realEnqueue(task); }');
     const req0 = world.cloud.requests.length;
 
-    await S.runSettled(world, a, '_maybeFirstPullOnShown()');
+    try {
+      await S.runSettled(world, a, '_maybeFirstPullOnShown()');
+    } finally {
+      a.run('_enqueueSync = __realEnqueue');
+    }
 
     expect(enqueued).toEqual([]);
     expect(opsSince(world, req0)).toEqual([]);
-    a.run('_enqueueSync = __realEnqueue');
   });
 
   it('the pause lives in memory only: sign-out clears it, and the next sign-in judges the cloud again', async () => {
