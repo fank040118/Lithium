@@ -242,6 +242,29 @@ describe('D19: a pending of another uid or session does not exist for this page 
     expect(r).toMatchObject({ ok: true, skipped: false });
     expect(net.patches).toHaveLength(1);
   });
+
+  // The other half of the filter: a view read under another stored session is not this session's,
+  // even when the pending in it names this uid and session. Today the session checks of a task and
+  // the own-session read outside one stop such a read first; the filter itself must hold too.
+  it('a pending of this uid and session in a view read under another stored session is ignored', async () => {
+    vi.useFakeTimers();
+    installUiMocks();
+    const fb = loadFirebaseModule();
+    const { storage } = await signedIn(fb);
+    const sessionId = storage._data.lithium_auth.sessionId;
+    const view = { ...storedSync(storage), pending: ownPending(storage) };
+    const read = (authSessionId) => ({
+      sync: view, authSessionId, hold: null, quarantined: false, baselineValid: true, clean: true, descends: true,
+    });
+
+    expect(fb._ownPending(view, sessionId, sessionId)).toMatchObject({ id: 'p-other' });
+    expect(fb._ownPending(view, sessionId, 'another-session')).toBeNull();
+    // The dequeue guard's and the sidebar's mirror, and D5c's "no pending of this session".
+    expect(fb._mirrorOwnPending(view, sessionId, 'another-session')).toBeNull();
+    expect(fb.fbGetSyncConflict()).toBeNull();
+    expect(fb._d5cHolds({ ...read('another-session'), sync: { ...view, hold: null } }, sessionId)).toBe(true);
+    expect(fb._d5cHolds({ ...read(sessionId), sync: { ...view, hold: null } }, sessionId)).toBe(false);
+  });
 });
 
 describe('the clearing writes name pending: null in the same set (A1-4)', () => {
