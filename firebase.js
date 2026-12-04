@@ -2327,8 +2327,12 @@ async function _drainSyncQueue() {
       const result = _lockFreeGuard(task) || (await _runUnderSyncLock(task, ctx));
       if (result === _REQUEUE_HIDDEN) {
         // Back to the head of the queue as it was queued; 'shown' drains it.
+        // A page shown again since the lock was granted had its 'shown'
+        // drain return at once (this task was still current), so the loop
+        // goes on itself rather than leave the queue stalled.
         task.lockWait = null;
         _syncQueue.unshift(task);
+        if (_pageVisible()) continue;
         break;
       }
       settle = () => task.resolve(result);

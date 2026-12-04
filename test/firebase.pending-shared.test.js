@@ -629,6 +629,36 @@ describe('a hidden page neither runs a task nor opens a dialog (A1-7)', () => {
     expect(net.gets).toBe(1);
   });
 
+  it('a page shown between the hidden requeue and its unshift still drains the requeued task', async () => {
+    vi.useFakeTimers();
+    controlVisibility();
+    const fb = loadFirebaseModule();
+    const { store, net } = await signedIn(fb);
+    fb._subscribeStore();
+    const withSyncLock = store.withSyncLock.bind(store);
+    let grant;
+    const granted = new Promise((resolve) => { grant = resolve; });
+    store.withSyncLock = async (body, options) => {
+      await granted;
+      store.withSyncLock = withSyncLock;
+      const out = await withSyncLock(body, options);
+      // The lock is released; the page is shown before the queue loop resumes. Its 'shown' drain
+      // returns at once, because the requeued task is still the current one.
+      visibility = 'visible';
+      store.emit({ type: 'shown' });
+      return out;
+    };
+
+    const task = pull(fb, { manual: true, trigger: 'manual-pull' });
+    visibility = 'hidden';
+    grant();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(net.gets).toBe(1);
+    expect(await task).toMatchObject({ applied: true });
+    expect(fb._getSyncDebugState()).toMatchObject({ syncBusy: false });
+  });
+
   it.each([
     ['opens on shown', false],
     ['not if the pending was resolved meanwhile', true],
