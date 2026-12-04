@@ -504,6 +504,81 @@ describe('「暂不同步」 marks the first sign-in\'s import pending declined 
     expect(storedSync(storage).pending).toBeNull();
   });
 
+  // A choice queued on another page before this decline landed: the id is kept by the decline, so
+  // the flag the dialog rendered is checked with it under the sync lock.
+  it.each([
+    ['the rendered flag', { pendingDeclined: false }],
+    ['the mirror\'s flag at click time', {}],
+  ])('an import captured before another page\'s decline is refused (%s)', async (_n, options) => {
+    vi.useFakeTimers();
+    const fb = loadFirebaseModule();
+    const { storage, net } = await signedIn(fb);
+    await firstPull(fb);
+    const ask = storedSync(storage).pending;
+    // The other page's decline is stored; this page has not followed it yet.
+    patchStoredSync(storage, { pending: { ...ask, info: { ...ask.info, declined: true } } });
+
+    expect(await fb.fbResolveSyncConflict('local', { pendingId: ask.id, ...options }))
+      .toEqual({ ok: false, code: 'cloud-changed' });
+
+    expect(net.patches).toEqual([]);
+    expect(storedSync(storage)).toMatchObject({ baseUid: null, pending: { id: ask.id, info: { declined: true } } });
+    expect(fb.fbGetSyncConflict()).toMatchObject({ id: ask.id, declined: true });
+  });
+
+  it('an open ask whose import is in flight stays open through another page\'s decline, then closes without a word', async () => {
+    vi.useFakeTimers();
+    const { showToast } = installUiMocks();
+    const fb = loadFirebaseModule();
+    const { storage, net, store } = await signedIn(fb);
+    const { mountAuthDom } = await import('./helpers/authDomFixture.js');
+    mountAuthDom();
+    fb._subscribeStore();
+    await firstPull(fb);
+    const ask = storedSync(storage).pending;
+    fb._openSyncConflictDialog(fb.fbGetSyncConflict());
+    const hidden = (id) => document.getElementById(id).classList.contains('hidden');
+    // Another page holds the sync lock while it declines.
+    const withSyncLock = store.withSyncLock.bind(store);
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    store.withSyncLock = async (body, options) => {
+      await held;
+      store.withSyncLock = withSyncLock;
+      return withSyncLock(body, options);
+    };
+
+    const choice = fb._handleConflictChoice('local');
+    patchStoredSync(storage, { pending: { ...ask, info: { ...ask.info, declined: true } } });
+    store.emit({ type: 'sync', source: 'other' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fb.fbGetSyncConflict()).toMatchObject({ id: ask.id, declined: true });
+    expect(hidden('sync-conflict-overlay')).toBe(false);
+
+    release();
+    await choice;
+
+    expect(net.patches).toEqual([]);
+    expect(hidden('sync-conflict-overlay')).toBe(true);
+    expect(hidden('sync-conflict-error')).toBe(true);
+    expect(showToast).not.toHaveBeenCalled();
+    expect(storedSync(storage).pending).toMatchObject({ id: ask.id, info: { declined: true } });
+  });
+
+  it('a decline captured before another page\'s decline is answered as it is', async () => {
+    vi.useFakeTimers();
+    const fb = loadFirebaseModule();
+    const { storage } = await signedIn(fb);
+    await firstPull(fb);
+    const ask = storedSync(storage).pending;
+    const declinedAsk = { ...ask, info: { ...ask.info, declined: true } };
+    patchStoredSync(storage, { pending: declinedAsk });
+
+    expect(await fb.fbResolveSyncConflict('not-now', { pendingId: ask.id, pendingDeclined: false }))
+      .toEqual({ ok: true });
+    expect(storedSync(storage).pending).toEqual(declinedAsk);
+  });
+
   it('skips automatic uploads silently while editing goes on', async () => {
     vi.useFakeTimers();
     const { showToast } = installUiMocks();

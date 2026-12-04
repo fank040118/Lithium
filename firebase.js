@@ -1911,7 +1911,11 @@ function _notifySyncConflict(info) {
 // m5: not the mirror at click time); without one, the mirror's. Every choice
 // is refused under the sync lock once the stored pending is gone
 // (no-conflict) or another one (cloud-changed).
-async function fbResolveSyncConflict(choice, { keepLocalCid = null, pendingId = null } = {}) {
+// options.pendingDeclined: whether that rendered pending was declined; without
+// it, the mirror's flag. A decline keeps the pending's id, so a choice made on
+// the ask before another page declined it is refused (cloud-changed) by the
+// flag, as by the id ("not now" itself excepted: it is answered as it is).
+async function fbResolveSyncConflict(choice, { keepLocalCid = null, pendingId = null, pendingDeclined = null } = {}) {
   // From here to _enqueueSync is one synchronous block (no await): the pending
   // conflict choose-local captures is the one these checks saw. These checks
   // read the mirror; the dequeue guard judges again on the in-lock read.
@@ -1937,11 +1941,12 @@ async function fbResolveSyncConflict(choice, { keepLocalCid = null, pendingId = 
     return { ok: false, code: 'invalid-choice' };
   }
   const id = typeof pendingId === 'string' && pendingId ? pendingId : pending.id;
+  const declined = typeof pendingDeclined === 'boolean' ? pendingDeclined : pending.declined === true;
 
   let task;
   if (choice === 'local') {
     // The cloud version the user compared against; checked again at dequeue.
-    const captured = { id, cloudState: pending.cloudState, cloudRaw: pending.cloudRaw };
+    const captured = { id, declined, cloudState: pending.cloudState, cloudRaw: pending.cloudRaw };
     task = _enqueueSync({
       kind: 'resolve-local', auto: false, manual: true, captured,
       run: (ctx) => {
@@ -1951,13 +1956,13 @@ async function fbResolveSyncConflict(choice, { keepLocalCid = null, pendingId = 
     });
   } else if (choice === 'not-now') {
     task = _enqueueSync({
-      kind: 'resolve-decline', auto: false, manual: true, captured: { id },
+      kind: 'resolve-decline', auto: false, manual: true, captured: { id, declined },
       run: (ctx) => _resolveDeclineTask(ctx).catch(_markSyncErrorAndThrow),
     });
   } else if (choice === 'blank') {
     // As choose-local, the empty-cloud mark the user saw is checked at dequeue;
     // the record replaced is the one on display now (D10, as choose-cloud).
-    const captured = { id, cloudState: pending.cloudState, cloudRaw: pending.cloudRaw };
+    const captured = { id, declined, cloudState: pending.cloudState, cloudRaw: pending.cloudRaw };
     const expectedCid = globalThis.LithiumStore.snapshot().cid;
     task = _enqueueSync({
       kind: 'resolve-blank', auto: false, manual: true, captured,
@@ -1970,7 +1975,7 @@ async function fbResolveSyncConflict(choice, { keepLocalCid = null, pendingId = 
     // since the dialog rendered is never landed unseen.
     const expectedLocal = globalThis.LithiumStore.snapshot();
     task = _enqueueSync({
-      kind: 'resolve-cloud', auto: false, manual: true, captured: { id },
+      kind: 'resolve-cloud', auto: false, manual: true, captured: { id, declined },
       run: (ctx) => _resolveCloudTask(ctx, expectedLocal).catch(_markSyncErrorAndThrow),
     });
   }
@@ -2574,6 +2579,11 @@ async function _dequeueGuard(task, ctx) {
   if (_RESOLVE_TASK_KINDS.has(task.kind)) {
     if (!pending) return skip('no-conflict');
     if (pending.id !== task.captured.id) return skip('conflict');
+    // A decline keeps the id: an ask declined since this choice was made is
+    // another question (a second "not now" is answered as it is).
+    if (task.kind !== 'resolve-decline' && (pending.info.declined === true) !== task.captured.declined) {
+      return skip('conflict');
+    }
     if ((task.kind === 'resolve-local' || task.kind === 'resolve-blank')
         && (pending.info.cloudState !== task.captured.cloudState
           || pending.info.cloudRaw !== task.captured.cloudRaw)) {
@@ -3892,7 +3902,8 @@ async function _afterSyncEvent() {
 //  - none: the sidebar state and an open dialog close (_updateSyncUI); a
 //    pending dropped here resumes the dirty record's upload;
 //  - another pending (a new id), or the same one turned declined, while this
-//    page's dialog is open: it is re-rendered (declined: closed). Never opened
+//    page's dialog is open: it is re-rendered (declined: closed, unless a
+//    choice of this page is in flight: its result closes it). Never opened
 //    by this: only the initiator page's task opens it (A1-7), every other page
 //    shows the badge. A choice in flight keeps its result line and focus
 //    (_openSyncConflictDialog).
@@ -3907,8 +3918,8 @@ function _followStoredPending(view, authSessionId, epoch) {
   }
   const declined = next.info.declined === true && !(prev && prev.info.declined === true);
   if (_conflictDialogOpen() && (!prev || prev.id !== next.id || declined)) {
-    if (next.info.declined === true) _closeSyncConflictDialog();
-    else _openSyncConflictDialog(_pendingInfo(next));
+    if (next.info.declined !== true) _openSyncConflictDialog(_pendingInfo(next));
+    else if (!_conflictResolving) _closeSyncConflictDialog();
   }
   _updateSyncUI();
 }
@@ -5338,7 +5349,9 @@ async function _handleConflictChoice(choice, options = {}) {
     let r;
     try {
       // The pending this dialog rendered (A1-5, review m5), not the mirror now.
-      r = await fbResolveSyncConflict(choice, { ...options, pendingId: _conflictInfo?.id ?? null });
+      r = await fbResolveSyncConflict(choice, {
+        ...options, pendingId: _conflictInfo?.id ?? null, pendingDeclined: _conflictInfo ? _conflictInfo.declined === true : null,
+      });
     } catch (e) {
       console.error('[firebase] resolve conflict failed', e);
       r = { ok: false, code: 'firestore' };
@@ -5369,6 +5382,10 @@ async function _handleConflictChoice(choice, options = {}) {
     } else if (!fbGetSyncConflict()) {
       _closeSyncConflictDialog();
       showToast(t(_syncErrorToastKey(r?.code)), 'error');
+    } else if (r?.code === 'cloud-changed' && fbGetSyncConflict().declined === true && _conflictInfo?.declined !== true) {
+      // Another page declined this very ask meanwhile: closed, as on every
+      // other page, with nothing to say (the sidebar and badge show it).
+      _closeSyncConflictDialog();
     } else if (r?.code === 'cloud-changed') {
       // The stored pending moved to another cloud version since this dialog
       // rendered (A1-5): show that one, and say why nothing happened.
