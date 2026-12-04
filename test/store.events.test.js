@@ -675,7 +675,8 @@ describe('visibility (spec §4.4 末条, T8)', () => {
     await flush();
     expect(order).toEqual(['checkAll', 'get', 'get']); // lithium_auth first (A1-8), then the records
     expect(store.snapshot().cid).toBe('c3+');
-    expect(h.eventNames()).toEqual(['data:refresh']);
+    // Stage 3b A4-1: 'shown' follows the refresh's own events.
+    expect(h.eventNames()).toEqual(['data:refresh', 'shown']);
   });
 
   it('becoming visible checks grants, then refreshes; becoming hidden does nothing', async () => {
@@ -692,6 +693,21 @@ describe('visibility (spec §4.4 末条, T8)', () => {
     await flush();
     expect(order).toEqual(['checkAll', 'get', 'get']); // lithium_auth first (A1-8), then the records
     expect(store.status().load).toBe('ok');
+    expect(h.eventNames()).toEqual(['shown']); // only on becoming visible (A4-1)
+  });
+
+  it("'shown' is dispatched even when refresh fails", async () => {
+    await loaded();
+    // A refresh that rejects: its storage read fails and the warning it logs throws as well.
+    vi.spyOn(h.cs.storage.local, 'get').mockRejectedValue(new Error('read failed'));
+    vi.spyOn(console, 'warn').mockImplementation(() => { throw new Error('warn failed'); });
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    setVisibility('visible');
+    await flush();
+
+    expect(errors).toHaveBeenCalledWith('[Lithium] Refresh on show failed:', expect.any(Error));
+    expect(h.eventNames()).toEqual(['shown']);
   });
 });
 

@@ -65,9 +65,14 @@
     }
 
     // R-T5a: checkAll() only refreshes the client's own view; no write is gated on it here.
+    // Stage 3b A4-1: then { type: 'shown' }, after the refresh's own events and in `finally`
+    // (review 2 m-f): the grants were checked, and what the page held back while hidden (queued
+    // sync tasks, a pending pull, an upload) must not wait for the next time it is shown.
     function onShown() {
       getLockClient().checkAll();
-      refresh().catch((err) => console.error('[Lithium] Refresh on show failed:', err));
+      refresh()
+        .catch((err) => console.error('[Lithium] Refresh on show failed:', err))
+        .finally(() => emitAll([{ type: 'shown' }]));
     }
 
     function onStorageChanged(changes) {
