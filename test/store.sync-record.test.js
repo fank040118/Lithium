@@ -547,11 +547,27 @@ describe('mutators merge over the read view (review 1 m3)', () => {
     expect(h.cs._data.lithium_sync).toMatchObject({ inflight: null, pending: { k: 1 } });
   });
 
+  it('a field set to undefined is kept like an omitted one; only null clears', async () => {
+    const store = await loaded({ lithium_sync: syncRecord({ inflight: [ENTRY], pending: { k: 1 } }) });
+    const { baseline } = h.cs._data.lithium_sync;
+    const r = await granted(store).updateSync((v) => ({ ...v, syncedCid: undefined, baseUid: undefined, inflight: undefined, baseline: undefined }), { sessionId: 's1' });
+    expect(r.status).toBe('ok');
+    expect(h.cs._data.lithium_sync).toMatchObject({ baseline, baseUid: 'u1', syncedCid: 'c2', inflight: [ENTRY], pending: { k: 1 } });
+    expect(globalThis.LithiumMigrate.mergeSyncView({ a: 1, b: 2 }, { a: undefined, b: null })).toEqual({ a: 1, b: null });
+  });
+
   it('a replace sync callback that omits inflight keeps it', async () => {
     const store = await loaded({ lithium_sync: syncRecord({ inflight: [ENTRY] }) });
     const r = await granted(store).replace({ items: [] }, { expectedCid: 'c3', sessionId: 's1', sync: () => ({ baseline: { kind: 'absent' } }) });
     expect(r.status).toBe('ok');
     expect(h.cs._data.lithium_sync).toMatchObject({ baseline: { kind: 'absent' }, baseUid: 'u1', inflight: [ENTRY], syncedCid: r.cid });
+  });
+
+  it('a replace sync callback that sets a field to undefined keeps it', async () => {
+    const store = await loaded({ lithium_sync: syncRecord({ inflight: [ENTRY] }) });
+    const r = await granted(store).replace({ items: [] }, { expectedCid: 'c3', sessionId: 's1', sync: (v) => ({ ...v, baseUid: undefined, inflight: undefined }) });
+    expect(r.status).toBe('ok');
+    expect(h.cs._data.lithium_sync).toMatchObject({ baseUid: 'u1', inflight: [ENTRY], syncedCid: r.cid });
   });
 
   it('a mutator result that is not an object is still refused', async () => {

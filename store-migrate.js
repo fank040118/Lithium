@@ -320,11 +320,15 @@
     return { [K.sync]: planSyncFromTransit(read, { pageId }) };
   }
 
-  // A mutator's result merged over the view it was given (review 1 m3): a field it leaves out keeps
-  // its value; clearing takes an explicit null. A result that is not a plain object is returned as
+  // A mutator's result merged over the view it was given: a field it leaves out, or sets to
+  // undefined, keeps its value (so a stray undefined never drops a trusted synced cid or baseline
+  // account); clearing takes an explicit null. A result that is not a plain object is returned as
   // is, for syncViewWrites to refuse.
   function mergeSyncView(prevView, next) {
-    return isPlainObject(next) ? { ...prevView, ...next } : next;
+    if (!isPlainObject(next)) return next;
+    const merged = { ...prevView };
+    for (const [key, value] of Object.entries(next)) if (value !== undefined) merged[key] = value;
+    return merged;
   }
 
   // The keys to `set` for `view` in one write: lithium_sync derived from `prevSync`, the value read
