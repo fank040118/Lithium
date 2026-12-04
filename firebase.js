@@ -1110,7 +1110,7 @@ function _ctxSwitching(ctx) {
   return ctx && typeof ctx.switching === 'boolean' ? ctx.switching : _needsSwitchPull();
 }
 
-// §7.1 condition ③ (S3): the stored baseline account is not the signed-in one
+// §7.1 condition ③: the stored baseline account is not the signed-in one
 // (none at all, a device that never synced, or another account), per the
 // task's latest in-lock read (_noteSwitching). Its only callers (_pullCore,
 // _writePending) run after that read, so there is no memory fallback; a read
