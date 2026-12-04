@@ -1643,9 +1643,11 @@ body {
 }
 .sync-conflict-actions { gap: var(--space-2); }
 .sync-conflict-actions button { flex: 1; }
-/* Footer row under the buttons. Same account: "Decide later" alone, centred.
-   Account switch: "Decide later" on the left, "Wrong account? Sign out" on the
-   right (Penpot 04 Dialogs). Both links are underlined, disabled or not. */
+/* Footer row under the buttons. Same account: "Decide later" alone, centred;
+   the first sign-in's import ask: "Not now" and "Decide later" centred
+   together. Account switch: "Decide later" on the left, "Wrong account? Sign
+   out" on the right (Penpot 04 Dialogs). The links are underlined, disabled
+   or not. */
 .sync-conflict-footer {
   display: flex;
   flex-wrap: wrap;
