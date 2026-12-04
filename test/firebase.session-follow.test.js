@@ -345,14 +345,16 @@ describe('the switch decision after a missed baseline account (final review I1, 
     const q = await world.openPage();
     p.hide();
     // uid-x's cloud is empty and Q's import never reaches it: the stored view names uid-x with an
-    // Absent baseline and no synced cid, which P's sync event does not adopt.
+    // Absent baseline and no synced cid, which P's sync event does not adopt. In this window Q sends
+    // the import and its first backoff retry (1 s step plus the debounce); both fail.
+    world.cloud.failNext({ op: 'PATCH', kind: 'network' });
     world.cloud.failNext({ op: 'PATCH', kind: 'network' });
 
     await S.signInThroughForm(world, q, 'x@example.com');
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     expect(stored(world).lithium_sync?.baseUid).toBe('uid-x');
     expect(world.cloud.getDoc('uid-x')).toBeFalsy();
-    expect(patches(world)).toHaveLength(1); // the one failed import: no failure is left queued
+    expect(patches(world)).toHaveLength(2); // both failures used up: none is left queued
     expect(p.run('fbGetEmail()')).toBe('x@example.com');
     expect(p.run('_baselineUid')).toBeNull(); // the missed baseline account
 

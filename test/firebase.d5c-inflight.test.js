@@ -240,6 +240,9 @@ describe('the in-flight list never blocks an upload (A3-2b items 2, N-1, N-2)', 
     });
     const a = await world.openPage();
     await world.clock.advance(S.DEBOUNCE_MS * 3);
+    // Only the edits' own uploads, one per edit: the backoff retry after a timed-out upload (tested
+    // in firebase.upload-retry.test.js) would send an extra, unhung PATCH that lands.
+    a.run('_armUploadRetry = () => {}');
     const cids = [];
     for (const name of ['N1', 'N2', 'N3', 'N4']) {
       await editTimingOut(world, a, 'l1', name, { apply: false });
