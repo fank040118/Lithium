@@ -20,7 +20,10 @@
 //    from the v1 baseline keys, the baseline uid and lithium_sync_transit (stage 3b A1-1b), so
 //    baseline seeds of either shape and assertions on lithium_sync see the real shape;
 //  - readConsistent(): the store's I4 read (stage 3b A1-3) over the globals and the stored sync
-//    view, lithium_auth and statusPatch.quarantined;
+//    view, lithium_auth and statusPatch.quarantined (quarantine: store.quarantineRecord, null);
+//  - withSyncLock(body, { signal }) (stage 3b A0-5): a pass-through with a grant that never
+//    expires (`syncGrants` lists them; a test may set `invalidated` on one); an aborted signal is
+//    'aborted', `nextSyncLockResults` are returned instead of running the body, in order;
 //  - markSynced(): records the current globals as the synced record (syncedCid = cid), what a
 //    test's "clean" starting point is; setupSignedInFirebase calls it once by default;
 //  - emit(event): delivers a store event to the subscribers (subscribe);
@@ -187,12 +190,30 @@ export function installGlobalsStore() {
       lastSyncedCid = view.syncedCid;
       return { view, authPresent, authSessionId };
     },
+    syncGrants: [],
+    nextSyncLockResults: [],
+    async withSyncLock(body, { signal } = {}) {
+      if (store.nextSyncLockResults.length > 0) return store.nextSyncLockResults.shift();
+      if (signal && signal.aborted) return { status: 'aborted' };
+      const grant = { lock: 'sync', holderId: `sync-globals-${store.syncGrants.length + 1}`, invalidated: false, released: false };
+      grant.isValid = () => !grant.invalidated && !grant.released;
+      grant.release = () => { grant.released = true; };
+      grant.whenSettled = () => Promise.resolve();
+      store.syncGrants.push(grant);
+      try {
+        return { status: 'ok', value: await body(grant) };
+      } finally {
+        grant.release();
+      }
+    },
+    quarantineRecord: null,
     async readConsistent() {
       const { view: sync, authPresent, authSessionId, authUid } = await readView();
       const data = store.snapshot();
       return {
         data,
         sync,
+        quarantine: store.quarantineRecord,
         auth: { state: authPresent ? 'signed-in' : 'signed-out', uid: authUid, sessionId: authSessionId },
         authPresent,
         authSessionId,

@@ -16,7 +16,7 @@
   function create(ctx) {
     const {
       KEYS, PAGE_ID, MAX_CLOUD_BACKUP_KEYS, recordOptions, status, deepFreeze, isPlainObject, recordProblem,
-      parseQuarantine, adoptQuarantineRead, allocBackupKeyLocked,
+      parseQuarantine, adoptQuarantineRead, allocBackupKeyLocked, cloudRelandMark, adoptCloudRelandMark,
     } = ctx;
 
     // A cloud lossy landing's quarantine record (spec §17 rows 24, 31): over a pending record
@@ -35,7 +35,9 @@
       };
     }
 
-    async function replaceLocked(grant, area, fields, { expectedCid, sync, sessionId, syntheticCloud, cloudLossy, syncGrant }) {
+    async function replaceLocked(grant, area, fields, {
+      expectedCid, sync, sessionId, syntheticCloud, cloudLossy, syncGrant, markCloudReland,
+    }) {
       const R = LithiumRecords;
       const M = LithiumMigrate;
       const read = (await area.get([KEYS.data, KEYS.quarantine, ...M.SYNC_VIEW_KEYS, KEYS.auth])) || {};
@@ -68,15 +70,23 @@
       set[KEYS.data] = record;
       const ownSync = ctx.sync.noteOwnWrite(set);
       let quarantineRecord = null;
+      let mark = null;
       if (cloudLossy) {
         // Addendum A rows 1–2: backup, quarantine record and landing in ONE set, key made here.
         const { key, ms } = await allocBackupKeyLocked(area);
         set[key] = cloudLossy.raw === undefined ? null : cloudLossy.raw;
         set[KEYS.quarantine] = cloudLossyQuarantine(parseQuarantine(read[KEYS.quarantine]), key, ms, cloudLossy.droppedCount);
         quarantineRecord = parseQuarantine(set[KEYS.quarantine]);
+      } else if (markCloudReland) {
+        // Stage 3b A2-5 (S4): the re-landing of consented cloud content marks its record.
+        mark = cloudRelandMark(read[KEYS.quarantine]);
+        if (mark) set[KEYS.quarantine] = mark;
       }
       const out = await ctx.writers.writeRecordLocked(ctx.writers.chainGrants(grant, syncGrant), area, set, record, 'landing',
-        () => (quarantineRecord ? adoptQuarantineRead(quarantineRecord) : []));
+        () => {
+          if (mark) adoptCloudRelandMark(mark);
+          return quarantineRecord ? adoptQuarantineRead(quarantineRecord) : [];
+        });
       return settleOwnSync(out, ownSync, { ...read, ...set });
     }
 
@@ -100,12 +110,14 @@
     // the cid read under the lock is `expectedCid` and the sessionId of the lithium_auth read there
     // is `sessionId` (D8, A3-1; required: the session the caller's task began in, or null).
     // `sync(prevView) -> nextView`; the store sets its syncedCid. `quarantine`: { droppedCount, raw }
-    // for a cloud lossy landing. `syncGrant`: the caller's sync lock grant (review I7), optional
-    // until 3b. Checks in the lock, each with zero writes: record, session, cid.
+    // for a cloud lossy landing. `syncGrant`: the caller's sync lock grant (review I7).
+    // `markCloudReland` (stage 3b A2-5, S4): as updateSync's, not with `quarantine`.
+    // Checks in the lock, each with zero writes: record, session, cid.
     // Resolves { status: 'ok' | 'local-changed' | 'session-changed' | 'aborted' | 'read-only'
     //   | 'lock-unavailable' | 'lock-timeout' | 'lock-lost' | 'write-failed' | 'write-unknown', reason?, cid? }.
     async function replace(fields, {
       expectedCid, sync, sessionId, syntheticCloud = false, quarantine: cloudLossy = null, syncGrant = null,
+      markCloudReland = false,
     } = {}) {
       if (!isPlainObject(fields)) throw new TypeError('LithiumStore.replace: fields must be an object');
       if (typeof sync !== 'function') throw new TypeError('LithiumStore.replace: sync must be a function');
@@ -113,6 +125,7 @@
       if (!status().canWrite) return ctx.writers.readOnlyResult();
       const out = await ctx.writers.withWriteLock({ syncGrant }, (grant, area) => replaceLocked(grant, area, fields, {
         expectedCid, sync, sessionId, syntheticCloud: syntheticCloud === true, cloudLossy, syncGrant,
+        markCloudReland: markCloudReland === true,
       }));
       const result = await ctx.writers.finishWrite(out);
       settleOwnSyncVerdict(out, result);

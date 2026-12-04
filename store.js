@@ -260,7 +260,25 @@
       consent,
       at: Number.isFinite(src.at) ? src.at : 0,
       cloudBackupKeys,
+      // Stage 3b A2-5 (S4): when the consented cloud content was re-landed or uploaded; only on a
+      // record that has it.
+      ...(Number.isFinite(src.cloudRelandAt) ? { cloudRelandAt: src.cloudRelandAt } : {}),
     });
+  }
+
+  // Stage 3b A2-5 (S4, review 3 n-5): the quarantine record a sync write marked as re-landed, or
+  // null when the stored one is not a consented cloud record without the mark (then only the sync
+  // view / record is written, no error). `raw`: the lithium_quarantine value read in the lock.
+  function cloudRelandMark(raw) {
+    const record = parseQuarantine(raw);
+    if (!record || record.origin !== 'cloud' || record.consent === null || record.cloudRelandAt !== undefined) return null;
+    return { ...record, cloudRelandAt: Date.now() };
+  }
+
+  // The mark written: this page's view of the record, without an event (nothing on display
+  // changed; the storage event that follows finds the same record and reports nothing either).
+  function adoptCloudRelandMark(next) {
+    if (!state.readOnly) adoptQuarantine(parseQuarantine(next));
   }
 
   // Backup keys are timestamped; never reuse one within this page.
@@ -403,6 +421,32 @@
 
   function acquireDataLock() {
     return getLockClient().acquire('data', { holderId: LithiumRecords.newId() });
+  }
+
+  // Stage 3b addendum A0-5: the sync lock for one sync task (spec §4.4; the restricted form of §4.3
+  // withLock: the data lock stays inside the store's write frame, D15). `body(syncGrant)` runs while
+  // the grant is held, with a fresh holderId 'sync-' + id; the grant is given back once the body
+  // ended (returned or threw) and every write issued under it has settled. `signal` aborts the
+  // wait only, never a grant already held. Resolves { status: 'ok', value } (the body's value) |
+  // { status: 'lock-timeout' | 'lock-unavailable' | 'aborted' } (the body did not run); a throwing
+  // body rethrows after the release.
+  async function withSyncLock(body, { signal } = {}) {
+    if (typeof body !== 'function') throw new TypeError('LithiumStore.withSyncLock: body must be a function');
+    let grant;
+    try {
+      grant = await getLockClient().acquire('sync', { holderId: 'sync-' + LithiumRecords.newId(), ...(signal ? { signal } : {}) });
+    } catch (err) {
+      if (!isLockError(err)) throw err;
+      if (err.code === 'lock-timeout') return { status: 'lock-timeout' };
+      if (err.code === 'aborted' && signal && signal.aborted) return { status: 'aborted' };
+      return { status: 'lock-unavailable' }; // unavailable, or a disposed client
+    }
+    try {
+      return { status: 'ok', value: await body(grant) };
+    } finally {
+      await grant.whenSettled();
+      grant.release();
+    }
   }
 
   function isLockError(err, code) {
@@ -559,6 +603,7 @@
     getLockClient, acquireDataLock, isLockError, recordOptions, lockState,
     status, emitAll, ownCids, forkedCids, deepFreeze, isPlainObject, freezeSnapshot, setRecord, adoptRecord, recordProblem, generations,
     parseQuarantine, adoptQuarantine, adoptQuarantineRead, allocBackupKeyLocked, nextBackupStamp,
+    cloudRelandMark, adoptCloudRelandMark,
     load: null, // store-load.js
     events: null, // store-events.js
     writers: null, // store-writers.js
@@ -592,6 +637,7 @@
     resetToDefaults: storeCloudWrites.resetToDefaults,
     readSyncView: storeSync.readSyncView,
     readConsistent: storeSync.readConsistent,
+    withSyncLock,
     readAuth: storeAuth.readAuth,
     updateAuth: storeAuth.updateAuth,
     isOwnCid,

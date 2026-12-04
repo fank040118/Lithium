@@ -63,7 +63,19 @@
       generation += 1;
       cached = raw;
       view = next;
+      pruneOwnKeys(raw);
       return changed || force ? [authEvent(source)] : [];
+    }
+
+    // Stage 3b A2-11 (store-s3a-store-minors item 3): own keys are never used up by their events,
+    // so those of the adopted inc below the adopted seq go (an older write's late event is then
+    // classified other-page and re-read, which accepts what is stored).
+    function pruneOwnKeys(raw) {
+      if (!isPlainObject(raw) || typeof raw.inc !== 'string' || !Number.isSafeInteger(raw.seq)) return;
+      for (const key of [...ownKeys]) {
+        const cut = key.lastIndexOf(':');
+        if (key.slice(0, cut) === raw.inc && Number(key.slice(cut + 1)) < raw.seq) ownKeys.delete(key);
+      }
     }
 
     function readAuth() {

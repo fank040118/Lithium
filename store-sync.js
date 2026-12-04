@@ -18,7 +18,7 @@
   // call time.
   function create(ctx) {
     const {
-      KEYS, PAGE_ID, getArea, status, deepFreeze, recordProblem, parseQuarantine,
+      KEYS, PAGE_ID, getArea, status, deepFreeze, recordProblem, parseQuarantine, cloudRelandMark, adoptCloudRelandMark,
     } = ctx;
 
     // ---- the page's view of lithium_sync (A1-5) --------------------------------------------------
@@ -102,10 +102,10 @@
 
     // ---- updateSync --------------------------------------------------------------------------------
 
-    async function updateSyncLocked(grant, area, mutator, sessionId, syncGrant) {
+    async function updateSyncLocked(grant, area, mutator, { sessionId, syncGrant, markCloudReland }) {
       const M = LithiumMigrate;
       const R = LithiumRecords;
-      const read = (await area.get([KEYS.data, ...M.SYNC_VIEW_KEYS, KEYS.auth])) || {};
+      const read = (await area.get([KEYS.data, ...M.SYNC_VIEW_KEYS, KEYS.auth, KEYS.quarantine])) || {};
       // Addendum A0-2 (m6): below level 3 the completion has not run on this storage; zero writes.
       if (R.migrationLevel(read) < R.MIGRATION_LEVEL) return ctx.writers.readOnlyResult();
       // Review 1 I1: a later-schema sync record is never rewritten; zero writes.
@@ -128,12 +128,16 @@
         console.warn('[Lithium] updateSync: invalid sync view, nothing written:', err);
         return { status: 'aborted', reason: 'sync-view-invalid' };
       }
+      // A2-5 (S4): the consented cloud quarantine's re-land mark, in the same set.
+      const mark = markCloudReland ? cloudRelandMark(read[KEYS.quarantine]) : null;
+      if (mark) set[KEYS.quarantine] = mark;
       const written = { ...read, ...set };
       const view = M.syncViewFromRead(written);
       const own = noteOwnWrite(set);
       const w = await ctx.writers.writeLocked(ctx.writers.chainGrants(grant, syncGrant), () => area.set(set));
       if (w === 'ok') {
         adoptRead(written);
+        if (mark) adoptCloudRelandMark(mark);
         return { status: 'ok', view };
       }
       if (w === 'uncertain') return { status: 'uncertain-sync', view, written, own };
@@ -148,13 +152,18 @@
     // Checks in the lock, each with zero writes: the migration level (below 3: read-only, A0-2), a
     // later-schema sync record (read-only, review 1 I1), the record, the session (`sessionId`,
     // required, D8, A3-1: the mutator is not called).
+    // `markCloudReland` (stage 3b A2-5, S4): when the lithium_quarantine read in the lock is a
+    // consented cloud record without cloudRelandAt, the mark is written in the same set (else the
+    // sync view alone; no error).
     // Resolves { status: 'ok' | 'session-changed' | 'aborted' | 'read-only' | 'lock-unavailable'
     //   | 'lock-timeout' | 'lock-lost' | 'write-failed' | 'write-unknown', reason?, view? }.
-    async function updateSync(mutator, { sessionId, syncGrant = null } = {}) {
+    async function updateSync(mutator, { sessionId, syncGrant = null, markCloudReland = false } = {}) {
       if (typeof mutator !== 'function') throw new TypeError('LithiumStore.updateSync: mutator must be a function');
       ctx.writers.checkSessionId('updateSync', sessionId);
       if (!status().canWrite) return ctx.writers.readOnlyResult();
-      const out = await ctx.writers.withWriteLock({ syncGrant }, (grant, area) => updateSyncLocked(grant, area, mutator, sessionId, syncGrant));
+      const out = await ctx.writers.withWriteLock({ syncGrant }, (grant, area) => updateSyncLocked(grant, area, mutator, {
+        sessionId, syncGrant, markCloudReland: markCloudReland === true,
+      }));
       if (out.status === 'uncertain-sync') {
         // Grant lost after the issue: the view is ok only if a re-read still shows it.
         let now = null;
@@ -206,7 +215,9 @@
     //   descends: data.anc holds sync.syncedCid;
     //   baselineValid: signed in as sync.baseUid with a baseline other than Unknown;
     //   sessionOk(sessionId): the lithium_auth read has that sessionId (null: none), the store
-    //   writes' session CAS (D8).
+    //   writes' session CAS (D8);
+    //   quarantine: the lithium_quarantine record as quarantine.get() shows it (null: none; stage 3b
+    //   A2-5, the re-land decision).
     async function readConsistent() {
       const R = LithiumRecords;
       const read = (await getArea().get([KEYS.data, KEYS.auth, KEYS.quarantine, ...LithiumMigrate.SYNC_VIEW_KEYS])) || {};
@@ -222,6 +233,7 @@
         auth: { state: authPresent ? 'signed-in' : 'signed-out', uid, sessionId: authSessionId },
         authPresent,
         authSessionId,
+        quarantine,
         quarantined: quarantine !== null && quarantine.consent === null,
         clean,
         descends: !!data && R.descends(data.anc, sync.syncedCid),
