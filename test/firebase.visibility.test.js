@@ -101,6 +101,15 @@ describe('visibility gates network sync (single page)', () => {
     expect(gets(b)).toBe(1);
   });
 
+  // Task 4 re-review ruling: a caller that forgets the trigger gets the pull that always GETs.
+  it('a pull called without a trigger is a startup pull: it GETs over this account\'s Known baseline', async () => {
+    const b = await bootLocked();
+    b.net.doc = firestoreDoc(b.fb, fields(LOCAL_ITEMS), SEED_UPDATE_TIME);
+    await b.fb._pullAfterSignIn();
+    await idle(b);
+    expect(gets(b)).toBe(1);
+  });
+
   it.each([
     ['follow', 'a Known', SEED_UPDATE_TIME],
     ['follow', 'an Absent', 'absent'],

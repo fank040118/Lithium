@@ -3760,11 +3760,13 @@ async function _relandTask(ctx) {
 // is queued.
 // A hidden page or one not ready to sync records the pull as pending: it runs
 // once the page is shown and ready (_maybeRunPendingPull).
-// options: { trigger = 'sign-in', force = false }
+// options: { trigger = 'startup', force = false }
 //   - trigger: 'startup' | 'sign-in' | 'follow' | 'shown' (and test labels);
-//     carried into the conflict info object.
+//     carried into the conflict info object. The default is 'startup', the
+//     pull that always GETs: a caller that forgets the trigger never skips the
+//     GET by accident (only an explicit 'sign-in' / 'follow' may).
 //   - force: explicit override for tests/tools.
-async function _pullAfterSignIn({ trigger = 'sign-in', force = false } = {}) {
+async function _pullAfterSignIn({ trigger = 'startup', force = false } = {}) {
   if (!fbIsSignedIn() || !_uid) return;
   // Not ready to sync yet (m16), or hidden (A4-4 item 1): run this pull once
   // the sync view is read and the page shown. _recordPendingPull checks at
