@@ -92,6 +92,12 @@ describe('storage.local writers (D1)', () => {
     // Guard sanity: the scenario really exercised the auth writes (sign-in, sign-out), now the
     // store's. Stage 3a Task 2 (A0-3): firebase.js writes nothing.
     expect(storeKeys).toContain('lithium_auth');
+    // Stage 3b A0-4: at level 3 the sync view lives in lithium_sync; the stage-2 transit key and the
+    // v1 baseline keys are frozen (read by a migration only, never written; §8.2).
+    expect(storeKeys).toContain('lithium_sync');
+    for (const frozen of ['lithium_sync_transit', '_fb_cloud_update_time', '_fb_cloud_sync_ts', '_fb_sync_baseline_uid']) {
+      expect(storeKeys).not.toContain(frozen);
+    }
     expect(writers.has('firebase.js')).toBe(false);
     expect(writers.has(null)).toBe(false);
     const unexpected = [...writers].filter((f) => !ALLOWED.includes(f));
