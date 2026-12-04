@@ -25,7 +25,8 @@
   const MIGRATION_LEVEL = 3;
   // The lithium_auth schema this code reads and writes; a higher one is 'unsupported' (spec 4.3).
   const AUTH_SCHEMA = 1;
-  // The lithium_sync schema this code reads and writes; any other value is an invalid sync record.
+  // The lithium_sync schema this code reads and writes; a later or non-integer one is unsupported,
+  // any other value an invalid sync record.
   const SYNC_SCHEMA = 1;
   // The most entries lithium_sync.inflight holds (addendum A3-2b, S3).
   const INFLIGHT_MAX = 3;
@@ -189,12 +190,20 @@
     return knownCids.has(next.cid) ? 'drop' : 'refresh';
   }
 
+  // A record's schema this build cannot have written and must not overwrite: a later integer, or
+  // a value that is not an integer at all (e.g. 1.5 or "2"). A missing or null schema is not a
+  // version, only a broken shell: that record is invalid and recoverable, not unsupported.
+  function isUnsupportedSchema(schema, current) {
+    if (schema === undefined || schema === null) return false;
+    return !Number.isSafeInteger(schema) || schema > current;
+  }
+
   // ---- the auth record (spec 4.2 lithium_auth row) ---------------------------------------------
 
   // A stored value whose schema this code does not know (spec 4.3: read as signed out, never
   // written). Checked before the shell, whose shape a newer schema may have changed.
   function isUnsupportedAuthRecord(raw) {
-    return isObject(raw) && Number.isSafeInteger(raw.schema) && raw.schema > AUTH_SCHEMA;
+    return isObject(raw) && isUnsupportedSchema(raw.schema, AUTH_SCHEMA);
   }
 
   // Shell check of the two shapes: signed in { schema, inc, seq, sessionId, uid, refresh, email,
@@ -308,7 +317,8 @@
 
   // Shell check of { schema, inc, seq, baseUid, baseline, syncedCid, pending, hold, inflight, writer }
   // (`writer` is diagnostics only). Any schema other than SYNC_SCHEMA is invalid: it reads as an
-  // Unknown baseline with no syncedCid (spec 4.3 同步记录非法).
+  // Unknown baseline with no syncedCid (spec 4.3 同步记录非法); an unsupported one
+  // (isUnsupportedSyncRecord) is in addition never rewritten.
   function isValidSyncRecord(raw) {
     if (!isObject(raw)) return false;
     if (raw.schema !== SYNC_SCHEMA) return false;
@@ -317,11 +327,11 @@
     return isValidSyncFields(raw);
   }
 
-  // A lithium_sync of a later schema (review 1 I1, as D11 for the data and auth records): read as the
-  // default view, never rewritten: the sync writes are read-only and updateAuth writes lithium_auth
-  // only.
+  // A lithium_sync of a schema this build does not know (isUnsupportedSchema; as D11 for the data
+  // and auth records): read as the default view, never rewritten: the sync writes are read-only and
+  // updateAuth writes lithium_auth only.
   function isUnsupportedSyncRecord(raw) {
-    return isObject(raw) && Number.isSafeInteger(raw.schema) && raw.schema > SYNC_SCHEMA;
+    return isObject(raw) && isUnsupportedSchema(raw.schema, SYNC_SCHEMA);
   }
 
   function usableSyncRecord(raw) {

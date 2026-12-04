@@ -287,6 +287,16 @@ describe('load: the auth completion (A1-2, A0-1, D20)', () => {
     expect(h.store.readAuth().unsupported).toBe(true);
   });
 
+  it.each([1.5, '1', '2'])('a non-integer auth schema %j is unsupported too: signed out, never written', async (schema) => {
+    const odd = { ...signedInRecord(), schema };
+    expect(globalThis.LithiumRecords.isUnsupportedAuthRecord(odd)).toBe(true);
+    const store = await loaded({ lithium_auth: odd, ...syncKeys() });
+    expect(store.readAuth()).toEqual({ state: 'signed-out', sessionId: null, unsupported: true });
+    expect(await store.updateAuth(ACCOUNT, { expectSessionId: null, newSession: true })).toMatchObject({ status: 'read-only' });
+    expect(h.writes()).toBe(0);
+    expect(h.cs._data.lithium_auth).toEqual(odd);
+  });
+
   it('invalid auth record reads as signed out without a write-back', async () => {
     const store = await loaded({ lithium_auth: { schema: 1, uid: 'u1' } });
     expect(store.readAuth()).toEqual({ state: 'signed-out', sessionId: null, unsupported: false });

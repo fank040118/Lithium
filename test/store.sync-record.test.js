@@ -468,8 +468,14 @@ describe('sync events and refresh (A1-5)', () => {
 });
 
 // Task 1 review 1 (I1, m1, m3, m4).
-describe('a higher-schema lithium_sync fails closed (review 1 I1)', () => {
-  const FUTURE = () => syncRecord({ schema: 2, extra: 'future' });
+// A later integer schema, or one that is not an integer at all (a value this build cannot have
+// written), is not this build's to rewrite.
+describe.each([2, 1.5, '1', '2'])('a lithium_sync of schema %j fails closed', (schema) => {
+  const FUTURE = () => syncRecord({ schema, extra: 'future' });
+
+  it('is unsupported, not merely invalid', () => {
+    expect(globalThis.LithiumRecords.isUnsupportedSyncRecord(FUTURE())).toBe(true);
+  });
 
   it('reads the default view and updateSync is read-only with zero writes', async () => {
     const store = await loaded({ lithium_sync: FUTURE() });
@@ -510,6 +516,17 @@ describe('a higher-schema lithium_sync fails closed (review 1 I1)', () => {
     expect(r.status).toBe('ok');
     expect(h.setKeys(0)).toEqual(['lithium_auth']);
     expect(h.cs._data.lithium_sync).toEqual(FUTURE());
+  });
+});
+
+describe('a lithium_sync without a schema is invalid, not unsupported', () => {
+  it.each([undefined, null, 0, -1])('schema %j: rewritten by the next sync write', async (schema) => {
+    const bad = syncRecord({ schema });
+    expect(globalThis.LithiumRecords.isUnsupportedSyncRecord(bad)).toBe(false);
+    const store = await loaded({ lithium_sync: bad });
+    expect((await store.readSyncView()).view).toEqual(DEFAULT_VIEW);
+    expect((await granted(store).updateSync((v) => ({ ...v, baseUid: 'u1' }), { sessionId: 's1' })).status).toBe('ok');
+    expect(h.cs._data.lithium_sync).toMatchObject({ schema: 1, baseUid: 'u1' });
   });
 });
 
