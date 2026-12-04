@@ -172,20 +172,24 @@
       if (prev && sameContent(prev, record)) return { status: 'unchanged', sessionId: current };
 
       const set = { [KEYS.auth]: record };
-      // D22, §4.5: in the same `set`, a sign-out flags the baseline Unknown
-      // and clears pending, hold and inflight; a sign-in to another uid (from signed out included)
-      // flags the baseline Unknown only (inflight entries keep their uid and never match another
-      // account). Both keep baseUid and syncedCid. Frozen (unsupported-schema) data, or a
-      // later-schema sync record, writes the auth record only.
+      // D22, §4.5: in the same `set`, a sign-out flags the baseline Unknown and clears pending, hold
+      // and inflight; a sign-in to another uid (from signed out included) flags the baseline Unknown
+      // and clears pending (inflight entries keep their uid and never match another account); a new
+      // session of the same uid, not signed out in between, clears pending only and keeps the
+      // baseline (plan addendum B-4, S5), and writes nothing more when there is none. All keep
+      // baseUid and syncedCid. This is the one write of pending outside the sync lock: the new
+      // session's CAS turns any later write of an older session's task into session-changed. Frozen
+      // (unsupported-schema) data, or a later-schema sync record, writes the auth record only.
       const data = read[KEYS.data];
       const dataFrozen = (R.isValidDataRecord(data) && data.schema > R.SCHEMA) || R.isUnsupportedSyncRecord(read[KEYS.sync]);
       const uidChanged = !signedOut && (!prev || prev.signedOut === true || prev.uid !== record.uid);
-      if ((signedOut || uidChanged) && !dataFrozen) {
-        const cleared = signedOut ? { pending: null, hold: null, inflight: null } : {};
-        Object.assign(set, M.syncViewWrites(
-          { ...M.syncViewFromRead(read), baseline: { kind: 'unknown' }, ...cleared }, read[KEYS.sync], { pageId: PAGE_ID },
-        ));
-      }
+      const sessionChanged = record.sessionId !== current;
+      const syncView = M.syncViewFromRead(read);
+      let nextView = null;
+      if (signedOut) nextView = { ...syncView, baseline: { kind: 'unknown' }, pending: null, hold: null, inflight: null };
+      else if (uidChanged) nextView = { ...syncView, baseline: { kind: 'unknown' }, pending: null };
+      else if (sessionChanged && syncView.pending !== null) nextView = { ...syncView, pending: null };
+      if (nextView && !dataFrozen) Object.assign(set, M.syncViewWrites(nextView, read[KEYS.sync], { pageId: PAGE_ID }));
 
       const own = noteOwnWrite(record);
       const ownSync = ctx.sync.noteOwnWrite(set);

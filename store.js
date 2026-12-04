@@ -657,6 +657,9 @@
     readSyncView: storeSync.readSyncView,
     readConsistent: storeSync.readConsistent,
     withSyncLock,
+    // This page's id, fresh for every page load: the writer of its records and the initiator of a
+    // pending it writes (plan addendum A1-2, B-5).
+    pageId: () => PAGE_ID,
     readAuth: storeAuth.readAuth,
     updateAuth: storeAuth.updateAuth,
     isOwnCid,

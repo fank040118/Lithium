@@ -11,6 +11,7 @@ import {
   storedBaselineRaw,
   storeBaseline,
   patchStoredSync,
+  storedSessionPending,
 } from './helpers/setupSignedInFirebase.js';
 import { authRecord } from './helpers/seedStoreRecords.js';
 
@@ -342,7 +343,7 @@ describe('§8 rows 6 end to end (stage 3b A3-1)', () => {
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes, gridColumns: 8 });
     await seedDirty(fb, storage, local);
     // Another page's write D5c does not take (a recorded pending).
-    patchStoredSync(storage, { baseline: { kind: 'known', raw: OTHER_TAB_TS }, pending: { stage4: true } });
+    patchStoredSync(storage, { baseline: { kind: 'known', raw: OTHER_TAB_TS }, pending: storedSessionPending(storage) });
 
     await expect(fb.syncToCloud()).resolves.toEqual({ ok: true, skipped: true, reason: 'up-to-date' });
     expect(log).toEqual(['GET']);

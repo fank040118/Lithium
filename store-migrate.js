@@ -243,14 +243,15 @@
   // baselineInvalid }`), the two v1 baseline keys and the baseline uid. lithium_migration says which
   // applies. The last four are only read, never written; stage 5 drops them with the transit key.
   const SYNC_VIEW_KEYS = Object.freeze([
-    'lithium_sync', 'lithium_migration', 'lithium_sync_transit', META.cloudUpdateTime, META.cloudSyncTs, META.baselineUid,
+    R().KEYS.sync, R().KEYS.migration, R().KEYS.transit, META.cloudUpdateTime, META.cloudSyncTs, META.baselineUid,
   ]);
 
   // SyncView = { baseline: { kind: 'unknown' } | { kind: 'absent' } | { kind: 'known', raw },
   //              baseUid: string | null, syncedCid: string | null,
   //              pending: object | null, hold: object | null,
   //              inflight: null | [{ uid, payloadHash, cidAtStart }] (at most 3) }.
-  // pending and hold stay null until stage 4 (Global Constraints).
+  // pending: null or a pending of the stage 4 shape (LithiumRecords.isValidPending; plan addendum
+  // A1-2); hold stays null throughout stage 4 (addendum A2-4).
   function defaultSyncView() {
     return { baseline: { kind: 'unknown' }, baseUid: null, syncedCid: null, pending: null, hold: null, inflight: null };
   }
@@ -259,33 +260,36 @@
     return typeof v === 'string' && v !== '' ? v : null;
   }
 
+  // The SyncView baseline of a v1 baseline judgement (`v1`: v1Baseline's { kind }): Known keeps the
+  // stored raw updateTime; anything else (a ms-only state included) is Unknown.
+  function baselineFromV1(read, v1) {
+    if (v1.kind === 'known') return { kind: 'known', raw: read[META.cloudUpdateTime] };
+    if (v1.kind === 'absent') return { kind: 'absent' };
+    return { kind: 'unknown' };
+  }
+
   // The stage-2 view of the transit record and the v1 keys. The baseline keys go through the I1
   // check (v1Baseline); a ms-only migration state, or a transit flagged baselineInvalid (spec §17
   // row 10, ruling F9), reads as Unknown.
   function transitView(read) {
-    const transit = isPlainObject(read.lithium_sync_transit) ? read.lithium_sync_transit : {};
-    const v1 = v1Baseline(read[META.cloudUpdateTime], read[META.cloudSyncTs]);
-    let baseline = { kind: 'unknown' };
-    if (transit.baselineInvalid !== true) {
-      if (v1.kind === 'known') baseline = { kind: 'known', raw: read[META.cloudUpdateTime] };
-      else if (v1.kind === 'absent') baseline = { kind: 'absent' };
-    }
+    const transit = isPlainObject(read[R().KEYS.transit]) ? read[R().KEYS.transit] : {};
+    const baseline = transit.baselineInvalid === true
+      ? { kind: 'unknown' } : baselineFromV1(read, v1Baseline(read[META.cloudUpdateTime], read[META.cloudSyncTs]));
     return { ...defaultSyncView(), baseline, baseUid: nonEmptyOrNull(read[META.baselineUid]), syncedCid: nonEmptyOrNull(transit.syncedCid) };
   }
 
   // The view of a usable lithium_sync record; a Known baseline whose raw does not parse reads as
-  // Unknown (the I1 rule, as for the v1 keys).
+  // Unknown (the I1 rule, as for the v1 keys), and a pending not of the stage 4 shape
+  // (LithiumRecords.isValidPending) reads as null while the rest of the record stays valid (plan
+  // addendum B-1).
+  // Any change to the shape of pending or hold MUST raise SYNC_SCHEMA (store-records.js): an older
+  // page then reads the record as unsupported (read-only) instead of reading the new shape as "no
+  // pending" here and uploading on (addendum B-1, review 1 m10).
   function recordView(rec) {
     const baseline = rec.baseline.kind === 'known' && parseUpdateTimeNs(rec.baseline.raw) === null
       ? { kind: 'unknown' } : rec.baseline;
-    return {
-      baseline: baseline.kind === 'known' ? { kind: 'known', raw: baseline.raw } : { kind: baseline.kind },
-      baseUid: rec.baseUid,
-      syncedCid: rec.syncedCid,
-      pending: rec.pending === null ? null : N().deepClone(rec.pending),
-      hold: rec.hold === null ? null : N().deepClone(rec.hold),
-      inflight: rec.inflight === null || rec.inflight.length === 0 ? null : rec.inflight.map(({ uid, payloadHash, cidAtStart }) => ({ uid, payloadHash, cidAtStart })),
-    };
+    const pending = R().isValidPending(rec.pending) ? rec.pending : null;
+    return R().cloneSyncFields({ ...rec, baseline, pending });
   }
 
   // The sync view of a read of SYNC_VIEW_KEYS:
@@ -331,6 +335,18 @@
     return merged;
   }
 
+  // Defence in depth for D19 on the write side (plan addendum B-3): a pending in `view` that does not
+  // belong to the writing session is written as null. `authRaw`: the lithium_auth read under the
+  // lock, whose sessionId the write's session CAS has just matched; the pending must name its uid and
+  // sessionId (signed out or unusable: no pending belongs). A malformed pending is left for
+  // syncViewWrites to refuse; a result that is not a plain object is returned as is.
+  function withOwnPending(view, authRaw) {
+    if (!isPlainObject(view) || !R().isValidPending(view.pending)) return view;
+    const auth = R().usableAuthRecord(authRaw);
+    const own = !!auth && auth.signedOut !== true && view.pending.uid === auth.uid && view.pending.sessionId === auth.sessionId;
+    return own ? view : { ...view, pending: null };
+  }
+
   // The keys to `set` for `view` in one write: lithium_sync derived from `prevSync`, the value read
   // under the data lock (inc / seq, LithiumRecords.nextSyncRecord). A view field left undefined is
   // null. Throws TypeError for a view of another shape (including a Known baseline whose raw does
@@ -351,11 +367,7 @@
   // The sync view a v1 migration writes (spec 8.2): the v1 baseline (a ms-only one,
   // spec 17 row 10, reads as Unknown), the trusted syncedCid and the stored baseline uid.
   function v1SyncView(read, v1, syncedCid) {
-    const b = v1.baseline;
-    let baseline = { kind: 'unknown' };
-    if (b.kind === 'known') baseline = { kind: 'known', raw: read[META.cloudUpdateTime] };
-    else if (b.kind === 'absent') baseline = { kind: 'absent' };
-    return { ...defaultSyncView(), baseline, baseUid: nonEmptyOrNull(read[META.baselineUid]), syncedCid };
+    return { ...defaultSyncView(), baseline: baselineFromV1(read, v1.baseline), baseUid: nonEmptyOrNull(read[META.baselineUid]), syncedCid };
   }
 
   // The baseline-uid upgrade seed: without a baseline uid and without lithium_auth, the
@@ -492,6 +504,7 @@
     syncViewFromRead,
     syncViewWrites,
     mergeSyncView,
+    withOwnPending,
     planSyncFromTransit,
     planSyncCompletion,
     LEGACY_AUTH_KEYS,

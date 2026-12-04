@@ -40,6 +40,8 @@ const syncRecord = (over = {}) => ({
   schema: 1, inc: 'si', seq: 4, baseUid: 'u1', baseline: { kind: 'known', raw: RAW }, syncedCid: 'c2',
   pending: null, hold: null, inflight: null, writer: 'p', ...over,
 });
+// A pending of the stage 4 shape of the stored session (u1, s1).
+const PENDING = Object.freeze({ id: 'p1', kind: 'conflict', uid: 'u1', sessionId: 's1', initiator: 'pg', at: 1, info: {} });
 const VIEW = Object.freeze({
   baseline: { kind: 'known', raw: RAW }, baseUid: 'u1', syncedCid: 'c2', pending: null, hold: null, inflight: null,
 });
@@ -357,7 +359,7 @@ describe('the sync view over lithium_sync (A1-1b, m5)', () => {
 
 describe('updateAuth writes lithium_sync in the same set (A0-3, A1-4)', () => {
   it('sign-out clears pending, hold and inflight in the same set and keeps baseUid and syncedCid', async () => {
-    const store = await loaded({ lithium_sync: syncRecord({ pending: {}, hold: {}, inflight: [ENTRY] }) });
+    const store = await loaded({ lithium_sync: syncRecord({ pending: PENDING, hold: {}, inflight: [ENTRY] }) });
     expect((await store.updateAuth({ signedOut: true }, { expectSessionId: 's1', newSession: true })).status).toBe('ok');
     expect(h.setSpy).toHaveBeenCalledTimes(1);
     expect(h.cs._data.lithium_sync).toEqual({
@@ -557,19 +559,19 @@ describe('a pending completion wakes on another page\'s sync write (review 1 m1)
 
 describe('mutators merge over the read view (review 1 m3)', () => {
   it('an updateSync mutator that omits inflight keeps it; an explicit null clears it', async () => {
-    const store = await loaded({ lithium_sync: syncRecord({ inflight: [ENTRY], pending: { k: 1 } }) });
+    const store = await loaded({ lithium_sync: syncRecord({ inflight: [ENTRY], pending: PENDING }) });
     expect((await granted(store).updateSync(() => ({ baseline: { kind: 'absent' } }), { sessionId: 's1' })).status).toBe('ok');
-    expect(h.cs._data.lithium_sync).toMatchObject({ baseline: { kind: 'absent' }, baseUid: 'u1', syncedCid: 'c2', inflight: [ENTRY], pending: { k: 1 } });
+    expect(h.cs._data.lithium_sync).toMatchObject({ baseline: { kind: 'absent' }, baseUid: 'u1', syncedCid: 'c2', inflight: [ENTRY], pending: PENDING });
     expect((await granted(store).updateSync(() => ({ inflight: null }), { sessionId: 's1' })).status).toBe('ok');
-    expect(h.cs._data.lithium_sync).toMatchObject({ inflight: null, pending: { k: 1 } });
+    expect(h.cs._data.lithium_sync).toMatchObject({ inflight: null, pending: PENDING });
   });
 
   it('a field set to undefined is kept like an omitted one; only null clears', async () => {
-    const store = await loaded({ lithium_sync: syncRecord({ inflight: [ENTRY], pending: { k: 1 } }) });
+    const store = await loaded({ lithium_sync: syncRecord({ inflight: [ENTRY], pending: PENDING }) });
     const { baseline } = h.cs._data.lithium_sync;
     const r = await granted(store).updateSync((v) => ({ ...v, syncedCid: undefined, baseUid: undefined, inflight: undefined, baseline: undefined }), { sessionId: 's1' });
     expect(r.status).toBe('ok');
-    expect(h.cs._data.lithium_sync).toMatchObject({ baseline, baseUid: 'u1', syncedCid: 'c2', inflight: [ENTRY], pending: { k: 1 } });
+    expect(h.cs._data.lithium_sync).toMatchObject({ baseline, baseUid: 'u1', syncedCid: 'c2', inflight: [ENTRY], pending: PENDING });
     expect(globalThis.LithiumMigrate.mergeSyncView({ a: 1, b: 2 }, { a: undefined, b: null })).toEqual({ a: 1, b: null });
   });
 

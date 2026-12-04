@@ -9,6 +9,7 @@ import {
   tokenRoute,
   preconditionOf,
   patchStoredSync,
+  storedSessionPending,
   storeBaseline,
   storedBaselineRaw,
   SEED_UPDATE_TIME,
@@ -123,7 +124,7 @@ describe('D5c on the I4 read (A3-1)', () => {
   it('D5c is judged on the I4 read and a mismatch goes to the recovery pull', async () => {
     const { fb, net, storage } = await setup();
     // Between the §8 re-read and the I4 read: another page's write the D5c conditions refuse.
-    net.onToken = () => patchStoredSync(storage, { baseline: { kind: 'known', raw: OTHER_TS }, pending: { stage4: true } });
+    net.onToken = () => patchStoredSync(storage, { baseline: { kind: 'known', raw: OTHER_TS }, pending: storedSessionPending(storage) });
     net.get = async () => jsonResponse(200, cloudDoc(fb, [canonLink('cloud')], CLOUD_V2));
 
     await fb.syncToCloud();
@@ -132,7 +133,7 @@ describe('D5c on the I4 read (A3-1)', () => {
   });
 
   const refusals = [
-    ['a pending conflict recorded in the sync record', (storage) => patchStoredSync(storage, { pending: { stage4: true } })],
+    ['a pending conflict recorded in the sync record', (storage) => patchStoredSync(storage, { pending: storedSessionPending(storage) })],
     ['a hold recorded in the sync record', (storage) => patchStoredSync(storage, { hold: { stage4: true } })],
     ['the baseline of another uid', (storage) => patchStoredSync(storage, { baseUid: 'other-uid' })],
     ['a record that does not descend from the stored synced cid', (storage) => patchStoredSync(storage, { syncedCid: 'elsewhere' })],
