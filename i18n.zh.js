@@ -75,8 +75,8 @@
         importHint: '此账号的云端还没有数据，自动同步已暂停。点「上传」选择是否导入本机的快捷方式。',
         declinedHint: '点「上传」重新选择。',
         alertBadgeAria: '同步冲突未解决，打开选择窗口',
-        alertBadgeAriaImport: '本机数据尚未同步到此账户，打开选择窗口',
-        alertBadgeAriaDeclined: '同步已暂停，本机数据未导入此账户，打开选择窗口',
+        alertBadgeAriaImport: '本机数据尚未同步到此账号，打开选择窗口',
+        alertBadgeAriaDeclined: '同步已暂停，本机数据未导入此账号，打开选择窗口',
       },
     },
 
