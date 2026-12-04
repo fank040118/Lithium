@@ -2368,6 +2368,7 @@ function _resetSession() {
   _sessionAbort = new AbortController();
   _clearFirstPullRetry();
   _clearRelandRetry();
+  _clearUploadRetry();
   _dropQueuedSyncTasks('session-changed');
   clearTimeout(_syncTimer);
   _syncTimer = null;
@@ -3426,6 +3427,7 @@ function scheduleSyncToCloud() {
     syncToCloud()
       .then((r) => {
         _lastAutoUploadErrorCode = null;
+        _clearUploadRetry();
         // A2-3: another tab held the sync lock past the wait, a manual task took
         // the turn, or the grant was lost before the PATCH: armed once more
         // while there is still something to upload.
@@ -3444,8 +3446,42 @@ function scheduleSyncToCloud() {
           showToast(t('toast.syncPayloadTooLarge'), 'error');
         }
         _lastAutoUploadErrorCode = code;
+        if (_UPLOAD_RETRY_CODES.has(code) && epoch === _authEpoch && _isDirty()
+          && _pageVisible() && !_cloudFormatTooNew) {
+          _armUploadRetry();
+        }
       });
   }, 2000);
+}
+
+// The retry of an automatic upload that failed on the network or on storage:
+// without it a single idle visible tab would show "同步失败" until the next
+// edit, tab switch or reload. On the first-pull backoff steps; one timer per
+// page (a failure while it is armed adds none), belonging to the session that
+// armed it, cleared by _resetSession and by any upload that settles. Not armed
+// for a clean record, a hidden page ('shown' uploads dirty data) or a newer
+// cloud format (the upload would only be refused).
+const _UPLOAD_RETRY_CODES = new Set(['network', 'storage-unavailable']);
+let _uploadRetryTimer = null;
+let _uploadRetryIndex = 0;
+let _uploadRetryMs = 0;
+
+function _armUploadRetry() {
+  if (_uploadRetryTimer !== null) return;
+  const ms = FB_FIRST_PULL_RETRY_MS[Math.min(_uploadRetryIndex, FB_FIRST_PULL_RETRY_MS.length - 1)];
+  _uploadRetryIndex += 1;
+  _uploadRetryMs = ms;
+  const epoch = _authEpoch;
+  _uploadRetryTimer = setTimeout(() => {
+    _uploadRetryTimer = null;
+    if (epoch === _authEpoch && _isDirty()) scheduleSyncToCloud();
+  }, ms);
+}
+
+function _clearUploadRetry() {
+  if (_uploadRetryTimer !== null) clearTimeout(_uploadRetryTimer);
+  _uploadRetryTimer = null;
+  _uploadRetryIndex = 0;
 }
 
 // The store events this layer follows (stage 2 Task 13; spec §9 stage 2,
@@ -4101,6 +4137,9 @@ function _getSyncDebugState() {
     // The running task waits for the sync lock (stage 3b A2-1; not the same as syncBusy).
     syncLockWaiting: !!(_syncCurrent && _syncCurrent.lockWait),
     relandRetryArmed: _relandRetryTimer !== null,
+    // The backoff retry of a failed automatic upload, and the step it armed.
+    uploadRetryArmed: _uploadRetryTimer !== null,
+    uploadRetryMs: _uploadRetryTimer !== null ? _uploadRetryMs : 0,
     // Stage 3b Task 4: the pull waiting for the page to be ready / shown, the
     // first pull's backoff (and the step it armed), the sync view readiness.
     pendingPull: _pendingPullAfterInit !== null,
