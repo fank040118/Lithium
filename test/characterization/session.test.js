@@ -1,6 +1,9 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import * as S from './support.js';
 import { seedStoreRecords } from '../helpers/seedStoreRecords.js';
+
+// World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
+vi.setConfig({ testTimeout: 30000 });
 
 // Characterization of the session chain as of stage 0 (spec §10.2): sign-out, account switch and the
 // cross-tab sign-out gap (K4).

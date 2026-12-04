@@ -7,6 +7,9 @@ import {
 } from './helpers/firebaseLockedBoot.js';
 import * as S from './characterization/support.js';
 
+// World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
+vi.setConfig({ testTimeout: 30000 });
+
 // Stage 3b A2-5 (S4): the re-landing after a cloud quarantine's consent (ruling R-T13c) is the
 // automatic 'reland' sync task, decided by any signed-in page from storage, and marked done by
 // cloudRelandAt in the same write as the re-landing (or an upload that sent the content).

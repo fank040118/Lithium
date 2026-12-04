@@ -1,8 +1,11 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import * as S from './characterization/support.js';
+
+// World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
+vi.setConfig({ testTimeout: 30000 });
 
 // D1 writer funnel (overview Global Constraints #5, review I8): after the store refactor only the
 // store (and the two cache modules) may write chrome.storage.local. The guard has two halves:

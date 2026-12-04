@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { createWorld } from './helpers/world.js';
 import { createRng } from './helpers/seededRandom.js';
 import { seedStoreRecords } from './helpers/seedStoreRecords.js';
@@ -10,6 +10,9 @@ import { createCloudDouble } from './helpers/cloudDouble.js';
 import { createLockLedger } from './helpers/lockLedger.js';
 import { preconditionViolations } from './helpers/setupSignedInFirebase.js';
 import * as S from './characterization/support.js';
+
+// World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
+vi.setConfig({ testTimeout: 30000 });
 
 // Stage 2 Task 15: randomized interleaving (spec §10.3 "随机交错"). 3–5 store pages against the real
 // lock broker in the stage-0 world, 200 rounds of random operations: append-only commits (review

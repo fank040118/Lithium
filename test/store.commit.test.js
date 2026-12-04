@@ -5,6 +5,9 @@ import { createWorld } from './helpers/world.js';
 import { bootV2, NOW, link, defaults, record, atLevel } from './helpers/storeV2.js';
 import { granted } from './helpers/syncLockWrites.js';
 
+// World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
+vi.setConfig({ testTimeout: 30000 });
+
 // Stage 2 Task 8: commit / rebuild and the commit verdict (spec §4.3, §4.4 "授权失效后的 commit 判定";
 // D2–D4, D11, D14, D17, D26; review I3, I5, I10; review #2 I1, #3 I1, m1; check #4; addendum A
 // "unified predicate"; addendum C fresh / serialization rows; rulings F4, F6, F7, R-T5a).

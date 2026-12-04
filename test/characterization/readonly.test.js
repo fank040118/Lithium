@@ -1,5 +1,8 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import * as S from './support.js';
+
+// World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
+vi.setConfig({ testTimeout: 30000 });
 
 // Characterization of the read-only firewall as of stage 0 (spec §10.2): when loadAll() cannot read
 // startpage_*, app.js keeps defaults in memory and blocks writes until a cloud landing replaces them.

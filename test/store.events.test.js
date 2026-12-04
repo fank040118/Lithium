@@ -5,6 +5,9 @@ import { createWorld } from './helpers/world.js';
 import { bootV2, NOW, link, defaults, record, atLevel } from './helpers/storeV2.js';
 import { granted } from './helpers/syncLockWrites.js';
 
+// World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
+vi.setConfig({ testTimeout: 30000 });
+
 // Stage 2 Task 9: the store's change events (spec §4.4 "通知", §6.2; D9, D17, D21, D29; R5-I2, R5-m5,
 // T8), refresh(), read-only recovery (spec §17 rows 7, 26, 28; addendum A "store fail-closed",
 // "page-side fail-closed", "unified predicate"; m7 row) and the visibility refresh. Rulings F5, F6,

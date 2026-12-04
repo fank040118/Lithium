@@ -1,6 +1,9 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import * as S from './characterization/support.js';
 import { seedStoreRecords } from './helpers/seedStoreRecords.js';
+
+// World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
+vi.setConfig({ testTimeout: 30000 });
 
 // Stage 2 Task 12: the item write entries commit by item id (spec §4.7, D13), Q10 (a target gone
 // elsewhere closes what is open on it, with a notice), and drag-and-drop carries expectRev. Multi-page

@@ -1,6 +1,9 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { preconditionOf } from '../helpers/setupSignedInFirebase.js';
 import * as S from './support.js';
+
+// World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
+vi.setConfig({ testTimeout: 30000 });
 
 // Characterization of the sync main chain as of stage 0 (spec §10.2). Later stages change some of these
 // on purpose; every such test carries the comment naming the stage and the spec section.

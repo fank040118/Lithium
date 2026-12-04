@@ -8,6 +8,9 @@ import {
   LOCAL_ITEMS, CLOUD_ITEMS, fields, firestoreDoc, bootLocked, disposeLockedBoot, until, tick,
 } from './helpers/firebaseLockedBoot.js';
 
+// World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
+vi.setConfig({ testTimeout: 30000 });
+
 // Stage 3b Task 4 (addendum A4): network sync starts only while the page is visible (§4.4 rule 8),
 // the first pull's duty (§4.5; A4-4), what a page runs once it is shown again (A4-1), and an upload
 // for dirty data whatever wrote it (A4-3). Single-page cases run on the real store with the

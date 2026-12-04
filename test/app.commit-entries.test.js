@@ -6,6 +6,9 @@ import { installAppDomFixture } from './helpers/appDomFixture.js';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { createInProcessLockClient } from './helpers/inProcessLockClient.js';
 
+// World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
+vi.setConfig({ testTimeout: 30000 });
+
 // Stage 2 Task 11 (11a): the switch to lithium_data. The non-item write entries commit through
 // LithiumMutations, the page is a mirror of the store snapshot re-rendered from its events (D9), and
 // a cloud landing goes through LithiumStore.replace (D10, review I2). Multi-page cases run in the

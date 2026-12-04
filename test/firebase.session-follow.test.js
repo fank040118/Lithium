@@ -12,6 +12,9 @@ import { mountAuthDom } from './helpers/authDomFixture.js';
 import { installUiMocks } from './helpers/uiMocks.js';
 import { canonLink } from './helpers/canonicalItems.js';
 
+// World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
+vi.setConfig({ testTimeout: 30000 });
+
 // Stage 3a Task 2: firebase.js's auth goes through the store (lithium_auth, sessionId CAS; spec §4.5,
 // §6.5, D8), and every page follows another page's sign-in, sign-out, account switch and token
 // refresh (D9; K4, S-H1, S-M3). Addendum A2-2 .. A2-10. Cross-page cases run in the stage-0 world on

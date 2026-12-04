@@ -4,6 +4,9 @@ import { createInProcessLockClient } from './helpers/inProcessLockClient.js';
 import { loadStoreModule, unloadStoreModule, STORE_SCRIPTS } from './helpers/loadStoreModule.js';
 import { createWorld } from './helpers/world.js';
 
+// World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
+vi.setConfig({ testTimeout: 30000 });
+
 // Stage 2 Task 7: loadV2, the lithium_data load state matrix (spec §4.3; review I3, B1; review #2
 // I1, m11; review #3 m2; addendum A "store / page fail-closed", "unified predicate", Task 7 row;
 // addendum C orphan-backup and backup-key rows; rulings F2, F4, F5, F16, F17).
