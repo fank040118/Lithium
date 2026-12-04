@@ -103,7 +103,7 @@ async function boot({ seed, baseline = SEED_UPDATE_TIME, onToken = null, lockOpt
     });
   }
   const { storage } = await setupSignedInFirebase(fb, { store: false, baseline, extraRoutes: routes });
-  assignSeed(storage._data, seed);
+  assignSeed(storage._data, seed, { keepSignedInBaseline: true });
   const lockClient = createInProcessLockClient({ setTimeout: realSetTimeout, clearTimeout: realClearTimeout, ...lockOptions });
   const store = loadStoreModule({ storage: storage.storage, lockClient });
   await store.load();

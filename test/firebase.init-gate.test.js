@@ -366,7 +366,7 @@ describe('D12: a lossy pendingInit never uploads (real store)', () => {
     const fb = loadFirebaseModule();
     const net = cloud();
     const { storage } = await setupSignedInFirebase(fb, { store: false, extraRoutes: net.routes });
-    assignSeed(storage._data, seedStoreRecords(fields([canonLink('a'), { id: 'x', type: 'mystery', name: 'Future' }]), { dirty: true }));
+    assignSeed(storage._data, seedStoreRecords(fields([canonLink('a'), { id: 'x', type: 'mystery', name: 'Future' }]), { dirty: true }), { keepSignedInBaseline: true });
     // Another page holds the data lock: the load's lossy initialization times out and waits.
     const lockClient = createInProcessLockClient({ setTimeout: realSetTimeout, clearTimeout: realClearTimeout, waitTimeout: 30 });
     await lockClient.acquire('data', { holderId: 'other-page' });
@@ -390,7 +390,7 @@ describe('ruling F7, the sync part', () => {
     // Signed in from a store that read lithium_auth (the globals double); the real store module
     // replaces it below, not loaded yet.
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: net.routes });
-    assignSeed(storage._data, seedStoreRecords(fields([canonLink('a')]), { dirty: true }));
+    assignSeed(storage._data, seedStoreRecords(fields([canonLink('a')]), { dirty: true }), { keepSignedInBaseline: true });
     const store = loadStoreModule({ storage: storage.storage, lockClient: createInProcessLockClient({ setTimeout: realSetTimeout, clearTimeout: realClearTimeout }) });
     expect(store.status().canWrite).toBe(false);
 

@@ -606,3 +606,57 @@ describe('a stored lithium_sync: null below level 3 reads as absent (review 1 m4
     expect(h.cs._data.lithium_sync).toMatchObject({ schema: 1, ...VIEW });
   });
 });
+
+// store-s3b-minors.md item 1 (stage 4 Task 0, plan addendum B-6): updateSync's uncertain-sync path,
+// a write that was issued and resolved after the sync grant was lost. The re-read decides.
+describe('updateSync settles a write issued before the sync grant was lost (uncertain-sync)', () => {
+  // The lithium_sync set lands without a storage event (fired by hand below), `meanwhile` then
+  // runs (another page's write), and the sync grant is invalidated before the set resolves.
+  async function uncertainUpdate({ meanwhile = () => {} } = {}) {
+    let syncGrant = null;
+    const store = await loaded({}, {
+      failures: {
+        set: async (obj, realSet) => {
+          if (!obj.lithium_sync || !syncGrant) return realSet(obj);
+          Object.assign(h.cs._data, JSON.parse(JSON.stringify(obj)));
+          meanwhile();
+          h.client.forceInvalidate(syncGrant.grantId);
+          return undefined;
+        },
+      },
+    });
+    const prev = h.cs._data.lithium_sync;
+    const out = await store.withSyncLock((g) => {
+      syncGrant = g;
+      return store.updateSync(() => ({ syncedCid: 'c3' }), { sessionId: 's1', syncGrant: g });
+    });
+    expect(out.status).toBe('ok');
+    return { result: out.value, prev, written: { ...prev, seq: prev.seq + 1, syncedCid: 'c3', writer: expect.any(String) } };
+  }
+
+  it('a re-read showing the written view is ok and keeps the own-write key', async () => {
+    const { result, prev, written } = await uncertainUpdate();
+    expect(result).toEqual({ status: 'ok', view: { ...VIEW, syncedCid: 'c3' } });
+    expect(h.cs._data.lithium_sync).toEqual(written);
+    h.hub.fire({ lithium_sync: { oldValue: prev, newValue: h.cs._data.lithium_sync } });
+    await flush();
+    expect(h.eventNames()).toEqual(['sync:self']);
+  });
+
+  it('a re-read showing another view is write-unknown and revokes the own-write key', async () => {
+    const other = syncRecord({ seq: 9, syncedCid: 'c9' });
+    let landed = null;
+    const { result } = await uncertainUpdate({
+      meanwhile: () => {
+        landed = h.cs._data.lithium_sync;
+        h.cs._data.lithium_sync = other;
+      },
+    });
+    expect(result).toEqual({ status: 'write-unknown' });
+    expect(h.cs._data.lithium_sync).toEqual(other);
+    // The event of the set that landed is no longer taken for this page's own.
+    h.hub.fire({ lithium_sync: { oldValue: syncRecord(), newValue: landed } });
+    await flush();
+    expect(h.eventNames()).toEqual(['sync:other-page']);
+  });
+});

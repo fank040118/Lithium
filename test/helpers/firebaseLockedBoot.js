@@ -93,7 +93,7 @@ export async function bootLocked({ seed, baseline = SEED_UPDATE_TIME, lockOption
     },
   });
   const { storage } = await setupSignedInFirebase(fb, { store: false, baseline, extraRoutes: routes });
-  assignSeed(storage._data, seed ?? seedStoreRecords(fields(LOCAL_ITEMS), { dirty: true }));
+  assignSeed(storage._data, seed ?? seedStoreRecords(fields(LOCAL_ITEMS), { dirty: true }), { keepSignedInBaseline: true });
   const lockClient = createInProcessLockClient({ setTimeout: realSetTimeout, clearTimeout: realClearTimeout, ...lockOptions });
   const acquires = [];
   const realAcquire = lockClient.acquire.bind(lockClient);

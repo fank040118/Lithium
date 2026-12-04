@@ -20,7 +20,12 @@
 //    same sessionId CAS as replace), through the store's own mapping
 //    (LithiumMigrate.syncViewFromRead / syncViewWrites): lithium_sync, read below migration level 3
 //    from the v1 baseline keys, the baseline uid and lithium_sync_transit (stage 3b A1-1b), so
-//    baseline seeds of either shape and assertions on lithium_sync see the real shape;
+//    baseline seeds of either shape and assertions on lithium_sync see the real shape. As the store,
+//    the result of updateSync's mutator and of replace's `sync` callback merges over the read view
+//    (LithiumMigrate.mergeSyncView: a field left out or undefined keeps its value, only null
+//    clears), and a pending of another session than the stored lithium_auth's is written as null
+//    (LithiumMigrate.withOwnPending; stage 4 B-3, B-6);
+//  - pageId(): a fixed id ('globals-store'), the writer of the double's sync records;
 //  - readConsistent(): the store's I4 read (stage 3b A1-3) over the globals and the stored sync
 //    view, lithium_auth and statusPatch.quarantined (quarantine: store.quarantineRecord, null);
 //  - withSyncLock(body, { signal }) (stage 3b A0-5): a pass-through with a grant that never
@@ -37,8 +42,10 @@
 // (test/app.commit-entries.test.js, test/characterization/*); test/firebase.sync-download.test.js
 // and test/firebase.cid-dirty.test.js run firebase.js against the real store.
 //
-// Known gaps against the real store (store-s3a-test-gaps.md; tests needing these use the real
-// store): no data lock and no sync grant (syncGrant is ignored, never lock-lost / lock-timeout);
+// Known gaps against the real store (store-s3a-test-gaps.md, store-s3b-minors.md; tests needing these
+// use the real store): no data lock and no sync grant (syncGrant is ignored, never lock-lost / lock-timeout);
+// markCloudReland is accepted and ignored (no quarantine record); no read-only refusal for a
+// later-schema lithium_sync in updateSync / replace (updateAuth does freeze on one);
 // no migration level check (updateSync / replace below level 3 write anyway); no recordProblem
 // check (the globals are always a usable record); no quarantine record or lossy landing (quarantine
 // is only recorded in calls.replace); no storage events (emit() delivers them by hand); readAuth()
@@ -72,6 +79,7 @@ async function readView() {
     authPresent: !!auth && auth.signedOut !== true,
     authSessionId: auth ? auth.sessionId : null,
     authUid: auth && auth.signedOut !== true ? auth.uid : null,
+    authRaw: read.lithium_auth,
     prevSync: read.lithium_sync,
   };
 }
@@ -166,8 +174,9 @@ export function installGlobalsStore() {
       const cid = cidOf(landed);
       const syncedCid = syntheticCloud ? `synthetic:${cid}` : cid;
       try {
-        const { view, prevSync } = await readView();
-        await local().set({ ...syncWrites({ ...sync(view), syncedCid }, prevSync), lithium_data: { cid, fields: landed } });
+        const { view, prevSync, authRaw } = await readView();
+        const next = M().withOwnPending({ ...M().mergeSyncView(view, sync(view)), syncedCid }, authRaw);
+        await local().set({ ...syncWrites(next, prevSync), lithium_data: { cid, fields: landed } });
       } catch {
         return { status: 'write-failed' };
       }
@@ -191,8 +200,8 @@ export function installGlobalsStore() {
       if ((await storedSessionId()) !== sessionId) return { status: 'session-changed' };
       let set;
       try {
-        const { view: prev, prevSync } = await readView();
-        set = syncWrites(mutator(prev), prevSync);
+        const { view: prev, prevSync, authRaw } = await readView();
+        set = syncWrites(M().withOwnPending(M().mergeSyncView(prev, mutator(prev)), authRaw), prevSync);
         await local().set(set);
       } catch {
         return { status: 'write-failed' };
@@ -201,6 +210,7 @@ export function installGlobalsStore() {
       lastSyncedCid = view.syncedCid;
       return { status: 'ok', view };
     },
+    pageId: () => PAGE_ID,
     async readSyncView() {
       const { view, authPresent, authSessionId } = await readView();
       lastSyncedCid = view.syncedCid;
@@ -245,9 +255,10 @@ export function installGlobalsStore() {
     // (the double has no cache: it reads the storage double's data directly). updateAuth follows the
     // store's rules that firebase.js relies on: CAS on the sessionId (session-changed, nothing
     // written), equal content apart from seq / writer is 'unchanged' (nothing written), a sign-out
-    // or a uid change flags the baseline Unknown in the same set (a sign-out also clears pending,
-    // hold and inflight; stage 3b A1-4) unless the stored lithium_data has a newer schema (frozen
-    // data: the auth record only), a sign-out then removes the legacy auth keys. `nextAuthResults`:
+    // or a uid change flags the baseline Unknown and clears pending in the same set (a sign-out also
+    // clears hold and inflight; stage 3b A1-4, stage 4 B-4), a same-uid new session clears a stored
+    // pending only, unless the stored lithium_data or lithium_sync has a newer schema (frozen: the
+    // auth record only), a sign-out then removes the legacy auth keys. `nextAuthResults`:
     // results the next calls return instead of writing, in order (a test of firebase.js's mapping
     // of every non-ok status).
     readAuth() {
@@ -267,11 +278,15 @@ export function installGlobalsStore() {
       const set = { lithium_auth: record };
       const signedOut = next.signedOut === true;
       const data = read.lithium_data;
-      const frozen = !!data && Number.isSafeInteger(data.schema) && data.schema > R().SCHEMA;
-      if ((signedOut || !prev || prev.signedOut === true || prev.uid !== record.uid) && !frozen) {
-        const cleared = signedOut ? { pending: null, hold: null, inflight: null } : {};
-        Object.assign(set, syncWrites({ ...M().syncViewFromRead(read), baseline: { kind: 'unknown' }, ...cleared }, read.lithium_sync));
-      }
+      const frozen = (!!data && Number.isSafeInteger(data.schema) && data.schema > R().SCHEMA)
+        || R().isUnsupportedSyncRecord(read.lithium_sync);
+      const uidChanged = !signedOut && (!prev || prev.signedOut === true || prev.uid !== record.uid);
+      const view = M().syncViewFromRead(read);
+      let nextView = null;
+      if (signedOut) nextView = { ...view, baseline: { kind: 'unknown' }, pending: null, hold: null, inflight: null };
+      else if (uidChanged) nextView = { ...view, baseline: { kind: 'unknown' }, pending: null };
+      else if (record.sessionId !== current && view.pending !== null) nextView = { ...view, pending: null };
+      if (nextView && !frozen) Object.assign(set, syncWrites(nextView, read.lithium_sync));
       try {
         await local().set(set);
       } catch {
