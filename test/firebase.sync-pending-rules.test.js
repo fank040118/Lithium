@@ -161,6 +161,7 @@ describe('pulls while a conflict is pending (§7.3)', () => {
         const { net, storage } = await setupConflict(fb, { baseline });
         if (clean) await markClean(fb, storage);
         const before = fb._getCloudBaseline();
+        const pendingBefore = fb.fbGetSyncConflict();
         const hook = vi.fn();
         globalThis.onSyncConflict = hook;
         globalThis.render = vi.fn();
@@ -174,10 +175,19 @@ describe('pulls while a conflict is pending (§7.3)', () => {
         expect(fb._getCloudBaseline()).toEqual(before);
         expect(storedBaselineRaw(storage)).toBe(baseline ?? SEED_UPDATE_TIME);
         expect(fb._isDirty()).toBe(!clean);
-        expect(fb.fbGetSyncConflict()).toMatchObject({
-          cloudState: 'doc', cloudRaw: nextRaw, cloudShortcutCount: 2, isAccountSwitch: false,
-        });
-        expect(hook).toHaveBeenCalledTimes(1);
+        if (nextRaw === CLOUD_V1) {
+          // The same cloud version as the stored pending (stage 4, A1-3 step 2): it is kept as it is
+          // (its id, its initiator, its counts: one updateTime is one content) and an automatic pull
+          // opens nothing. Before stage 4 the page-private pending was re-recorded from every GET.
+          expect(fb.fbGetSyncConflict()).toEqual(pendingBefore);
+          expect(hook).not.toHaveBeenCalled();
+        } else {
+          expect(fb.fbGetSyncConflict()).toMatchObject({
+            cloudState: 'doc', cloudRaw: nextRaw, cloudShortcutCount: 2, isAccountSwitch: false,
+          });
+          expect(fb.fbGetSyncConflict().id).not.toBe(pendingBefore.id);
+          expect(hook).toHaveBeenCalledTimes(1);
+        }
         expect(net.log).toEqual(['GET']);
       },
     );
@@ -658,6 +668,10 @@ describe('queue interactions (§10.1-7, §10.1-8)', () => {
     expect(fb.fbGetSyncConflict().trigger).toBe('manual-pull');
   });
 
+  // Stage 4 (A1-5): choose-cloud captures the pending its dialog showed. choose-local's recovery
+  // pull, which runs first, finds a newer cloud version and records a new pending; choose-cloud is
+  // then refused under the lock as cloud-changed and lands nothing it was not shown (before stage 4
+  // it landed that newer version: upload-precondition-followups.md §3 item 2 (b)).
   it("an upload task's recovery pull and choose-cloud never land concurrently", async () => {
     const fb = loadFirebaseModule();
     const { net } = await setupConflict(fb);
@@ -681,7 +695,13 @@ describe('queue interactions (§10.1-7, §10.1-8)', () => {
 
     gate.resolve(jsonResponse(200, cloudDoc(fb, [{ id: 'v2' }], CLOUD_V2)));
     await expect(local).resolves.toEqual({ ok: false, code: 'cloud-changed' });
-    await expect(cloud).resolves.toEqual({ ok: true });
+    await expect(cloud).resolves.toEqual({ ok: false, code: 'cloud-changed' });
+    expect(events).toEqual(['GET1', 'local-settled']);
+    expect(globalThis.items).toEqual(LOCAL_ITEMS);
+    expect(fb.fbGetSyncConflict()).toMatchObject({ cloudRaw: CLOUD_V2 });
+
+    // Chosen again on the version now shown, choose-cloud lands it.
+    await expect(fb.fbResolveSyncConflict('cloud')).resolves.toEqual({ ok: true });
     expect(events).toEqual(['GET1', 'local-settled', 'GET2']);
     expect(globalThis.items).toEqual(CLOUD_ITEMS);
     expect(fb.fbGetSyncConflict()).toBeNull();

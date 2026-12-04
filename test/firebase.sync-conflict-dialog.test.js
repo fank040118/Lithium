@@ -12,7 +12,10 @@ import { installAppDomFixture } from './helpers/appDomFixture.js';
 import { cleanupFbInitIntercepts, installFbInitEventTracking } from './helpers/fbInitIntercepts.js';
 import { authRecord } from './helpers/seedStoreRecords.js';
 
+// Stage 4: the pending's id and kind (A1-5: a choice names the pending its dialog rendered).
 const INFO = {
+  id: 'pending-1',
+  kind: 'conflict',
   isAccountSwitch: false,
   localShortcutCount: 36,
   localFolderCount: 4,
@@ -450,7 +453,7 @@ describe('_handleConflictChoice', () => {
   it('local success closes and toasts uploaded', async () => {
     const { fb, showToast, updateSpy } = arrange({ ok: true });
     await fb._handleConflictChoice('local');
-    expect(globalThis.fbResolveSyncConflict).toHaveBeenCalledWith('local', {});
+    expect(globalThis.fbResolveSyncConflict).toHaveBeenCalledWith('local', { pendingId: 'pending-1' });
     expect(hidden()).toBe(true);
     expect(showToast).toHaveBeenCalledWith('toast.syncUploaded', 'default');
     expect(updateSpy).toHaveBeenCalled();
@@ -656,11 +659,12 @@ describe('conflict dialog button wiring (real fbInit)', () => {
     globalThis.fbResolveSyncConflict = vi.fn(async () => ({ ok: false, code: 'no-conflict' }));
     $('sync-conflict-use-local').click();
     await Promise.resolve();
-    expect(globalThis.fbResolveSyncConflict).toHaveBeenLastCalledWith('local', {});
+    // No dialog rendered yet: no pending id to name (the resolver then takes the mirror's).
+    expect(globalThis.fbResolveSyncConflict).toHaveBeenLastCalledWith('local', { pendingId: null });
     await vi.waitFor(() => expect($('sync-conflict-overlay').classList.contains('hidden')).toBe(true));
     fb._openSyncConflictDialog({ ...INFO });
     $('sync-conflict-use-cloud').click();
-    expect(globalThis.fbResolveSyncConflict).toHaveBeenLastCalledWith('cloud', {});
+    expect(globalThis.fbResolveSyncConflict).toHaveBeenLastCalledWith('cloud', { pendingId: 'pending-1' });
   });
 
   // Addendum B 0.9 (R3-5, R4-3): what a button sends is fixed by the variant the dialog rendered.
@@ -676,18 +680,18 @@ describe('conflict dialog button wiring (real fbInit)', () => {
     globalThis.items = localItems(1, 0); // edited after the render
     $('sync-conflict-use-local').click();
     await vi.waitFor(() => expect(globalThis.fbResolveSyncConflict).toHaveBeenCalledTimes(1));
-    expect(globalThis.fbResolveSyncConflict).toHaveBeenLastCalledWith('local', { keepLocalCid: shown });
+    expect(globalThis.fbResolveSyncConflict).toHaveBeenLastCalledWith('local', { keepLocalCid: shown, pendingId: 'pending-1' });
     await vi.waitFor(() => expect($('sync-conflict-use-cloud').disabled).toBe(false));
     $('sync-conflict-use-cloud').click();
     await vi.waitFor(() => expect(globalThis.fbResolveSyncConflict).toHaveBeenCalledTimes(2));
-    expect(globalThis.fbResolveSyncConflict).toHaveBeenLastCalledWith('blank', {});
+    expect(globalThis.fbResolveSyncConflict).toHaveBeenLastCalledWith('blank', { pendingId: 'pending-1' });
 
     globalThis.fbGetSyncConflict = vi.fn(() => ({ ...INFO }));
     fb._openSyncConflictDialog({ ...INFO });
     await vi.waitFor(() => expect($('sync-conflict-use-local').disabled).toBe(false));
     $('sync-conflict-use-local').click();
     await vi.waitFor(() => expect(globalThis.fbResolveSyncConflict).toHaveBeenCalledTimes(3));
-    expect(globalThis.fbResolveSyncConflict).toHaveBeenLastCalledWith('local', {});
+    expect(globalThis.fbResolveSyncConflict).toHaveBeenLastCalledWith('local', { pendingId: 'pending-1' });
   });
 
   it('sign-out link calls fbSignOut once', async () => {

@@ -248,14 +248,19 @@ describe('following another page (D9)', () => {
     const a = await world.openPage();
     const b = await world.openPage();
     await world.clock.advance(S.DEBOUNCE_MS * 3);
+    // Stage 4 (A1-7): one stored pending, both pages mirror it, only the page whose task wrote it
+    // opened the dialog (before stage 4 each page held and showed its own).
     expect(b.run('fbGetSyncConflict()')).not.toBeNull();
-    expect(dialogOpen(b)).toBe(true);
+    expect(a.run('fbGetSyncConflict()')).toEqual(b.run('fbGetSyncConflict()'));
+    expect([a, b].filter(dialogOpen)).toHaveLength(1);
 
     await logout(world, a);
 
-    expect(b.run('fbGetSyncConflict()')).toBeNull();
-    expect(dialogOpen(b)).toBe(false);
-    expect(b.run('fbIsSignedIn()')).toBe(false);
+    for (const p of [a, b]) {
+      expect(p.run('fbGetSyncConflict()')).toBeNull();
+      expect(dialogOpen(p)).toBe(false);
+      expect(p.run('fbIsSignedIn()')).toBe(false);
+    }
   });
 
   // A1-6, A1-8: frozen (unsupported-schema) data still signs out, and the other page follows.
@@ -474,15 +479,17 @@ describe('a followed sign-in settles the follower (final fix 2, world)', () => {
     const p = await world.openPage();
     const q = await world.openPage();
     expect(p.run('_baselineUid')).toBe('uid-x');
-    // P's memory missed the stored baseline account (as in I1), and the view read its follow of a
-    // sign-in starts fails.
+    // P's memory missed the stored baseline account (as in I1), and its view reads fail from the
+    // follow of a sign-in on until released below. (Stage 4: Q's sign-in writes its pending into
+    // the sync record, and that sync event makes P read again at once; a failure limited to the
+    // follow's own read would no longer keep P not ready.)
     p.run(`_baselineUid = null;
       globalThis.__failRead = false;
       _readSyncViewResult = ((real) => () => (__failRead
         ? Promise.resolve({ ok: false, err: new Error('read failed') }) : real()))(_readSyncViewResult);
       _followAuth = ((real) => (...args) => {
         __failRead = true;
-        try { return real(...args); } finally { __failRead = false; }
+        return real(...args);
       })(_followAuth);`);
 
     await S.signInThroughForm(world, q, 'y@example.com');
@@ -490,6 +497,7 @@ describe('a followed sign-in settles the follower (final fix 2, world)', () => {
     expect(p.run('fbGetEmail()')).toBe('y@example.com');
     expect(p.run('_syncViewReady')).toBe(false);
     expect(status(p)).toBe(syncing(p));
+    p.run('__failRead = false');
     await world.clock.advance(S.DEBOUNCE_MS * 5); // the retry read (2 s) succeeds
 
     expect(p.run('_syncViewReady')).toBe(true);
@@ -576,6 +584,7 @@ describe('the resolved-switch rule and the stored session (R4-7, world)', () => 
     await S.signInThroughForm(world, a, 'b@example.com');
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     expect(json(b, 'fbGetSyncConflict()')).toMatchObject({ isAccountSwitch: true });
+    const pendingId = json(b, 'fbGetSyncConflict()').id;
     const sessionB = b.run('_sessionId');
 
     // A new session for uid-b is stored (another sign-in); B has not followed its auth event yet.
@@ -589,8 +598,9 @@ describe('the resolved-switch rule and the stored session (R4-7, world)', () => 
     await world.clock.advance(200);
 
     expect(stored(world).lithium_sync?.baseUid).toBe('uid-b');
-    expect(json(b, 'fbGetSyncConflict()')).toMatchObject({ isAccountSwitch: true });
-    expect(dialogOpen(b)).toBe(true);
+    // Stage 4: B mirrors A's stored pending (A opened the dialog, A1-7); a view of another session
+    // (whose new session dropped that pending, B-4) leaves B's mirror as it was.
+    expect(json(b, 'fbGetSyncConflict()')).toMatchObject({ isAccountSwitch: true, id: pendingId });
     expect(b.run('_baselineUid')).toBe('uid-a');
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     expect(patches(world)).toHaveLength(0);

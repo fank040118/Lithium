@@ -152,6 +152,23 @@ describe('D5c on the I4 read (A3-1)', () => {
     expect(memRaw(fb)).not.toBe(OTHER_TS);
   });
 
+  // D19 (stage 4, plan addendum A1-5, A1-10): a pending of another uid or session does not exist
+  // for this page, so it refuses nothing; the adoption goes ahead as without one.
+  it.each([
+    ['another session', { sessionId: 'old-session' }],
+    ['another uid', { uid: 'other-uid' }],
+  ])('a pending of %s does not refuse D5c', async (_name, over) => {
+    const { fb, net, storage } = await setup();
+    net.onToken = () => patchStoredSync(storage, {
+      baseline: { kind: 'known', raw: OTHER_TS }, pending: storedSessionPending(storage, over),
+    });
+
+    await expect(fb.syncToCloud()).resolves.toMatchObject({ skipped: false });
+
+    expect(net.log).toEqual(['PATCH']);
+    expect(net.patches[0].pre).toEqual({ updateTime: OTHER_TS });
+  });
+
   it('D5c is refused while the stored record is quarantined', async () => {
     const { fb, net, storage, store } = await setup();
     let quarantined = false;
@@ -170,9 +187,12 @@ describe('D5c on the I4 read (A3-1)', () => {
 
   it('a D5c recovery spends the recoveryGet budget', async () => {
     const { fb, net, store } = await setup();
-    // Every read shows a stored view D5c refuses (another page keeps moving it, with a pending).
+    // Every read shows a stored view D5c refuses (another page keeps moving it, with a hold). Stage 4:
+    // the opaque `pending: { stage4: true }` this used reads as no pending now (D19: not of this
+    // session); a pending of this session in every read would stop the task at its dequeue guard
+    // (conflict-pending) before any D5c, so the hold (any non-null one refuses D5c) stands in.
     wrapConsistent(store, (c) => ({
-      ...c, sync: { ...c.sync, baseline: { kind: 'known', raw: OTHER_TS }, pending: { stage4: true } },
+      ...c, sync: { ...c.sync, baseline: { kind: 'known', raw: OTHER_TS }, hold: { stage4: true } },
     }));
 
     await expect(fb.syncToCloud()).resolves.toEqual({ ok: true, skipped: true, reason: 'retry-exhausted' });

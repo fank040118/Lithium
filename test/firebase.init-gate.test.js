@@ -306,7 +306,10 @@ describe('a conflict choice refused during initialization (0.5)', () => {
   // task began on a switch: no re-arm) is reached here through a pull stubbed to cloud-empty.
   it('a switch import refused during initialization is not replayed automatically', async () => {
     const { fb, net, store, storage } = await bootConflict();
-    patchStoredSync(storage, { baseUid: 'account-a' });
+    // The conflict becomes a switch one: another baseline account, and the stored pending dropped
+    // (stage 4: a pull on the same cloud version keeps a stored pending as it is, A1-3 step 2; in a
+    // real switch the new session starts without one, B-4).
+    patchStoredSync(storage, { baseUid: 'account-a', pending: null });
     await fb._loadCloudBaseline();
     await fb._runPullTask({ mode: 'forced' });
     expect(fb.fbGetSyncConflict()).toMatchObject({ isAccountSwitch: true, cloudState: 'doc' });

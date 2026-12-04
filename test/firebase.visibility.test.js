@@ -690,7 +690,12 @@ describe('visibility across pages (world)', () => {
     }
   });
 
-  it('a hidden follower pulls when it becomes visible and shows the switch dialog instead of switch-pending', async () => {
+  // Stage 4 (A1-6, A1-7): the switch pending A's sign-in recorded is stored, so hidden B mirrors it
+  // at once (no pull of its own needed to know it, and never switch-pending); the dialog is A's,
+  // the initiator's. Once visible, B's follow pull reads the same cloud version and keeps that
+  // pending (same id, no write) and opens nothing. Before stage 4 B had no pending until its own
+  // pull on becoming visible, which recorded and showed its own switch dialog.
+  it('a hidden follower mirrors the stored switch pending; becoming visible it pulls and keeps it', async () => {
     const accounts = { 'y@example.com': { password: 'pw', uid: 'uid-y' } };
     const world = S.newWorld({ accounts });
     // This device's data belongs to uid-x (signed out since); uid-y's cloud is empty.
@@ -702,14 +707,20 @@ describe('visibility across pages (world)', () => {
     await S.signInThroughForm(world, a, 'y@example.com');
     await world.clock.advance(S.DEBOUNCE_MS * 4);
     expect(b.run('fbIsSignedIn()')).toBe(true);
-    expect(b.run('fbGetSyncConflict()')).toBeNull(); // hidden: no pull yet
+    const shown = json(a, 'fbGetSyncConflict()');
+    expect(shown).toMatchObject({ isAccountSwitch: true, cloudState: 'not-found', kind: 'import' });
+    expect(json(b, 'fbGetSyncConflict()')).toEqual(shown);
+    expect(dialogOpen(a)).toBe(true);
+    expect(dialogOpen(b)).toBe(false);
     const getsBefore = gets$(world).length;
+    expect(getsBefore).toBe(1); // A's only
 
     b.show();
     await world.clock.advance(S.DEBOUNCE_MS * 4);
     expect(gets$(world).length).toBe(getsBefore + 1);
-    expect(json(b, 'fbGetSyncConflict()')).toMatchObject({ isAccountSwitch: true, cloudState: 'not-found' });
-    expect(dialogOpen(b)).toBe(true);
+    expect(json(b, 'fbGetSyncConflict()')).toEqual(shown);
+    expect(world.storage.dump().lithium_sync.pending.id).toBe(shown.id);
+    expect(dialogOpen(b)).toBe(false);
     expect(patches(world)).toHaveLength(0);
   });
 

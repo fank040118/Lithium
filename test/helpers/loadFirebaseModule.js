@@ -46,6 +46,7 @@ const EXPORTED_NAMES = [
   'syncToCloud',
   'syncFromCloud',
   '_pullAfterSignIn',
+  '_adoptCloudVersion',
   '_needsSwitchPull',
   'scheduleSyncToCloud',
   'fbGetSyncConflict',
