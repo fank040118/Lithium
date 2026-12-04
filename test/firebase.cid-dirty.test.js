@@ -185,7 +185,9 @@ describe('dirtiness is cid vs syncedCid', () => {
     expect(fb._isDirty()).toBe(false);
   });
 
-  it('other-page edit does not schedule an upload in stage 2', async () => {
+  // Stage 3b A4-3: an upload is scheduled for dirty data whatever wrote it (stage 2 left another
+  // page's edit to that page, which may close before its debounce).
+  it('other-page edit that leaves the record dirty schedules an upload', async () => {
     vi.useFakeTimers();
     const { fb, storage, store } = await boot({ seed: seedStoreRecords(fields(LOCAL_ITEMS), { syncedCid: true }) });
     // Another tab's commit, as this page hears of it (the store re-read, then the event it relays).
@@ -194,7 +196,7 @@ describe('dirtiness is cid vs syncedCid', () => {
     fb._onStoreEvent({ type: 'data', source: 'other-page', cid: 'other-cid' });
 
     expect(fb._isDirty()).toBe(true);
-    expect(scheduled(fb)).toBe(false);
+    expect(scheduled(fb)).toBe(true);
   });
 
   it('edit during an in-flight PATCH stays dirty after success (cidAtStart)', async () => {

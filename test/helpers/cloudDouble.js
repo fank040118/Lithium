@@ -392,5 +392,13 @@ export function createCloudDouble({
     revokeRefreshToken(token) {
       refreshTokens.delete(token);
     },
+
+    // The user follows the verification mail: the account's email is verified from now on (later
+    // sign-ins and token refreshes carry email_verified true).
+    verifyEmail(email) {
+      const a = acct.get(email);
+      if (!a) throw new Error(`cloudDouble.verifyEmail: no account ${email}`);
+      a.emailVerified = true;
+    },
   };
 }

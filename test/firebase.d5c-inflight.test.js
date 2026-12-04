@@ -31,6 +31,12 @@ const REFRESH_DATA_ONLY = `(async () => {
   try { await LithiumStore.refresh(); } finally { _afterSyncEvent = real; }
 })()`;
 
+// Stage 3b A4-3: every page schedules an upload for dirty data, whoever wrote it, so page B would
+// upload (and recognise) page A's edit on its own. The cross-page cases below hold B back until the
+// step they test, so that the recognition happens there.
+const HOLD_SCHEDULING = 'globalThis.__realSchedule = scheduleSyncToCloud; scheduleSyncToCloud = () => {};';
+const RESUME_SCHEDULING = 'scheduleSyncToCloud = __realSchedule;';
+
 async function signedInPages(n, { items = [L1, L2] } = {}) {
   const world = S.newWorld();
   const doc = world.cloud.setDoc(S.UID, S.docFields(items));
@@ -88,9 +94,11 @@ describe('the persisted in-flight list (A3-2b): recognition across a rejection',
 
   it('a PATCH that timed out and landed is recognised after the next PATCH is rejected, on another page', async () => {
     const { world, pages: [a, b] } = await signedInPages(2);
+    b.run(HOLD_SCHEDULING);
     await editTimingOut(world, a, 'l1', 'FromA');
     expect(storedInflight(world)).toHaveLength(1);
     a.close();
+    b.run(RESUME_SCHEDULING);
     const req0 = world.cloud.requests.length;
 
     await S.runSettled(world, b, editItem('l2', { name: 'FromB' }));
@@ -105,6 +113,7 @@ describe('the persisted in-flight list (A3-2b): recognition across a rejection',
 
   it('in-flight snapshot written by page A is matched by page B\'s pull', async () => {
     const { world, pages: [a, b] } = await signedInPages(2);
+    b.run(HOLD_SCHEDULING);
     await editTimingOut(world, a, 'l1', 'FromA');
     a.close();
     const landedCid = storedRecord(world).cid;

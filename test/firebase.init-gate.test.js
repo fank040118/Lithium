@@ -138,7 +138,8 @@ describe('the pending pull (review #3 I2, check #4)', () => {
   });
 
   it('cloud-empty from the re-run pull schedules an upload', async () => {
-    const { fb, net, store } = await boot({ status: INITIALIZING });
+    // A sign-in leaves the stored baseline Unknown (stage 3b A4-4 item 3b): the re-run pull GETs.
+    const { fb, net, store } = await boot({ status: INITIALIZING, baseline: null });
     globalThis.items = [canonLink('local')]; // dirty: something to import
 
     await fb._pullAfterSignIn({ trigger: 'sign-in' });

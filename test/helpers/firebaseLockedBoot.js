@@ -69,7 +69,9 @@ export function disposeLockedBoot() {
 // Signed in as TEST_UID with a Known baseline; the real store over `seed` (default: a dirty edit of
 // LOCAL_ITEMS on a synced parent). `acquires` records every lock request ({ lock, holderId }).
 // `onToken`: runs (awaited) inside the next token refresh (the upload's token await, I4).
-export async function bootLocked({ seed, baseline = SEED_UPDATE_TIME, lockOptions = {}, onToken = null } = {}) {
+// `beforeLoad({ lockClient, storage })`: runs (awaited) before the store's load, e.g. to hold the data
+// lock so the load ends with lock-timeout (pendingInit).
+export async function bootLocked({ seed, baseline = SEED_UPDATE_TIME, lockOptions = {}, onToken = null, beforeLoad = null } = {}) {
   const fb = loadFirebaseModule();
   const ui = installUiMocks();
   vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -100,6 +102,7 @@ export async function bootLocked({ seed, baseline = SEED_UPDATE_TIME, lockOption
     return realAcquire(lock, opts);
   };
   const store = loadStoreModule({ storage: storage.storage, lockClient });
+  if (beforeLoad) await beforeLoad({ lockClient, storage });
   await store.load();
   await fb._loadAuth();
   await fb._loadCloudBaseline();

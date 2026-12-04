@@ -17,6 +17,7 @@ import {
 } from './helpers/setupSignedInFirebase.js';
 import { canonLink } from './helpers/canonicalItems.js';
 import { installGlobalsStore } from './helpers/globalsStore.js';
+import { authRecord } from './helpers/seedStoreRecords.js';
 
 // Spec §3.1 / §4 / §9: the cloud baseline is the raw updateTime string
 // (Known / Absent / Unknown), persisted in one storage write (stage 3b: lithium_sync; the v1 raw and
@@ -435,14 +436,16 @@ describe('fbInit', () => {
     cleanupFbInitIntercepts();
   });
 
+  // Stage 3b A4-5 O1: the time of this account's baseline only (signed in as its baseline account).
   it('seeds the displayed sync time from a persisted Known baseline', async () => {
     installUiMocks();
     const fb = loadFirebaseModule();
     mountAuthDom();
     installFbInitEventTracking();
-    globalThis.chrome = createMockChromeStorage({ [RAW_KEY]: CLOUD_TS, [MS_KEY]: CLOUD_MS });
+    globalThis.chrome = createMockChromeStorage({
+      [RAW_KEY]: CLOUD_TS, [MS_KEY]: CLOUD_MS, _fb_sync_baseline_uid: 'test-uid', lithium_auth: authRecord(),
+    });
     installGlobalsStore();
-    globalThis._loadAuth = vi.fn(async () => {});
     globalThis._updateSyncUI = vi.fn();
     globalThis._bindSyncActionButtons = vi.fn();
     globalThis.fbIsSignedIn = vi.fn(() => false);

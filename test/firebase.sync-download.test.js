@@ -551,7 +551,8 @@ describe('_pullAfterSignIn', () => {
       globalThis.items = leftoverItems;
       await markSynced(fb);
 
-      await fb._pullAfterSignIn();
+      // A startup pull (a sign-in would have left the baseline Unknown, stage 3b A4-4 item 3b).
+      await fb._pullAfterSignIn({ trigger: 'startup' });
 
       expect(storedBaseUid(storage)).toBe(TEST_UID);
       expect(globalThis.items).toBe(leftoverItems);
@@ -565,7 +566,9 @@ describe('_pullAfterSignIn', () => {
     vi.useFakeTimers();
     try {
       const fb = loadFirebaseModule();
+      // The Unknown baseline a sign-in writes (stage 3b A4-4 item 3b): the pull GETs.
       await setupSignedInFirebase(fb, {
+        baseline: null,
         extraRoutes: [firestoreGetRoute(async () => jsonResponse(404, {}))],
       });
       globalThis.items = [{ id: 'local' }];
@@ -599,7 +602,9 @@ describe('_pullAfterSignIn', () => {
       await fb._pullAfterSignIn({ force: true });        // 切换后的强制拉取，GET 抛网络错误
 
       // fail-safe：拉取失败不代表“云端无数据”，不得把本地脏数据 PATCH 到新账号文档
-      expect(vi.getTimerCount()).toBe(0);
+      // (stage 3b A4-4 item 4: the only timer is the pull's own backoff retry)
+      expect(fb._getSyncDebugState().firstPullRetryArmed).toBe(true);
+      expect(vi.getTimerCount()).toBe(1);
       await vi.advanceTimersByTimeAsync(2000);
       expect(patchCalls).toBe(0);
     } finally {
@@ -641,13 +646,15 @@ describe('_pullAfterSignIn', () => {
       await fb._pullAfterSignIn();            // 基线≠uid → 内部强制拉取，GET 抛错
 
       // fail-safe：拉取失败不代表“云端无数据”，不得把本地脏数据 PATCH 到新账号文档
-      expect(vi.getTimerCount()).toBe(0);
+      // (stage 3b A4-4 item 4: the only timer is the pull's own backoff retry)
+      expect(fb._getSyncDebugState().firstPullRetryArmed).toBe(true);
+      expect(vi.getTimerCount()).toBe(1);
 
       // 拉取失败后的本地编辑：自动上传必须因切号未解决而跳过
       fb.scheduleSyncToCloud();
       await vi.advanceTimersByTimeAsync(2000);
       expect(patchCalls).toBe(0);
-      expect(vi.getTimerCount()).toBe(0);
+      expect(vi.getTimerCount()).toBe(1); // the retry, re-armed by its own failed GET
 
       // 网络恢复后再次拉取：本地脏 + 云端不同 → 冲突未决，不得落地也不得 PATCH
       getFails = false;

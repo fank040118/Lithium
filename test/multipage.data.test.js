@@ -209,11 +209,14 @@ describe('A3: a write landing later than Q after the lease ran out (spec §10.3,
 
     // B's upload (scheduled by its own commit) runs after the fork: it is compared with the cloud
     // (GET) instead of PATCHed, and the differing content goes to the user as a conflict (D7, D29).
+    // Stage 3b A4-3: C schedules an upload of the dirty record too; its own fork event makes it
+    // compare first as well (pending conflicts are per page in 3b, S6). Nothing is PATCHed.
     const cloudBefore = world.cloud.getDoc(S.UID);
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     const ops = world.cloud.requests.slice(requestsAtFork).map((r) => r.op);
-    expect(ops).toEqual(['GET']);
+    expect(ops).toEqual(['GET', 'GET']);
     expect(json(b, 'fbGetSyncConflict()')).toMatchObject({ trigger: 'upload-compare' });
+    expect(json(c, 'fbGetSyncConflict()')).toMatchObject({ trigger: 'upload-compare' });
     expect(world.cloud.getDoc(S.UID)).toEqual(cloudBefore);
 
     // A wakes up: its write did land (its cid is the current record), so its verdict is ok.

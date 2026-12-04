@@ -242,11 +242,12 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
   const tr = (page, key) => page.run(`t(${JSON.stringify(key)})`);
   const edit = (world, page) => S.runSettled(world, page, 'setMainGridColumns(10, true)');
   // A signed-in page whose local data belongs to uid-a, as the new account `uid` (S.UID, its refresh
-  // token seeded) with the startup pull failed: the switch is still to be judged.
+  // token seeded) with the startup pull failed: the switch is still to be judged. A server error,
+  // which the first-pull backoff does not retry (stage 3b A4-4 item 4; a network failure is).
   async function signedInOnUidA(kind) {
     const world = S.newWorld();
     world.storage.seed({ ...onUidA[kind](), ...S.authKeys() });
-    world.cloud.failNext({ op: 'GET' });
+    world.cloud.failNext({ op: 'GET', kind: 'http', status: 500 });
     const page = await world.openPage();
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     expect(conflictOf(page)).toBeNull();

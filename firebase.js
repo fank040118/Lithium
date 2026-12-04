@@ -259,6 +259,10 @@ function _guardUnloadDuringSignOut(event) {
 function _clearAuth({ expectSessionId = _sessionId, reason = 'user' } = {}) {
   if (_signOutPending) return _signOutPending;
   _resetSession();
+  // A4-6 (13b m1): a signed-out page has no sync view read to retry; the next
+  // sign-in reads it again (_adoptSignIn, _afterFollowedSignIn), and a restored
+  // sign-out does so below.
+  _clearSyncViewRetry();
   _idToken = null;
   _tokenExpiry = 0;
   _refreshToken = null;
@@ -286,7 +290,10 @@ function _clearAuth({ expectSessionId = _sessionId, reason = 'user' } = {}) {
     _followAuth(_authStore()?.readAuth());
     _updateSyncUI();
     // Only edits of the restored session (never another page's new one).
-    if (restored && fbIsSignedIn() && _sessionId === expectSessionId && _isDirty()) scheduleSyncToCloud();
+    if (restored && fbIsSignedIn() && _sessionId === expectSessionId) {
+      if (!_syncViewReady) _ensureSyncViewReady();
+      if (_isDirty()) scheduleSyncToCloud();
+    }
   });
   globalThis.addEventListener?.('beforeunload', _guardUnloadDuringSignOut);
   // R-FIN5 (i), revised by A2-8: refreshed before the lock wait, as "signing out".
@@ -399,11 +406,12 @@ function _followAuth(view, { force = false } = {}) {
 // ready until a read succeeds (m16), so a failed read never leaves a pull deciding the switch
 // from this page's memory; the pull then waits as a pending pull for the retry's read. The
 // read shows the adopted baseline's time (_loadCloudBaseline).
+// A hidden page goes on to _pullAfterSignIn too (stage 3b A4-4 item 2, m9): it records the
+// pull as pending, and the page pulls once it is shown.
 async function _afterFollowedSignIn(epoch) {
   _syncViewReady = false;
   await _ensureSyncViewReady();
   if (epoch !== _authEpoch) return;
-  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
   if (!fbIsEmailVerified()) return;
   await _pullAfterSignIn({ trigger: 'follow' });
 }
@@ -826,13 +834,22 @@ function _readUnderOwnSession(r) {
 // sync or pull, and on a bounded backoff timer (_ensureSyncViewReady). Without
 // a store the page is ready with the in-memory defaults.
 // A read in flight across a session change may show the previous session's
-// baseline: it is dropped and the view read again.
+// baseline: it is dropped and the view read again, at most
+// FB_SYNC_VIEW_READ_ATTEMPTS reads in all; a read overtaken every time counts
+// as a failed read (stage 3b A4-6).
+// A sync event that arrived while the page was not ready (another page's write
+// during this read, A4-5 N1) is judged once the read succeeds.
+const FB_SYNC_VIEW_READ_ATTEMPTS = 3;
+
 async function _loadCloudBaseline() {
-  let r;
-  for (;;) {
+  let r = { ok: false, err: new Error('the session changed during every sync view read') };
+  for (let attempt = 0; attempt < FB_SYNC_VIEW_READ_ATTEMPTS; attempt += 1) {
     const epoch = _authEpoch;
-    r = await _readSyncViewResult();
-    if (epoch === _authEpoch) break;
+    const read = await _readSyncViewResult();
+    if (epoch === _authEpoch) {
+      r = read;
+      break;
+    }
   }
   if (!r.ok) {
     console.warn('[firebase] the sync view could not be read; sync waits for it:', r.err);
@@ -844,6 +861,10 @@ async function _loadCloudBaseline() {
   _syncViewReady = true;
   _clearSyncViewRetry();
   _showAdoptedSyncTime();
+  if (_syncEventWhileNotReady) {
+    _syncEventWhileNotReady = false;
+    _afterSyncEvent().catch((err) => console.error('[firebase] sync view handling failed', err));
+  }
   if (_rejudgeAfterReady) {
     _rejudgeAfterReady = false;
     if (_isDirty()) scheduleSyncToCloud();
@@ -859,8 +880,16 @@ async function _loadCloudBaseline() {
 // what is shown, and a page that followed a new session shows "syncing" until one is adopted
 // (final fix 2: a follower whose pull was skipped, deferred or found nothing to do otherwise
 // showed "syncing" until reloaded).
+// Only the signed-in account's baseline has a time to show (A4-5 O1): another account's Known
+// baseline (reachable only over frozen data) keeps what is shown.
 function _showAdoptedSyncTime() {
-  _updateSyncUI(_lastCloudTs > 0 ? _lastCloudTs : undefined);
+  const ts = _adoptedSyncTime();
+  _updateSyncUI(ts > 0 ? ts : undefined);
+}
+
+// The time of the adopted baseline when it is this account's, else 0.
+function _adoptedSyncTime() {
+  return _lastCloudTs > 0 && !!_uid && _baselineUid === _uid ? _lastCloudTs : 0;
 }
 
 // Single-flight retry of a failed sync view read (rulings R-T13f): resolves
@@ -2052,9 +2081,13 @@ function _enqueueSync(spec) {
 // Stage 3b (A2-1): each task body runs holding the background sync lock
 // (_runUnderSyncLock), so tasks of all pages of this profile are serial too;
 // the checks that need no storage run first, outside the lock.
+// A4-2 (spec §4.4 rule 8): a hidden page starts no task; the queue waits,
+// unsettled, until the page is shown ('shown' drains it). A task already
+// started goes on when the page is hidden.
 async function _drainSyncQueue() {
   if (_syncCurrent) return;
   while (_syncQueue.length > 0) {
+    if (!_pageVisible()) break;
     const task = _syncQueue.shift();
     _syncCurrent = task;
     if (task.epoch !== _authEpoch || task.sessionId !== _sessionId) {
@@ -2094,6 +2127,12 @@ async function _drainSyncQueue() {
     settle();
   }
   _syncCurrent = null;
+}
+
+// Whether network sync may start on this page (stage 3b A4-2): it is visible.
+// Without a document (firebase.js loaded alone) there is nothing to hide.
+function _pageVisible() {
+  return typeof document === 'undefined' || document.visibilityState === 'visible';
 }
 
 // The skip result of a task that does not run, in its kind's result shape:
@@ -2389,6 +2428,11 @@ async function _uploadTask(ctx, { manual }) {
   const read = await _readSyncStorage(ctx);
   if (!ctx.alive()) return { uploaded: false, reason: 'session-changed' };
   ctx.storageRead = read;
+  // The stored record is the synced one (or pristine): nothing to upload, whatever this page's
+  // snapshot shows. A snapshot never holds an edit storage lacks (commits are written first), so a
+  // dirty-looking snapshot here only lags another page's write (A4-3 schedules on its events);
+  // comparing it would GET and land the same content again.
+  if (!manual && read.ok && read.consistent.clean) return { uploaded: false, reason: 'clean' };
   const decision = _decideUploadStorage(read, _cloudBaseline);
 
   if (decision === 'baseline-pull') {
@@ -2880,12 +2924,13 @@ async function _pullCore(ctx, {
   // emptyCloudCid: the record on display when the empty cloud was seen (an upload
   // task may import exactly that one); a fork seen by then is covered too, as
   // there is nothing in the cloud to overwrite (ruling R-T13e).
+  // The display follows the adoption (A4-5 O3): "cloud empty" shows at once.
   const cloudEmpty = async (baseline, cloud) => {
     const judged = _storeSnapshot();
     const forkSeq = _forkSeq;
     _syncState = 'idle';
-    _updateSyncUI();
     if (!(await _adoptCloudVersion(ctx, baseline))) return sessionChanged();
+    _updateSyncUI();
     _clearConflictPending();
     _noteForkCompared(forkSeq);
     ctx.emptyCloudCid = judged && typeof judged.cid === 'string' ? judged.cid : null;
@@ -3344,23 +3389,28 @@ function scheduleSyncToCloud() {
 
 // The store events this layer follows (stage 2 Task 13; spec §9 stage 2,
 // review I9):
-//  - data from this page's own edit or rebuild: an upload when dirty. A
-//    landing schedules its own re-upload (_pullCore); another page's edit is
-//    that page's to upload, so it schedules nothing here in stage 2;
+//  - data, from any source (this page, another page, a refresh; stage 3b
+//    A4-3): an upload when dirty. Debounced into one, and only queued on a
+//    hidden page; another page that edits and closes before its debounce is
+//    uploaded here;
 //  - sync: another page uploaded or landed: re-read the sync view
 //    (_afterSyncEvent: the synced cid; R-DC1 direction 2 and R-DC2);
 //  - data while a conflict is pending: R-DC2 (the record may have caught up
 //    with a sync view that arrived first);
-//  - quarantine: this page's consent lifted the pause (a quarantined -> not
-//    quarantined transition, source 'self'): the upload it was holding back
-//    (_afterQuarantineLifted); other pages leave it to that page;
-//  - fork: the next upload compares first (D29).
+//  - quarantine: a consent lifted the pause: the re-landing decision and the
+//    upload it was holding back (_afterQuarantineLifted), on this page's own
+//    event and, since stage 3b (A2-5, A4-3), on another page's (that page may
+//    close first);
+//  - fork: the next upload compares first (D29);
+//  - shown: the page became visible again (A4-1): _afterShown.
 function _onStoreEvent(event) {
   const type = event && event.type;
   // m16: before the sync view is read, a data or sync event is only noted;
-  // _loadCloudBaseline judges once when it succeeds.
+  // _loadCloudBaseline judges once when it succeeds (a sync event by reading
+  // the view again, A4-5 N1).
   if (!_syncViewReady && (type === 'data' || type === 'sync')) {
     _rejudgeAfterReady = true;
+    if (type === 'sync') _syncEventWhileNotReady = true;
     _ensureSyncViewReady(); // R-T13f: a page with no status event still retries
     return;
   }
@@ -3376,27 +3426,27 @@ function _onStoreEvent(event) {
       if (event.source !== 'self') _followAuth(_authStore()?.readAuth());
       break;
     case 'data':
-      if (event.source === 'self' && (event.kind === 'edit' || event.kind === 'rebuild') && _isDirty()) {
-        scheduleSyncToCloud();
-      }
+      if (_isDirty()) scheduleSyncToCloud();
       if (_conflictPending) _afterSyncEvent().catch((err) => console.error('[firebase] sync view handling failed', err));
       break;
     case 'sync':
       _afterSyncEvent().catch((err) => console.error('[firebase] sync view handling failed', err));
       break;
     case 'quarantine': {
-      // Ruling R-T13e: only the page that wrote the consent (its own event) uploads. The store
-      // sends that event once per consent write, so it decides on its own, not as a quarantined
-      // -> lifted transition (ruling R-FIN6): an unlocked refresh may have adopted the consent
-      // first and sent its own, untagged event.
-      if (event.source === 'self' && !_storeQuarantined()) _afterQuarantineLifted();
-      // Stage 3b A2-5 (S4): another page's consent is a re-landing decision
-      // point too (that page may close before it re-lands).
-      else if (event.source !== 'self') _maybeReland();
+      // The store sends this page's own consent event once per consent write (ruling R-FIN6):
+      // an unlocked refresh may have adopted the consent first and sent its own, untagged event.
+      // Stage 3b A2-5 (S4) and A4-3: another page's consent is decided here too (that page may
+      // close before it re-lands or uploads): a cloud-origin record is re-landed, a local-origin
+      // one is dirty already and uploaded. Both pages may queue the work; the sync lock serializes
+      // it, and the second finds nothing left (the re-landing mark, a clean record).
+      if (!_storeQuarantined()) _afterQuarantineLifted();
       break;
     }
     case 'fork':
       _forkSeq += 1;
+      break;
+    case 'shown':
+      _afterShown();
       break;
     default:
       break;
@@ -3494,6 +3544,33 @@ let _storeSubscribed = false;
 // read of the sync view; a page that never ran fbInit (unit tests) is ready.
 let _syncViewReady = true;
 let _rejudgeAfterReady = false;
+let _syncEventWhileNotReady = false;
+
+// Stage 3b A4-1: the store has checked its grants and refreshed after the
+// page became visible (or left the bfcache); in that order, whatever the
+// listeners' registration order. What waited while it was hidden runs now:
+// the queued tasks, the pending pull, a first pull still owed (A4-4), the
+// re-landing decision (A2-5) and an upload of dirty data.
+function _afterShown() {
+  _drainSyncQueue();
+  _maybeRunPendingPull();
+  _maybeFirstPullOnShown();
+  _maybeReland();
+  if (_isDirty()) scheduleSyncToCloud();
+}
+
+// A visible signed-in page still without a baseline (its first pull failed in
+// a way the backoff does not retry, e.g. a rule 403) pulls when it is shown
+// (Task 4: "becoming visible with an Unknown baseline"). Not while a pull is
+// pending, queued or running, a retry is armed, or a conflict is pending (the
+// user decides that one); the pull always GETs (trigger 'shown').
+function _maybeFirstPullOnShown() {
+  if (!fbIsSignedIn() || !fbIsEmailVerified() || !_syncViewReady) return;
+  if (_cloudBaseline.kind !== 'unknown' || _conflictPending || _pendingPullAfterInit) return;
+  if (_firstPullRetryTimer !== null) return;
+  if ((_syncCurrent && _syncCurrent.kind === 'pull') || _syncQueue.some((t) => t.kind === 'pull')) return;
+  _pullAfterSignIn({ trigger: 'shown' }).catch((err) => console.error('[firebase] pull on shown failed', err));
+}
 
 function _subscribeStore() {
   const store = globalThis.LithiumStore;
@@ -3609,34 +3686,46 @@ async function _relandTask(ctx) {
 }
 
 // Shared "pull after sign-in" entry point for interactive login, email
-// verification and startup restore: pull the cloud snapshot and, only when
-// the pull reports that the cloud has no data (cloud-empty), queue an upload
-// of the local state. Every other result — a session change, a storage-check
-// skip, a conflict — queues nothing (spec §10.2).
-// The pull is forced whenever the persisted sync baseline belongs to another
-// account (see _needsSwitchPull), so the signed-in account's document always
-// wins over whatever a previous account left on this device.
+// verification, a followed sign-in, startup restore and a page shown without a
+// baseline (the first pull's duty, spec §4.5): pull the cloud snapshot and,
+// only when the pull reports that the cloud has no data (cloud-empty), queue
+// an upload of the local state. Every other result — a session change, a
+// storage-check skip, a conflict — queues nothing (spec §10.2), except a
+// skipped GET over dirty data (below).
+// Stage 3b A4-4: the task decides from its in-lock storage read
+// (_firstPullTask): an account switch per storage forces the pull, and a
+// sign-in / follow pull whose baseline another page already established in
+// this session sends no GET. Memory (_needsSwitchPull) only picks how the task
+// is queued.
+// A hidden page or one not ready to sync records the pull as pending: it runs
+// once the page is shown and ready (_maybeRunPendingPull).
 // options: { trigger = 'sign-in', force = false }
-//   - trigger: provenance label carried into the conflict info object.
+//   - trigger: 'startup' | 'sign-in' | 'follow' | 'shown' (and test labels);
+//     carried into the conflict info object.
 //   - force: explicit override for tests/tools.
 async function _pullAfterSignIn({ trigger = 'sign-in', force = false } = {}) {
   if (!fbIsSignedIn() || !_uid) return;
-  // Not ready to sync yet (m16): run this pull once the sync view is read.
-  if (!_syncViewReady) {
+  // Not ready to sync yet (m16), or hidden (A4-4 item 1): run this pull once
+  // the sync view is read and the page shown. _recordPendingPull checks at
+  // once; its consumer (_maybeRunPendingPull) holds the same gates, so this
+  // never recurses (review 1 I5).
+  if (!_syncViewReady || !_pageVisible()) {
     _recordPendingPull(trigger, force);
     return;
   }
   const forced = force || _needsSwitchPull();
   let pull;
   try {
-    pull = await _runPullTask(forced ? { mode: 'forced', trigger } : { trigger });
+    pull = await _runFirstPullTask({ trigger, force, forced });
   } catch (err) {
     // Fail-safe: a failed pull says nothing about the cloud state, so it must
     // not be treated as "no cloud data". Never queue an upload here — after an
     // account switch a dirty local state could be PATCHed into the new
-    // account's document. Keep it dirty and let the next edit or startup pull
-    // retry.
+    // account's document. Keep it dirty; a network or storage failure is
+    // retried by the backoff (A4-4 item 4), any other waits for the next
+    // trigger (an edit's upload pulls first, the page being shown, a reload).
     console.error('[firebase] initial pull failed', err);
+    if (_FIRST_PULL_RETRY_CODES.has(err && err.code)) _armFirstPullRetry(trigger, force);
     return;
   }
   // Skipped while the store initializes: redo it, with this whole function's
@@ -3646,31 +3735,86 @@ async function _pullAfterSignIn({ trigger = 'sign-in', force = false } = {}) {
     return;
   }
   // A2-3: another tab held the sync lock past the wait, or a manual task took
-  // the turn: retried by the backoff only (not _recordPendingPull, which would
-  // run it again at once, review 2 m-d).
-  if (_AUTO_RETRY_REASONS.has(pull.outcome)) {
+  // the turn, or the storage read failed: retried by the backoff only (not
+  // _recordPendingPull, which would run it again at once, review 2 m-d).
+  if (_FIRST_PULL_RETRY_OUTCOMES.has(pull.outcome)) {
     _armFirstPullRetry(trigger, force);
     return;
   }
   _clearFirstPullRetry();
   if (pull.outcome === 'cloud-empty') scheduleSyncToCloud();
+  // A skipped GET (review 3 n-4): dirty data is uploaded as after cloud-empty,
+  // or a sign-in page that closed before its debounce leaves its import to no one.
+  else if (pull.outcome === 'baseline-shared' && !_conflictPending && _isDirty()) scheduleSyncToCloud();
   // A2-5 (review 2 m-c): the first pull settled, so the baseline the
   // re-landing judgment needs is the signed-in account's now.
   _maybeReland();
 }
 
+// The pull task of _pullAfterSignIn: queued as an automatic pull, or a forced
+// one when memory says this is an account switch (`forced`; a forced pull is
+// not skipped while quarantined, as before). Its body: _firstPullTask.
+function _runFirstPullTask({ trigger, force, forced }) {
+  if (!fbIsSignedIn() || !fbIsEmailVerified()) {
+    return Promise.resolve({ applied: false, outcome: 'not-signed-in' });
+  }
+  return _enqueueSync({
+    kind: 'pull',
+    auto: !forced,
+    run: (ctx) => _firstPullTask(ctx, { trigger, force }),
+  });
+}
+
+// The first pull's body, after the dequeue guards (stage 3b A4-4 item 3):
+// memory adopts the sync view of the guard's in-lock readConsistent, and the
+// account switch is judged from it (ctx.switching), never from memory; a
+// switch forces the pull (A0-6 item 6) and never skips its GET. Item 3b: a
+// sign-in or follow pull skips the GET (outcome 'baseline-shared') when that
+// read shows this session's stored auth, no switch, this account's baseline
+// and a Known or Absent baseline. The stored invariant this rests on: a
+// sign-in from signed out or to another uid writes the baseline Unknown in
+// the same set as the new session (store-auth.js), so a valid baseline of this
+// account under this session was established by a pull or landing after this
+// sign-in (a same-account sign-in while signed in keeps it: then too it came
+// from a GET of this profile, review 4 m-4). A startup pull always GETs
+// (review 2 I-C): another device's changes reach this one only that way.
+async function _firstPullTask(ctx, { trigger, force }) {
+  const c = ctx.storageRead.consistent;
+  _adoptSyncView(c.sync, ctx.epoch);
+  const switching = ctx.switching === true;
+  if (!force && !switching && (trigger === 'sign-in' || trigger === 'follow')
+      && c.sessionOk(ctx.sessionId) && !!_uid && c.sync.baseUid === _uid
+      && (c.sync.baseline.kind === 'known' || c.sync.baseline.kind === 'absent')) {
+    _showAdoptedSyncTime();
+    return { applied: false, outcome: 'baseline-shared' };
+  }
+  const mode = force || switching ? 'forced' : 'auto';
+  _syncState = 'downloading';
+  _lastSyncError = null;
+  _updateSyncUI();
+  // R-DC1: only an automatic pull may fast-forward.
+  return _pullCore(ctx, { mode, trigger, fastForward: mode === 'auto' }).catch(_markSyncErrorAndThrow);
+}
+
 // The backoff of a pull after sign-in / startup / follow that could not run
-// (A2-3; addendum A4-4 item 4 extends it to the other retryable outcomes):
-// 1 s, 2 s, 5 s, 10 s, then every 30 s. One timer per page, belonging to the
-// session that armed it; cleared by _resetSession and by a pull that ran.
+// (A2-3; addendum A4-4 item 4): only the retryable outcomes — the sync lock
+// busy or taken (sync-busy, preempted, lock-lost), storage unavailable, a
+// network failure — on 1 s, 2 s, 5 s, 10 s, then every 30 s. A rule 403,
+// auth, quota or not-signed-in waits for the next trigger point. One timer
+// per page, belonging to the session that armed it; cleared by _resetSession
+// (so by a sign-out too) and by a pull that ran.
 const FB_FIRST_PULL_RETRY_MS = [1000, 2000, 5000, 10000, 30000];
+const _FIRST_PULL_RETRY_OUTCOMES = new Set([..._AUTO_RETRY_REASONS, 'storage-unavailable']);
+const _FIRST_PULL_RETRY_CODES = new Set(['network', 'storage-unavailable']);
 let _firstPullRetryTimer = null;
 let _firstPullRetryIndex = 0;
+let _firstPullRetryMs = 0;
 
 function _armFirstPullRetry(trigger, force) {
   if (_firstPullRetryTimer !== null) clearTimeout(_firstPullRetryTimer);
   const ms = FB_FIRST_PULL_RETRY_MS[Math.min(_firstPullRetryIndex, FB_FIRST_PULL_RETRY_MS.length - 1)];
   _firstPullRetryIndex += 1;
+  _firstPullRetryMs = ms;
   const epoch = _authEpoch;
   _firstPullRetryTimer = setTimeout(() => {
     _firstPullRetryTimer = null;
@@ -3697,13 +3841,15 @@ function _recordPendingPull(trigger, force) {
   _maybeRunPendingPull();
 }
 
-// Consumed only when the store is done initializing, not read-only and the sync
+// Consumed only when the store is done initializing, not read-only, the sync
 // view is read (check #4: an initialization that ended read-failed keeps it
-// until the store recovers). Cleared synchronously, then redone in full: the
-// forced-pull decision (_needsSwitchPull) is made again then.
+// until the store recovers) and the page is visible (stage 3b A4-4 item 1:
+// 'shown' consumes it; the gate is here, as _recordPendingPull calls this at
+// once). Cleared synchronously, then redone in full: the forced-pull decision
+// (_needsSwitchPull) is made again then.
 function _maybeRunPendingPull() {
   const pending = _pendingPullAfterInit;
-  if (!pending || !_syncViewReady) return;
+  if (!pending || !_syncViewReady || !_pageVisible()) return;
   const st = _storeStatus();
   if (st.initializing || st.readOnly || st.readOnlyReason !== null) return;
   _pendingPullAfterInit = null;
@@ -3882,6 +4028,13 @@ function _getSyncDebugState() {
     // The running task waits for the sync lock (stage 3b A2-1; not the same as syncBusy).
     syncLockWaiting: !!(_syncCurrent && _syncCurrent.lockWait),
     relandRetryArmed: _relandRetryTimer !== null,
+    // Stage 3b Task 4: the pull waiting for the page to be ready / shown, the
+    // first pull's backoff (and the step it armed), the sync view readiness.
+    pendingPull: _pendingPullAfterInit !== null,
+    firstPullRetryArmed: _firstPullRetryTimer !== null,
+    firstPullRetryMs: _firstPullRetryTimer !== null ? _firstPullRetryMs : 0,
+    syncViewReady: _syncViewReady,
+    syncViewRetryArmed: _syncViewRetryTimer !== null,
   };
 }
 
@@ -4804,12 +4957,14 @@ async function fbInit() {
   // read succeeds the page is not ready to sync (m16).
   _subscribeStore();
   _syncViewReady = false;
-  await _loadCloudBaseline();
+  // Through the single flight (A4-6, 13b m2): a retry already reading joins.
+  await _ensureSyncViewReady();
   // Seed the displayed sync time from the persisted cloud timestamp so a
   // fresh page load shows "synced at HH:MM" immediately instead of falling
   // through to the "syncing..." placeholder while nothing has actually
   // changed (syncFromCloud's no-op paths don't pass a ts to _updateSyncUI).
-  _lastSyncDisplayTs = _lastCloudTs;
+  // Only this account's baseline has a time to show (A4-5 O1).
+  _lastSyncDisplayTs = _adoptedSyncTime();
   _updateSyncUI();
 
   // Auth mode tabs (login / signup)

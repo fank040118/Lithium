@@ -565,11 +565,13 @@ describe('no self-wait: resolutions never call the public entry points', () => {
   });
 });
 
+// Each pull runs as after a sign-in, which leaves the stored baseline Unknown (stage 3b A4-4 item 3b:
+// a sign-in pull over this session's valid baseline would skip its GET).
 describe('_pullAfterSignIn decides by the pull reason (§10.2)', () => {
   it('session changed during the GET → no upload queued', async () => {
     const fb = loadFirebaseModule();
     const net = network();
-    const { storage } = await setupSignedInFirebase(fb, { extraRoutes: net.routes });
+    const { storage } = await setupSignedInFirebase(fb, { extraRoutes: net.routes, baseline: null });
     await seedDirty(fb, storage);
     const gate = deferred();
     net.get = () => gate.promise;
@@ -587,21 +589,23 @@ describe('_pullAfterSignIn decides by the pull reason (§10.2)', () => {
   it('blocked by the storage check → no upload queued', async () => {
     const fb = loadFirebaseModule();
     const net = network();
-    const { storage } = await setupSignedInFirebase(fb, { extraRoutes: net.routes });
+    const { storage } = await setupSignedInFirebase(fb, { extraRoutes: net.routes, baseline: null });
     await seedDirty(fb, storage);
     storage.storage.local.get = async () => { throw new Error('storage read failed'); };
 
     await fb._pullAfterSignIn();
     await flush();
 
-    expect(vi.getTimerCount()).toBe(0);
+    // Stage 3b A4-4 item 4: the storage failure arms the pull's backoff, and queues no upload.
+    expect(fb._getSyncDebugState()).toMatchObject({ uploadScheduled: false, firstPullRetryArmed: true });
+    expect(vi.getTimerCount()).toBe(1);
     expect(net.log).toEqual([]);
   });
 
   it('cloud empty → an upload is queued', async () => {
     const fb = loadFirebaseModule();
     const net = network();
-    const { storage } = await setupSignedInFirebase(fb, { extraRoutes: net.routes });
+    const { storage } = await setupSignedInFirebase(fb, { extraRoutes: net.routes, baseline: null });
     await seedDirty(fb, storage);
     net.get = get404;
 
@@ -616,7 +620,7 @@ describe('_pullAfterSignIn decides by the pull reason (§10.2)', () => {
   it('conflict → no upload queued', async () => {
     const fb = loadFirebaseModule();
     const net = network();
-    const { storage } = await setupSignedInFirebase(fb, { extraRoutes: net.routes });
+    const { storage } = await setupSignedInFirebase(fb, { extraRoutes: net.routes, baseline: null });
     await seedDirty(fb, storage);
     net.get = getDoc(cloudDoc(fb, CLOUD_ITEMS, CLOUD_V1));
 

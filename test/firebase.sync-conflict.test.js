@@ -1474,7 +1474,8 @@ describe('account switch end-to-end', () => {
       conflictHook.mockClear();
 
       cloudDeleted = true;
-      await fb._pullAfterSignIn({ trigger: 'sign-in' });
+      // A startup pull: a sign-in would have reset the session and its conflict (stage 3b A4-4).
+      await fb._pullAfterSignIn({ trigger: 'startup' });
 
       // Spec §7.3: a pull never resolves a pending conflict by an absent
       // cloud. The pending is marked not-found and the dialog refreshed; only
