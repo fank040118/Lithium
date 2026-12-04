@@ -465,3 +465,108 @@ describe('sync events and refresh (A1-5)', () => {
     expect(syncEvents()).toEqual([]);
   });
 });
+
+// Task 1 review 1 (I1, m1, m3, m4).
+describe('a higher-schema lithium_sync fails closed (review 1 I1)', () => {
+  const FUTURE = () => syncRecord({ schema: 2, extra: 'future' });
+
+  it('reads the default view and updateSync is read-only with zero writes', async () => {
+    const store = await loaded({ lithium_sync: FUTURE() });
+    expect((await store.readSyncView()).view).toEqual(DEFAULT_VIEW);
+    expect((await store.readConsistent()).sync).toEqual(DEFAULT_VIEW);
+    const mutator = vi.fn((v) => ({ ...v, baseUid: 'u1' }));
+    expect(await store.updateSync(mutator, { sessionId: 's1' })).toEqual({ status: 'read-only', readOnlyReason: null });
+    expect(mutator).not.toHaveBeenCalled();
+    expect(h.writes()).toBe(0);
+    expect(h.cs._data.lithium_sync).toEqual(FUTURE());
+  });
+
+  it('replace and resetToDefaults are read-only with zero writes', async () => {
+    const store = await loaded({ lithium_sync: FUTURE() });
+    const sync = vi.fn((v) => v);
+    expect(await store.replace({ items: [] }, { expectedCid: 'c3', sync, sessionId: 's1' })).toEqual({ status: 'read-only', readOnlyReason: null });
+    expect(sync).not.toHaveBeenCalled();
+    expect(await store.resetToDefaults({
+      expectedCid: 'c3', expectedView: DEFAULT_VIEW, sessionId: 's1', uid: 'u1', baseline: { kind: 'absent' },
+    })).toEqual({ status: 'read-only', readOnlyReason: null });
+    expect(h.writes()).toBe(0);
+    expect(h.cs._data.lithium_sync).toEqual(FUTURE());
+  });
+
+  it('a sign-out writes lithium_auth only', async () => {
+    const store = await loaded({ lithium_sync: FUTURE() });
+    expect((await store.updateAuth({ signedOut: true }, { expectSessionId: 's1', newSession: true })).status).toBe('ok');
+    expect(h.setKeys(0)).toEqual(['lithium_auth']);
+    expect(h.cs._data.lithium_sync).toEqual(FUTURE());
+  });
+
+  it('a sign-in to another uid writes lithium_auth only', async () => {
+    const store = await loaded({ lithium_sync: FUTURE() });
+    const r = await store.updateAuth(
+      { uid: 'u2', refresh: 'fake-refresh-2', email: 'b@example.test', emailVerified: true },
+      { expectSessionId: 's1', newSession: true },
+    );
+    expect(r.status).toBe('ok');
+    expect(h.setKeys(0)).toEqual(['lithium_auth']);
+    expect(h.cs._data.lithium_sync).toEqual(FUTURE());
+  });
+});
+
+describe('a pending completion wakes on another page\'s sync write (review 1 m1)', () => {
+  it('another page completing level 3 (lithium_sync and lithium_migration only) retries the pending init', async () => {
+    const WAIT = 100;
+    vi.useFakeTimers({ now: NOW });
+    h = bootV2({ lithium_migration: LEVEL2, lithium_data: record(), lithium_auth: auth(), ...transitKeys() }, { waitTimeout: WAIT, onChanged: 'chrome' });
+    const held = h.client.acquire('data', { holderId: 'other-page' });
+    await vi.advanceTimersByTimeAsync(0);
+    const other = await held;
+    const loading = h.store.load();
+    await vi.advanceTimersByTimeAsync(WAIT);
+    expect(await loading).toMatchObject({ load: 'initializing', pendingInit: 'complete' });
+
+    // The other page's completion: no lithium_data or lithium_auth in its set.
+    const sync = syncRecord({ inc: 'other-inc', seq: 1 });
+    h.cs._data.lithium_sync = sync;
+    h.cs._data.lithium_migration = LEVEL3;
+    other.release();
+    h.hub.fire({ lithium_sync: { oldValue: undefined, newValue: sync }, lithium_migration: { oldValue: LEVEL2, newValue: LEVEL3 } });
+    await vi.advanceTimersByTimeAsync(50); // well before the first backoff retry (1000 ms)
+
+    expect(h.store.status()).toMatchObject({ load: 'ok', pendingInit: null });
+    expect(h.cs._data.lithium_sync).toEqual(sync);
+  });
+});
+
+describe('mutators merge over the read view (review 1 m3)', () => {
+  it('an updateSync mutator that omits inflight keeps it; an explicit null clears it', async () => {
+    const store = await loaded({ lithium_sync: syncRecord({ inflight: [ENTRY], pending: { k: 1 } }) });
+    expect((await store.updateSync(() => ({ baseline: { kind: 'absent' } }), { sessionId: 's1' })).status).toBe('ok');
+    expect(h.cs._data.lithium_sync).toMatchObject({ baseline: { kind: 'absent' }, baseUid: 'u1', syncedCid: 'c2', inflight: [ENTRY], pending: { k: 1 } });
+    expect((await store.updateSync(() => ({ inflight: null }), { sessionId: 's1' })).status).toBe('ok');
+    expect(h.cs._data.lithium_sync).toMatchObject({ inflight: null, pending: { k: 1 } });
+  });
+
+  it('a replace sync callback that omits inflight keeps it', async () => {
+    const store = await loaded({ lithium_sync: syncRecord({ inflight: [ENTRY] }) });
+    const r = await store.replace({ items: [] }, { expectedCid: 'c3', sessionId: 's1', sync: () => ({ baseline: { kind: 'absent' } }) });
+    expect(r.status).toBe('ok');
+    expect(h.cs._data.lithium_sync).toMatchObject({ baseline: { kind: 'absent' }, baseUid: 'u1', inflight: [ENTRY], syncedCid: r.cid });
+  });
+
+  it('a mutator result that is not an object is still refused', async () => {
+    const store = await loaded();
+    expect(await store.updateSync(() => null, { sessionId: 's1' })).toEqual({ status: 'aborted', reason: 'sync-view-invalid' });
+    expect(h.writes()).toBe(0);
+  });
+});
+
+describe('a stored lithium_sync: null below level 3 reads as absent (review 1 m4)', () => {
+  it('the view falls back to the transit keys and the completion writes lithium_sync from them', async () => {
+    const read = { lithium_migration: LEVEL2, lithium_sync: null, ...transitKeys() };
+    expect(globalThis.LithiumMigrate.syncViewFromRead(read)).toEqual(VIEW);
+    h = bootV2({ lithium_migration: LEVEL2, lithium_data: record(), lithium_auth: auth(), ...transitKeys(), lithium_sync: null });
+    await h.store.load();
+    expect(h.cs._data.lithium_migration.to).toBe(3);
+    expect(h.cs._data.lithium_sync).toMatchObject({ schema: 1, ...VIEW });
+  });
+});

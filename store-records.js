@@ -317,6 +317,13 @@
     return isValidSyncFields(raw);
   }
 
+  // A lithium_sync of a later schema (review 1 I1, as D11 for the data and auth records): read as the
+  // default view, never rewritten: the sync writes are read-only and updateAuth writes lithium_auth
+  // only.
+  function isUnsupportedSyncRecord(raw) {
+    return isObject(raw) && Number.isSafeInteger(raw.schema) && raw.schema > SYNC_SCHEMA;
+  }
+
   function usableSyncRecord(raw) {
     return isValidSyncRecord(raw) ? raw : null;
   }
@@ -376,6 +383,7 @@
     SYNC_SCHEMA,
     INFLIGHT_MAX,
     isValidSyncRecord,
+    isUnsupportedSyncRecord,
     usableSyncRecord,
     isValidSyncFields,
     nextSyncRecord,

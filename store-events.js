@@ -90,7 +90,7 @@
       if (KEYS.auth in changes) events.push(...authEvents(changes[KEYS.auth]));
       if (KEYS.data in changes) events.push(...dataEvents(changes[KEYS.data]));
       if (KEYS.quarantine in changes) events.push(...quarantineEvents(changes[KEYS.quarantine]));
-      if (KEYS.sync in changes) events.push(...ctx.sync.onEvent(changes[KEYS.sync]));
+      if (KEYS.sync in changes) events.push(...syncEvents(changes[KEYS.sync]));
       if (PREF_KEYS.some((key) => key in changes)) events.push({ type: 'prefs' });
       return events;
     }
@@ -104,6 +104,17 @@
         return false;
       }
       return status().canWrite && state.pendingInit === null;
+    }
+
+    // lithium_sync events (store-sync.js onEvent). Review 1 m1: while an initialization is pending,
+    // another page's sync write may be its completion (a level-3 completion writes only lithium_sync
+    // and lithium_migration), the moment the pending initialization may succeed (as a data event, F5).
+    function syncEvents(change) {
+      const events = ctx.sync.onEvent(change);
+      if (state.pendingInit !== null && events.some((e) => e.source === 'other-page')) {
+        ctx.load.retryPendingInit().catch((err) => console.error('[Lithium] Pending initialization retry failed:', err));
+      }
+      return events;
     }
 
     // R5-I2 / D29 (Task 6 review: fork first, then the action; never return on 'drop' before it).

@@ -41,6 +41,7 @@
       const read = (await area.get([KEYS.data, KEYS.quarantine, ...M.SYNC_VIEW_KEYS, KEYS.auth])) || {};
       // Addendum A0-2 (m6): below level 3 the completion has not run on this storage; zero writes.
       if (R.migrationLevel(read) < R.MIGRATION_LEVEL) return ctx.writers.readOnlyResult();
+      if (R.isUnsupportedSyncRecord(read[KEYS.sync])) return ctx.writers.readOnlyResult(); // review 1 I1
       const prev = read[KEYS.data];
       const problem = recordProblem(prev);
       if (problem) return ctx.writers.abortForRecord(problem);
@@ -55,7 +56,11 @@
       try {
         const next = sync(deepFreeze(LithiumNormalize.deepClone(prevView)));
         // §4.6 落地行: syncedCid is the new cid, or the synthetic one (a dirty descendant).
-        set = M.syncViewWrites({ ...next, syncedCid: syntheticCid || record.cid }, read[KEYS.sync], { pageId: PAGE_ID });
+        // Merged over the read view: a field left out keeps its value (review 1 m3).
+        // A result that is not a plain object comes back as is, for syncViewWrites to refuse.
+        const merged = M.mergeSyncView(prevView, next);
+        const view = merged === next ? next : { ...merged, syncedCid: syntheticCid || record.cid };
+        set = M.syncViewWrites(view, read[KEYS.sync], { pageId: PAGE_ID });
       } catch (err) {
         console.warn('[Lithium] replace: the sync view callback failed, nothing written:', err);
         return { status: 'aborted', reason: 'sync-view-invalid' };
@@ -134,6 +139,7 @@
       const N = LithiumNormalize;
       const read = (await area.get([KEYS.data, ...M.SYNC_VIEW_KEYS, KEYS.auth])) || {};
       if (R.migrationLevel(read) < R.MIGRATION_LEVEL) return ctx.writers.readOnlyResult(); // 3b A0-2
+      if (R.isUnsupportedSyncRecord(read[KEYS.sync])) return ctx.writers.readOnlyResult(); // review 1 I1
       // R4-1, A3-1b: signed in as `uid` in the caller's session per the locked lithium_auth (the
       // legacy auth keys are never read past the migration).
       const auth = R.usableAuthRecord(read[KEYS.auth]);
@@ -149,7 +155,10 @@
       const { record } = R.nextDataRecord(prev, {
         ...recordOptions(grant), kind: 'reset', fields: N.normalize({}, 'local').fields, syncedCid: prevView.syncedCid,
       });
-      const set = M.syncViewWrites({ baseline, baseUid: uid, syncedCid: null }, read[KEYS.sync], { pageId: PAGE_ID });
+      // A3-2b: a full view; pending, hold and inflight are cleared explicitly (review 1 m3).
+      const set = M.syncViewWrites({
+        baseline, baseUid: uid, syncedCid: null, pending: null, hold: null, inflight: null,
+      }, read[KEYS.sync], { pageId: PAGE_ID });
       const { key } = await allocBackupKeyLocked(area);
       set[key] = prev;
       set[KEYS.data] = record;

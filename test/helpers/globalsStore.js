@@ -197,7 +197,8 @@ export function installGlobalsStore() {
         authPresent,
         authSessionId,
         quarantined: store.status().quarantined === true,
-        clean: sync.syncedCid !== null && data.cid === sync.syncedCid,
+        // As the real store (D7): pristine data is clean too (the double's snapshot is never pristine).
+        clean: data.pristine === true || (sync.syncedCid !== null && data.cid === sync.syncedCid),
         descends: sync.syncedCid !== null && data.anc.includes(sync.syncedCid),
         baselineValid: authPresent && sync.baseUid === authUid && sync.baseline.kind !== 'unknown',
         sessionOk: (sessionId) => sessionId === authSessionId,

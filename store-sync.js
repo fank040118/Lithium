@@ -108,19 +108,22 @@
       const read = (await area.get([KEYS.data, ...M.SYNC_VIEW_KEYS, KEYS.auth])) || {};
       // Addendum A0-2 (m6): below level 3 the completion has not run on this storage; zero writes.
       if (R.migrationLevel(read) < R.MIGRATION_LEVEL) return ctx.writers.readOnlyResult();
+      // Review 1 I1: a later-schema sync record is never rewritten; zero writes.
+      if (R.isUnsupportedSyncRecord(read[KEYS.sync])) return ctx.writers.readOnlyResult();
       const problem = recordProblem(read[KEYS.data]);
       if (problem) return ctx.writers.abortForRecord(problem);
       if (ctx.writers.lockedSessionId(read[KEYS.auth]) !== sessionId) return { status: 'session-changed' }; // D8
       let next;
+      const prevView = M.syncViewFromRead(read);
       try {
-        next = mutator(deepFreeze(LithiumNormalize.deepClone(M.syncViewFromRead(read))));
+        next = mutator(deepFreeze(LithiumNormalize.deepClone(prevView)));
       } catch (err) {
         console.warn('[Lithium] updateSync mutator threw, nothing written:', err);
         return { status: 'aborted', reason: 'mutator-threw' };
       }
       let set;
       try {
-        set = M.syncViewWrites(next, read[KEYS.sync], { pageId: PAGE_ID });
+        set = M.syncViewWrites(M.mergeSyncView(prevView, next), read[KEYS.sync], { pageId: PAGE_ID });
       } catch (err) {
         console.warn('[Lithium] updateSync: invalid sync view, nothing written:', err);
         return { status: 'aborted', reason: 'sync-view-invalid' };
@@ -139,10 +142,12 @@
     }
 
     // Writes lithium_sync in ONE `set` under the data lock: `mutator(prevView) -> nextView`
-    // (SyncView, see LithiumMigrate.syncViewFromRead; a field left out is null). The record is
-    // derived from the one read in the lock (inc / seq, LithiumRecords.nextSyncRecord).
-    // Checks in the lock, each with zero writes: the migration level (below 3: read-only, A0-2), the
-    // record, the session (`sessionId`, required, D8, A3-1: the mutator is not called).
+    // (SyncView, see LithiumMigrate.syncViewFromRead), merged over prevView: a field left out keeps
+    // its value, clearing one takes an explicit null (review 1 m3). The record is derived from the
+    // one read in the lock (inc / seq, LithiumRecords.nextSyncRecord).
+    // Checks in the lock, each with zero writes: the migration level (below 3: read-only, A0-2), a
+    // later-schema sync record (read-only, review 1 I1), the record, the session (`sessionId`,
+    // required, D8, A3-1: the mutator is not called).
     // Resolves { status: 'ok' | 'session-changed' | 'aborted' | 'read-only' | 'lock-unavailable'
     //   | 'lock-timeout' | 'lock-lost' | 'write-failed' | 'write-unknown', reason?, view? }.
     async function updateSync(mutator, { sessionId, syncGrant = null } = {}) {

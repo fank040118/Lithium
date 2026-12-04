@@ -300,7 +300,8 @@
     const raw = read[R().KEYS.sync];
     const rec = R().usableSyncRecord(raw);
     if (rec) return recordView(rec);
-    if (raw === undefined && R().migrationLevel(read) < R().MIGRATION_LEVEL) return transitView(read);
+    // A stored null is absent too (review 1 m4).
+    if (raw == null && R().migrationLevel(read) < R().MIGRATION_LEVEL) return transitView(read);
     return defaultSyncView();
   }
 
@@ -311,12 +312,19 @@
   }
 
   // What the completion of a store below level 3 writes for the sync record: nothing when
-  // lithium_sync is present (valid or not: a newer record is never overwritten), else the record
-  // planned from the transit keys.
+  // lithium_sync is present (valid or not: a newer record is never overwritten), else (missing or
+  // null, review 1 m4) the record planned from the transit keys.
   function planSyncCompletion(read, { pageId }) {
     const K = R().KEYS;
-    if (read[K.sync] !== undefined) return {};
+    if (read[K.sync] != null) return {};
     return { [K.sync]: planSyncFromTransit(read, { pageId }) };
+  }
+
+  // A mutator's result merged over the view it was given (review 1 m3): a field it leaves out keeps
+  // its value; clearing takes an explicit null. A result that is not a plain object is returned as
+  // is, for syncViewWrites to refuse.
+  function mergeSyncView(prevView, next) {
+    return isPlainObject(next) ? { ...prevView, ...next } : next;
   }
 
   // The keys to `set` for `view` in one write: lithium_sync derived from `prevSync`, the value read
@@ -404,7 +412,7 @@
     // Records already present are newer than the legacy keys: kept, never overwritten. A transit
     // record (a stage-2 store whose data record is missing or broken) is the sync view's source as
     // in the level-3 completion; otherwise the v1 keys with the trusted syncedCid.
-    if (read[K.sync] === undefined) {
+    if (read[K.sync] == null) { // missing or null (review 1 m4)
       const syncView = read[K.transit] !== undefined ? transitView(read) : v1SyncView(read, v1, syncedCid);
       set[K.sync] = R().nextSyncRecord(null, withUidSeed(read, syncView), { pageId });
     }
@@ -479,6 +487,7 @@
     defaultSyncView,
     syncViewFromRead,
     syncViewWrites,
+    mergeSyncView,
     planSyncFromTransit,
     planSyncCompletion,
     LEGACY_AUTH_KEYS,

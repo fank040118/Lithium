@@ -32,7 +32,6 @@ describe('session chain (current behavior)', () => {
     // lithium_sync 中，登出只把 baseline 置为 Unknown，baseUid 与 syncedCid 保留（A1-1）；迁移保留的 v1 基线键
     // 冻结不动（A0-4）。
     for (const key of BASELINE_KEYS) expect(after[key]).toBe(before[key]);
-    expect(S.syncBaseUid(after)).toBe(S.UID);
     expect(after.lithium_sync.baseline).toEqual({ kind: 'unknown' });
     expect(S.syncBaseUid(after)).toBe(S.UID);
     // Stage 2 Task 13: the synced cid survives sign-out with the record (the rev keys are migration-only).
