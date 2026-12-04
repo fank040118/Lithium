@@ -250,6 +250,81 @@ describe('a cloud format_version higher than this build pauses sync (D25, §6.5)
     expect(hint.classList.contains('hidden')).toBe(false);
   });
 
+  // Task 5 review m2: the pause is lifted only by a read that shows a supported version or no document.
+  it('a 404 lifts the pause', async () => {
+    const { world, pages: [a] } = await signedInPages(1);
+    otherDeviceWrites(world, [L1, L2, L3], { formatVersion: 2 });
+    await S.runSettled(world, a, '_runPullTask()');
+    expect(debugOf(a).cloudFormatTooNew).toBe(true);
+    world.cloud.setDoc(S.UID, null); // the document is gone (another device deleted it)
+
+    await S.runSettled(world, a, "_runPullTask({ mode: 'forced', trigger: 'manual-pull', manual: true })");
+
+    expect(debugOf(a).cloudFormatTooNew).toBe(false);
+    expect(statusText(a)).not.toBe(a.run("t('sidebar.sync.status.formatTooNew')"));
+  });
+
+  it('a failed GET (403) keeps the pause', async () => {
+    const { world, pages: [a] } = await signedInPages(1);
+    otherDeviceWrites(world, [L1, L2, L3], { formatVersion: 2 });
+    await S.runSettled(world, a, '_runPullTask()');
+    expect(debugOf(a).cloudFormatTooNew).toBe(true);
+    otherDeviceWrites(world, [L1, L3]); // supported again, but this read never sees it
+    world.cloud.failNext({ op: 'GET', kind: 'http', status: 403 });
+    const recordBefore = storedRecord(world);
+
+    const r = await S.runSettled(world, a, `_runPullTask({ mode: 'forced', trigger: 'manual-pull', manual: true })
+      .then((v) => v, (e) => ({ threw: e && e.code }))`);
+
+    expect(r).not.toMatchObject({ applied: true });
+    expect(debugOf(a).cloudFormatTooNew).toBe(true);
+    expect(storedRecord(world)).toEqual(recordBefore);
+    expect(statusText(a)).toBe(a.run("t('sidebar.sync.status.formatTooNew')"));
+  });
+
+  // The precondition choose-local sends comes from a conflict recorded against an earlier, supported
+  // document, so it cannot match a newer build's later write: the PATCH is rejected and the recovery
+  // read pauses. Nothing is overwritten.
+  it('choose-local right after a newer build\'s write, before the pause is set, leaves the cloud intact', async () => {
+    const { world, pages: [a] } = await signedInPages(1);
+    otherDeviceWrites(world, [L1, L2, L3]);
+    await S.runSettled(world, a, editItem('l1', { name: 'Local' }));
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    expect(conflictOf(a)).not.toBeNull();
+    otherDeviceWrites(world, [{ ...L1, name: 'Newer' }], { formatVersion: 2 });
+    expect(debugOf(a).cloudFormatTooNew).toBe(false);
+    const req0 = world.cloud.requests.length;
+
+    const r = await S.runSettled(world, a, "fbResolveSyncConflict('local')");
+
+    expect(r).not.toMatchObject({ ok: true });
+    expect(opsSince(world, req0)[0]).toBe('PATCH');
+    expect(world.cloud.getDoc(S.UID).fields.format_version).toBe(2);
+    expect(cloudNames(world)).toEqual(['Newer']);
+    expect(debugOf(a).cloudFormatTooNew).toBe(true);
+    expect(localNames(world)).toEqual(['Local', 'Two']);
+  });
+
+  it('shown queues no first pull while paused', async () => {
+    const { world, pages: [a] } = await signedInPages(1);
+    otherDeviceWrites(world, [L1, L2, L3], { formatVersion: 2 });
+    await S.runSettled(world, a, '_runPullTask()');
+    expect(debugOf(a).cloudFormatTooNew).toBe(true);
+    // The memory baseline Unknown: the case in which 'shown' would otherwise queue a first pull.
+    a.run("_cloudBaseline = { kind: 'unknown' }");
+    const enqueued = [];
+    a.run('globalThis.__realEnqueue = _enqueueSync');
+    a.window.__noteEnqueue = (kind) => enqueued.push(kind);
+    a.run('_enqueueSync = (task) => { __noteEnqueue(task.kind); return __realEnqueue(task); }');
+    const req0 = world.cloud.requests.length;
+
+    await S.runSettled(world, a, '_maybeFirstPullOnShown()');
+
+    expect(enqueued).toEqual([]);
+    expect(opsSince(world, req0)).toEqual([]);
+    a.run('_enqueueSync = __realEnqueue');
+  });
+
   it('the pause lives in memory only: sign-out clears it, and the next sign-in judges the cloud again', async () => {
     const { world, pages: [a] } = await signedInPages(1);
     otherDeviceWrites(world, [L1, L2, L3], { formatVersion: 2 });
