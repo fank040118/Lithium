@@ -613,6 +613,33 @@ describe('the mirror follows storage (A1-6, S2)', () => {
     expect(fb.fbIsSignedIn()).toBe(true);
     expect(fb.fbGetSyncConflict()).toMatchObject({ id: 'p-other' });
   });
+
+  it('the sign-out recovery path does not follow a read that a newer mirror write overlapped', async () => {
+    vi.useFakeTimers();
+    installUiMocks();
+    const fb = loadFirebaseModule();
+    const { storage, store } = await signedIn(fb);
+    patchStoredSync(storage, { pending: ownPending(storage) });
+    await fb._loadCloudBaseline();
+    store.nextAuthResults.push({ status: 'write-failed' });
+    const sessionId = storage._data.lithium_auth.sessionId;
+    // The recovery's read returns the pending; before it resolves, a write of this page clears it in
+    // storage and sets the mirror from that write (as a choice's landing does).
+    const readSyncView = store.readSyncView.bind(store);
+    store.readSyncView = async () => {
+      const read = await readSyncView();
+      store.readSyncView = readSyncView;
+      patchStoredSync(storage, { pending: null });
+      fb._mirrorOwnPending(storedSync(storage), sessionId, sessionId);
+      return read;
+    };
+
+    await fb.fbSignOut();
+
+    expect(store.readSyncView).toBe(readSyncView); // the overlapped read did happen
+    expect(fb.fbIsSignedIn()).toBe(true);
+    expect(fb.fbGetSyncConflict()).toBeNull();
+  });
 });
 
 describe('a hidden page neither runs a task nor opens a dialog (A1-7)', () => {

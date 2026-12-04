@@ -218,12 +218,17 @@ async function _restoreAuthFromStore() {
   const store = _authStore();
   if (store) _adoptAuthView(store.readAuth());
   const epoch = _authEpoch;
+  const seq = _syncViewSeq;
   const r = await _readSyncViewResult();
   if (r.ok && r.view) {
+    const overlapped = seq !== _syncViewSeq;
     _adoptSyncView(r.view, epoch);
     // The reset dropped the mirror: the pending still stored for the restored
-    // session shows again (store-s3a-sync-ux-minors item 2).
-    _followStoredPending(r.view, r.authSessionId, epoch);
+    // session shows again (store-s3a-sync-ux-minors item 2). A write of the
+    // in-memory view during the read is newer than it: the pending is read
+    // and followed afresh, with _afterSyncEvent's own overlap check.
+    if (!overlapped) _followStoredPending(r.view, r.authSessionId, epoch);
+    else if (epoch === _authEpoch) await _afterSyncEvent();
   }
   _updateSyncUI();
 }
