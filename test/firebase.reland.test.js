@@ -204,12 +204,19 @@ describe('the reland retry (review 1 m3)', () => {
   it('busy re-landings arm one backoff timer, cleared by a session reset', async () => {
     const b = await bootLocked({ seed: consentedSeed(), lockOptions: { waitTimeout: 30 } });
     await tick(20);
-    await idle(b); // fbInit's re-landing ran; take the mark away again to owe one
+    await idle(b); // fbInit's re-landing ran
+    // That re-landing leaves a dirty descendant with the real-time upload debounce armed; under load
+    // the debounced upload would fire mid-test and re-land on its own (review m1). Upload it now.
+    await b.fb.syncToCloud();
+    await idle(b);
+    expect(b.fb._isDirty()).toBe(false);
+    // Hold the lock before the mark goes, so every re-landing attempt (the refresh's quarantine event
+    // included) finds it busy; then take the mark away again to owe one.
+    const other = await b.lockClient.acquire('sync', { holderId: 'other-page-task' });
     const q = { ...b.storage._data.lithium_quarantine };
     delete q.cloudRelandAt;
     b.storage._data.lithium_quarantine = q;
     await globalThis.LithiumStore.refresh();
-    const other = await b.lockClient.acquire('sync', { holderId: 'other-page-task' });
     // Three decision points merge into one task: one timer.
     await Promise.all([globalThis._maybeReland(), globalThis._maybeReland(), globalThis._maybeReland()]);
     expect(b.fb._getSyncDebugState().relandRetryArmed).toBe(true);

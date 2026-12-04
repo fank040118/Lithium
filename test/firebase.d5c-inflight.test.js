@@ -287,7 +287,37 @@ describe('clear points of the persisted list (A3-4b)', () => {
     world.cloud.setDoc(S.UID, decoded);
     await S.runSettled(world, a, editItem('l2', { name: 'Edited' }));
     const r = await S.runSettled(world, a, '_runPullTask()');
-    expect(r.outcome).not.toBe('adopted');
+    expect(r.outcome).toBe('conflict');
+  });
+
+  // Review m5: the landing-after defence on the real store's ancestry (nextAnc), not the globals
+  // double. The entry is put back after the landing cleared it ("left in storage"): its cidAtStart
+  // is still on the chain, but the synced cid sits after it, so it never hits.
+  it('an entry older than the last landing never hits, though its cid is still on the real chain', async () => {
+    const { world, pages: [a] } = await signedInPages(1);
+    await editTimingOut(world, a, 'l1', 'Mine', { apply: false });
+    const [stale] = storedInflight(world);
+    const sent = world.cloud.requests.filter((r) => r.op === 'PATCH').at(-1);
+    world.cloud.setDoc(S.UID, S.docFields([{ ...L1, name: 'Other' }, L2]));
+    await S.runSettled(world, a, '_runPullTask()');
+    await S.runSettled(world, a, 'fbResolveSyncConflict("cloud")');
+    expect(storedInflight(world)).toBeNull();
+    await S.runSettled(world, a, editItem('l2', { name: 'Edited' }));
+    world.storage.seed({ lithium_sync: { ...storedSync(world), inflight: [stale] } });
+    const { anc } = storedRecord(world);
+    const syncedAt = anc.indexOf(storedSync(world).syncedCid);
+    expect(syncedAt).toBeGreaterThanOrEqual(0);
+    expect(anc.indexOf(stale.cidAtStart)).toBeGreaterThan(syncedAt);
+    // The cloud goes back to exactly the old payload.
+    const decoded = Object.fromEntries(Object.entries(JSON.parse(sent.body).fields)
+      .filter(([k]) => k !== 'updated_at' && k !== 'format_version')
+      .map(([k, v]) => [k, json(a, `_fromFV(${JSON.stringify(v)})`)]));
+    world.cloud.setDoc(S.UID, decoded);
+
+    const r = await S.runSettled(world, a, '_runPullTask()');
+
+    expect(r.outcome).toBe('conflict');
+    expect(storedInflight(world)).toEqual([stale]);
   });
 
   it('start-blank clears inflight', async () => {

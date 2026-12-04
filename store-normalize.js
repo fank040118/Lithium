@@ -525,6 +525,7 @@
     deepClone,
     normalize,
     canonicalJson,
+    sha256Hex,
     sha256Canonical,
     isPristineContent,
   });

@@ -242,7 +242,8 @@ describe('R-DC1: cross-page descendant fast-forward', () => {
   });
 
   // A dirty descendant of the stored synced version, cloud == that version, stale memory: eligible for
-  // the fast-forward, but these paths are explicit compares.
+  // the fast-forward. The pulls below (manual pull, choose-cloud) are explicit compares; a manual
+  // upload is not (since stage 3b A3-1, see below).
   async function eligibleState() {
     const { world, pages: [a, b] } = await signedInPages(2);
     world.storage.dropEvents(a.id, 1000);
@@ -263,10 +264,11 @@ describe('R-DC1: cross-page descendant fast-forward', () => {
     expect(cloudNames(world)).toEqual(['One', 'FromB']);
   });
 
-  // Stage 3b A3-1: a manual upload is an upload task (d5c = requireDescent): its dirty descendant of
-  // the stored synced version is sent against the stored baseline, as with a current memory; only a
-  // rejected PATCH would compare (compareWhenClean on its recovery pull).
-  it('manual upload of a dirty descendant adopts the stored view by D5c and uploads', async () => {
+  // Rule since stage 3b (A3-1 / n-2, Task 3 review ruling; replaces R-DC1's "manual upload still
+  // compares"): a manual upload of a record that descends from the stored synced version is not an
+  // explicit compare. It adopts the stored view by D5c and uploads against the stored baseline, as
+  // with a current memory; only a rejected PATCH compares (compareWhenClean on its recovery pull).
+  it('manual upload of a descendant record no longer compares: it adopts the stored view by D5c and uploads', async () => {
     const { world, a } = await eligibleState();
     const req0 = world.cloud.requests.length;
     await S.runSettled(world, a, 'syncToCloud({ force: true })');

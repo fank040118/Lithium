@@ -321,7 +321,8 @@ describe('payloadHash (A3-3)', () => {
 
     const r = await fb._runPullTask();
 
-    expect(r.outcome).not.toBe('adopted');
+    // Not adopted as ours: an ordinary landing of another version (this record is clean).
+    expect(r.outcome).toBe('applied');
   });
 });
 
@@ -381,7 +382,7 @@ describe('the hit rule (A3-2b item 5)', () => {
 
     const r = await fb._runPullTask();
 
-    expect(r.outcome).not.toBe('adopted');
+    expect(r.outcome).toBe('applied');
   });
 
   describe('D12: a lossy cloud (spec §17 rows 29, 30)', () => {
@@ -397,10 +398,10 @@ describe('the hit rule (A3-2b item 5)', () => {
 
     it('lossy cloud never matches inflight unless consent rawHash equals the cloud raw', async () => {
       const none = await lossySetup(null);
-      expect((await none.fb._runPullTask()).outcome).not.toBe('adopted');
+      expect((await none.fb._runPullTask()).outcome).toBe('conflict');
 
       const other = await lossySetup(() => consented('cloud', 'f'.repeat(64)));
-      expect((await other.fb._runPullTask()).outcome).not.toBe('adopted');
+      expect((await other.fb._runPullTask()).outcome).toBe('conflict');
 
       const same = await lossySetup((fb, doc) => consented('cloud', globalThis.LithiumNormalize.sha256Canonical(cloudRaw(fb, doc))));
       expect(await same.fb._runPullTask()).toMatchObject({ outcome: 'adopted' });
@@ -408,10 +409,10 @@ describe('the hit rule (A3-2b item 5)', () => {
 
     it('local-origin consent and null rawHash never match a lossy cloud', async () => {
       const local = await lossySetup((fb, doc) => consented('local', globalThis.LithiumNormalize.sha256Canonical(cloudRaw(fb, doc))));
-      expect((await local.fb._runPullTask()).outcome).not.toBe('adopted');
+      expect((await local.fb._runPullTask()).outcome).toBe('conflict');
 
       const nullHash = await lossySetup(() => ({ ...consented('cloud', null), backupKey: null }));
-      expect((await nullHash.fb._runPullTask()).outcome).not.toBe('adopted');
+      expect((await nullHash.fb._runPullTask()).outcome).toBe('conflict');
     });
   });
 });
