@@ -218,6 +218,38 @@ describe('a cloud format_version higher than this build pauses sync (D25, §6.5)
     expect(cloudNames(world)).toEqual(['Newer']);
   });
 
+  // Task 5 review m1: Upload is refused while paused, so the conflict hint ("click Upload to choose
+  // again") and its styling would point at an action that cannot run; the pause notice shows instead.
+  it('a pending conflict shows the pause notice, without the conflict hint or styling, while paused', async () => {
+    const { world, pages: [a] } = await signedInPages(1);
+    otherDeviceWrites(world, [L1, L2, L3]);
+    await S.runSettled(world, a, editItem('l1', { name: 'Local' }));
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    expect(conflictOf(a)).not.toBeNull();
+    const statusEl = a.document.getElementById('sync-status-text');
+    const hint = a.document.getElementById('sync-conflict-hint');
+    expect(statusEl.classList.contains('is-conflict')).toBe(true);
+    expect(hint.classList.contains('hidden')).toBe(false);
+
+    otherDeviceWrites(world, [L1], { formatVersion: 2 });
+    await S.runSettled(world, a, "_runPullTask({ mode: 'forced', trigger: 'manual-pull', manual: true })");
+
+    expect(debugOf(a).cloudFormatTooNew).toBe(true);
+    expect(conflictOf(a)).not.toBeNull(); // still pending: choose-cloud is judged again once resumed
+    expect(statusText(a)).toBe(a.run("t('sidebar.sync.status.formatTooNew')"));
+    expect(statusEl.classList.contains('is-conflict')).toBe(false);
+    expect(hint.classList.contains('hidden')).toBe(true);
+
+    // Lifted (a supported version read again): the conflict shows as before.
+    otherDeviceWrites(world, [L1, L2, L3]);
+    await S.runSettled(world, a, "_runPullTask({ mode: 'forced', trigger: 'manual-pull', manual: true })");
+    expect(debugOf(a).cloudFormatTooNew).toBe(false);
+    expect(conflictOf(a)).not.toBeNull();
+    expect(statusText(a)).toBe(a.run("t('sidebar.sync.status.conflict')"));
+    expect(statusEl.classList.contains('is-conflict')).toBe(true);
+    expect(hint.classList.contains('hidden')).toBe(false);
+  });
+
   it('the pause lives in memory only: sign-out clears it, and the next sign-in judges the cloud again', async () => {
     const { world, pages: [a] } = await signedInPages(1);
     otherDeviceWrites(world, [L1, L2, L3], { formatVersion: 2 });

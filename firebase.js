@@ -4139,7 +4139,10 @@ function _updateSyncUI(ts) {
     return;
   }
   const signedIn = fbIsSignedIn();
-  const conflict = signedIn && fbIsEmailVerified() && !!fbGetSyncConflict();
+  // Paused by a newer cloud format (§6.5): Upload is refused, so a pending
+  // conflict's hint ("click Upload to choose again") and styling stay off; the
+  // pause notice shows instead (Task 5 review m1).
+  const conflict = signedIn && fbIsEmailVerified() && !_cloudFormatTooNew && !!fbGetSyncConflict();
   statusEl.classList.toggle('is-conflict', conflict);
   document.getElementById('sync-conflict-hint')?.classList.toggle('hidden', !conflict);
   if (signedIn) {
