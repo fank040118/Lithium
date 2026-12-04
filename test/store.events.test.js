@@ -3,6 +3,7 @@ import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { loadStoreModule, unloadStoreModule, STORE_SCRIPTS } from './helpers/loadStoreModule.js';
 import { createWorld } from './helpers/world.js';
 import { bootV2, NOW, link, defaults, record, atLevel } from './helpers/storeV2.js';
+import { granted } from './helpers/syncLockWrites.js';
 
 // Stage 2 Task 9: the store's change events (spec §4.4 "通知", §6.2; D9, D17, D21, D29; R5-I2, R5-m5,
 // T8), refresh(), read-only recovery (spec §17 rows 7, 26, 28; addendum A "store fail-closed",
@@ -105,11 +106,13 @@ describe('own writes and D17', () => {
   it('events are dispatched after the lock is released, once each', async () => {
     const store = await loaded();
     const seen = [];
-    store.subscribe((e) => seen.push({ name: e.source ? `${e.type}:${e.source}` : e.type, held: h.client.grants().length }));
+    // The data lock (the sync lock the landing's caller holds is its own, stage 3b A2-4).
+    const dataHeld = () => h.client.grants().filter((g) => g.lock === 'data').length;
+    store.subscribe((e) => seen.push({ name: e.source ? `${e.type}:${e.source}` : e.type, held: dataHeld() }));
 
     expect(await store.commit(addItem('l2'))).toMatchObject({ status: 'ok' });
     expect(await store.prefs.set({ blur: 3 })).toBe('ok');
-    const landing = await store.replace({ ...defaults(), items: [link({ id: 'k1' })] }, {
+    const landing = await granted(store).replace({ ...defaults(), items: [link({ id: 'k1' })] }, {
       sessionId: null,
       expectedCid: store.snapshot().cid,
       sync: (view) => ({ ...view, baseline: { kind: 'known', raw: '2024-06-01T00:00:00.123Z' }, baseUid: 'u1' }),
@@ -388,7 +391,7 @@ describe('sync and prefs events', () => {
 
   it('own sync write is self; another page removing the sync record is other-page', async () => {
     const store = await loaded();
-    await store.updateSync(adoptRaw(T1), { sessionId: null });
+    await granted(store).updateSync(adoptRaw(T1), { sessionId: null });
     await flush();
     expect(syncEvents()).toEqual([{ type: 'sync', source: 'self' }]);
     h.events.length = 0;
@@ -399,7 +402,7 @@ describe('sync and prefs events', () => {
 
   it('another page writing back this page\'s earlier value after a change is other-page', async () => {
     const store = await loaded();
-    await store.updateSync(adoptRaw(T1), { sessionId: null });
+    await granted(store).updateSync(adoptRaw(T1), { sessionId: null });
     await flush();
     const mine = h.cs._data.lithium_sync;
     const theirs = { ...mine, seq: mine.seq + 1, baseline: { kind: 'known', raw: T2 } };

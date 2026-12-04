@@ -295,7 +295,8 @@ describe('syncToCloud payload equivalence', () => {
       })],
     });
 
-    globalThis.items = [{ id: 'a', type: 'folder', name: 'Folder', children: [] }];
+    // Canonical (normalized) items: the payload is the stored record's normalized fields (A2-7).
+    globalThis.items = [{ id: 'a', type: 'folder', name: 'Folder', children: [], size: '1x1' }];
     globalThis.customEngines = [{ id: 'e1', name: 'Engine', url: 'https://e' }];
     globalThis.selectedEngineId = 'e1';
     globalThis.clocks = [{ id: 'c1', tz: 'UTC' }];

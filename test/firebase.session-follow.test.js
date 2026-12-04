@@ -10,6 +10,7 @@ import {
 import { installGlobalsStore } from './helpers/globalsStore.js';
 import { mountAuthDom } from './helpers/authDomFixture.js';
 import { installUiMocks } from './helpers/uiMocks.js';
+import { canonLink } from './helpers/canonicalItems.js';
 
 // Stage 3a Task 2: firebase.js's auth goes through the store (lithium_auth, sessionId CAS; spec §4.5,
 // §6.5, D8), and every page follows another page's sign-in, sign-out, account switch and token
@@ -579,7 +580,7 @@ describe('the resolved-switch rule and the stored session (R4-7, world)', () => 
       { expectSessionId: ${JSON.stringify(sessionB)}, newSession: true })`);
     expect(stored(world).lithium_auth.sessionId).not.toBe(sessionB);
     // Then a view naming uid-b is written under that session.
-    await S.runSettled(world, a, "LithiumStore.updateSync((view) => ({ ...view, baseUid: 'uid-b' }), { sessionId: LithiumStore.readAuth().sessionId })");
+    await S.runSettled(world, a, "LithiumStore.withSyncLock((syncGrant) => LithiumStore.updateSync((view) => ({ ...view, baseUid: 'uid-b' }), { sessionId: LithiumStore.readAuth().sessionId, syncGrant })).then((out) => out.value)");
     await world.clock.advance(200);
 
     expect(stored(world).lithium_sync?.baseUid).toBe('uid-b');
@@ -767,7 +768,7 @@ describe('this page\'s sign-out (A2-8)', () => {
     const ui = sidebar();
     const store = globalThis.LithiumStore;
     store.nextAuthResults = results;
-    globalThis.items = [{ id: 'before' }];
+    globalThis.items = [canonLink('before')];
     fb.scheduleSyncToCloud();
 
     await fb.fbSignOut();
@@ -781,9 +782,9 @@ describe('this page\'s sign-out (A2-8)', () => {
     expect(sent).toHaveLength(1);
     expect(sent[0].url).toContain(`/users/${TEST_UID}/`);
     expect(sent[0].pre).toEqual({ updateTime: SEED_UPDATE_TIME });
-    expect(sent[0].items).toEqual([{ id: 'before' }]);
+    expect(sent[0].items).toEqual([canonLink('before')]);
 
-    globalThis.items = [{ id: 'before' }, { id: 'after' }];
+    globalThis.items = [canonLink('before'), canonLink('after')];
     fb.scheduleSyncToCloud();
     await vi.advanceTimersByTimeAsync(S.DEBOUNCE_MS + 100);
     expect(sent).toHaveLength(2);

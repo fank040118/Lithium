@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { loadStoreModule, unloadStoreModule } from './helpers/loadStoreModule.js';
 import { bootV2, NOW, link, defaults, record, sha256Hex, atLevel } from './helpers/storeV2.js';
+import { granted } from './helpers/syncLockWrites.js';
 
 // Stage 2 Task 8: the quarantine API under the data lock (addendum A "隔离 API 进入数据锁", B §2–3;
 // spec §17 rows 29–31; user ruling 2026-12-03 on one "continue"; review I3, I4, I5; third round I2, m8;
@@ -303,7 +304,7 @@ describe('consent rawHash is the sha-256 of the stored backup for each backup sh
   it('shape 2: a cloud _cloudRawOf object (lossy landing)', async () => {
     const store = await loaded({ lithium_data: record() });
     const raw = { items: [{ type: 'mystery' }], format_version: 1 };
-    await store.replace({ ...defaults() }, { sessionId: null, expectedCid: 'c3', sync: (v) => v, quarantine: { droppedCount: 1, raw } });
+    await granted(store).replace({ ...defaults() }, { sessionId: null, expectedCid: 'c3', sync: (v) => v, quarantine: { droppedCount: 1, raw } });
     expect(h.cs._data[store.quarantine.get().backupKey]).toEqual(raw);
     await expectHashOfBackup(store);
   });

@@ -37,22 +37,21 @@ function otherPageWrites(storage, f, { synced = false } = {}) {
 }
 
 // Signed in, clean, the real store loaded over LOCAL_ITEMS (synced: syncedCid is its cid). `onGet(n)`
-// runs before the n-th GET answers. `onDecide(n)` runs right after the n-th pull's fresh read of the
-// sync view, i.e. after its store refresh and before its snapshot (stage 2 Task 13): a write made
-// there is one this page has not seen when it judges, so its replace() is local-changed. Since Task 14
-// the §8 re-read before the refresh is a sync view read too, so the hook waits for the first sync
-// view read that follows the refresh's lithium_data read.
+// runs before the n-th GET answers. `onDecide(n)` runs right after the n-th pull's landing read (stage
+// 3b A2-6: one readConsistent of lithium_data and the sync view; the second such read after the GET,
+// the first being the §8 re-read): a write made there is one this page has not seen when it judges,
+// so its replace() is local-changed.
 async function boot(fb, { docFields = fields(CLOUD_ITEMS), onGet = () => {}, onDecide = null, patch, lockClient } = {}) {
   const net = { gets: 0, patches: [] };
   let decideArmed = false;
-  let refreshed = false;
+  let consistentReads = 0;
   const { storage } = await setupSignedInFirebase(fb, {
     store: false,
     extraRoutes: [
       firestoreGetRoute(async () => {
         net.gets += 1;
         decideArmed = true;
-        refreshed = false;
+        consistentReads = 0;
         await onGet(net.gets);
         return jsonResponse(200, firestoreDoc(fb, docFields));
       }),
@@ -69,10 +68,8 @@ async function boot(fb, { docFields = fields(CLOUD_ITEMS), onGet = () => {}, onD
     const realGet = local.get;
     local.get = async (keys) => {
       const read = await realGet(keys);
-      const dataRead = Array.isArray(keys) ? keys.includes('lithium_data') : keys === 'lithium_data';
-      const syncViewRead = Array.isArray(keys) && keys.includes('lithium_sync') && !dataRead;
-      if (decideArmed && dataRead) refreshed = true;
-      if (decideArmed && refreshed && syncViewRead) {
+      const landingRead = Array.isArray(keys) && keys.includes('lithium_data') && keys.includes('lithium_sync');
+      if (decideArmed && landingRead && (consistentReads += 1) === 2) {
         decideArmed = false;
         await onDecide(net.gets);
       }
@@ -289,7 +286,11 @@ describe('the landing write (R-T11d retired by Task 13 / F8, D5a)', () => {
     expect(record.anc).toEqual([record.cid, syncedCid]);
     expect(fb._isDirty()).toBe(true);
 
-    for (let i = 0; i < 50 && net.patches.length === 0; i += 1) await vi.advanceTimersByTimeAsync(100);
+    // The lock double runs on real timers (the upload now waits for the sync lock, stage 3b A2-1).
+    for (let i = 0; i < 50 && net.patches.length === 0; i += 1) {
+      await vi.advanceTimersByTimeAsync(100);
+      await new Promise((resolve) => { realSetTimeout(resolve, 2); });
+    }
     expect(net.patches).toHaveLength(1);
     expect(JSON.parse(net.patches[0].fields.items.stringValue)).toEqual(record.fields.items);
     expect(Number(net.patches[0].fields.grid_columns.integerValue ?? net.patches[0].fields.grid_columns.stringValue)).toBe(12);

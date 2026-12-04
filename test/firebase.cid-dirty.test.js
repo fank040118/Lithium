@@ -155,6 +155,19 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
+
+// The store's readConsistent with the stored record's cid replaced by `cid` (the I4 block's payload
+// read, stage 3b A2-7).
+function withConsistentCid(cid, real = globalThis.LithiumStore) {
+  globalThis.LithiumStore = {
+    ...real,
+    readConsistent: async () => {
+      const c = await real.readConsistent();
+      return { ...c, data: { ...c.data, cid } };
+    },
+  };
+}
+
 describe('dirtiness is cid vs syncedCid', () => {
   it('edit makes the state dirty via a new cid and schedules one upload', async () => {
     vi.useFakeTimers();
@@ -593,15 +606,13 @@ describe('store state re-checked at the payload (R-FIN4)', () => {
     expect(net.patches).toEqual([]);
   });
 
-  // Defensive: a writable, settled store whose snapshot has no record cid is never uploaded.
+  // Defensive: a writable, settled store whose payload record has no cid is never uploaded (the
+  // payload is the I4 block's readConsistent, stage 3b A2-7).
   it('a payload snapshot without a string cid is not PATCHed', async () => {
     let booted;
     booted = await boot({
       seed: seedStoreRecords(fields(LOCAL_ITEMS), { dirty: true }),
-      onToken: () => {
-        const real = globalThis.LithiumStore;
-        globalThis.LithiumStore = { ...real, snapshot: () => ({ ...real.snapshot(), cid: null }) };
-      },
+      onToken: () => { withConsistentCid(null); },
     });
     const { fb, net } = booted;
     net.doc = firestoreDoc(fb, fields(CLOUD_ITEMS), SEED_UPDATE_TIME);
@@ -784,9 +795,7 @@ describe('store state re-checked at the payload for choose-local and the import 
     const booted = await bootConflict();
     const { fb, net } = booted;
     const real = globalThis.LithiumStore;
-    booted.armToken(() => {
-      globalThis.LithiumStore = { ...real, snapshot: () => ({ ...real.snapshot(), cid: 42 }) };
-    });
+    booted.armToken(() => { withConsistentCid(42, real); });
 
     await expect(fb.fbResolveSyncConflict('local')).resolves.toEqual({ ok: false, code: 'storage-read-only' });
 

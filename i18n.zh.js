@@ -92,6 +92,7 @@
         sessionChanged: '其他标签页刚刚登录或退出了账号，本页已跟随其状态。',
         signOutFailed: '退出失败，仍保持登录；请稍后重试。',
         sessionExpired: '登录已过期，已退出账号；请重新登录。',
+        syncBusy: '另一标签页正在同步，请稍候。',
       },
 
       dialog: {

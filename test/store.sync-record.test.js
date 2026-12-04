@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { loadStoreModule, unloadStoreModule } from './helpers/loadStoreModule.js';
 import { bootV2, NOW, link, record } from './helpers/storeV2.js';
+import { granted } from './helpers/syncLockWrites.js';
 
 // Stage 3b Task 1: the sync record lithium_sync (spec §4.2 lithium_sync row, §4.3 readConsistent,
 // updateSync and the invalid-sync-record row, §4.5), migration level 3 and readConsistent;
@@ -267,7 +268,7 @@ describe('the sync view over lithium_sync (A1-1b, m5)', () => {
     expect((await store.readSyncView()).view).toEqual({ ...VIEW, inflight: [ENTRY] });
     let seen = null;
     const next = [ENTRY, { uid: 'u1', payloadHash: 'h2', cidAtStart: 'c3' }];
-    const r = await store.updateSync((v) => { seen = v; return { ...v, inflight: next }; }, { sessionId: 's1' });
+    const r = await granted(store).updateSync((v) => { seen = v; return { ...v, inflight: next }; }, { sessionId: 's1' });
     expect(seen).toEqual({ ...VIEW, inflight: [ENTRY] });
     expect(r).toEqual({ status: 'ok', view: { ...VIEW, inflight: next } });
     expect(h.setKeys(0)).toEqual(['lithium_sync']);
@@ -277,7 +278,7 @@ describe('the sync view over lithium_sync (A1-1b, m5)', () => {
   it('updateSync rejects an inflight list of more than three entries or a malformed entry', async () => {
     const store = await loaded();
     for (const inflight of [[ENTRY, ENTRY, ENTRY, ENTRY], [{ uid: 'u1', payloadHash: '' , cidAtStart: 'c2' }], ENTRY]) {
-      expect(await store.updateSync((v) => ({ ...v, inflight }), { sessionId: 's1' }))
+      expect(await granted(store).updateSync((v) => ({ ...v, inflight }), { sessionId: 's1' }))
         .toEqual({ status: 'aborted', reason: 'sync-view-invalid' });
     }
     expect(h.writes()).toBe(0);
@@ -287,7 +288,7 @@ describe('the sync view over lithium_sync (A1-1b, m5)', () => {
     const store = await loaded();
     const syncGrant = await h.client.acquire('sync', { holderId: 'sync-task' });
     h.client.forceInvalidate(syncGrant.grantId);
-    expect(await store.updateSync((v) => ({ ...v, syncedCid: null }), { sessionId: 's1', syncGrant })).toEqual({ status: 'lock-lost' });
+    expect(await granted(store).updateSync((v) => ({ ...v, syncedCid: null }), { sessionId: 's1', syncGrant })).toEqual({ status: 'lock-lost' });
     expect(h.writes()).toBe(0);
     syncGrant.release();
 
@@ -299,7 +300,7 @@ describe('the sync view over lithium_sync (A1-1b, m5)', () => {
       return g;
     };
     const fresh = await realAcquire('sync', { holderId: 'sync-task-2' });
-    expect(await store.updateSync((v) => ({ ...v, syncedCid: null }), { sessionId: 's1', syncGrant: fresh })).toEqual({ status: 'lock-lost' });
+    expect(await granted(store).updateSync((v) => ({ ...v, syncedCid: null }), { sessionId: 's1', syncGrant: fresh })).toEqual({ status: 'lock-lost' });
     expect(h.writes()).toBe(0);
     fresh.release();
     expect(h.cs._data.lithium_sync).toEqual(syncRecord());
@@ -309,7 +310,7 @@ describe('the sync view over lithium_sync (A1-1b, m5)', () => {
     const store = await loaded();
     h.cs._data.lithium_migration = LEVEL2; // the level read in the lock is what counts
     const mutator = vi.fn((v) => ({ ...v, syncedCid: null }));
-    expect(await store.updateSync(mutator, { sessionId: 's1' })).toEqual({ status: 'read-only', readOnlyReason: null });
+    expect(await granted(store).updateSync(mutator, { sessionId: 's1' })).toEqual({ status: 'read-only', readOnlyReason: null });
     expect(mutator).not.toHaveBeenCalled();
     expect(h.writes()).toBe(0);
   });
@@ -318,9 +319,9 @@ describe('the sync view over lithium_sync (A1-1b, m5)', () => {
     const store = await loaded();
     h.cs._data.lithium_migration = LEVEL2;
     const sync = vi.fn((v) => v);
-    expect(await store.replace({ items: [] }, { expectedCid: 'c3', sync, sessionId: 's1' })).toEqual({ status: 'read-only', readOnlyReason: null });
+    expect(await granted(store).replace({ items: [] }, { expectedCid: 'c3', sync, sessionId: 's1' })).toEqual({ status: 'read-only', readOnlyReason: null });
     expect(sync).not.toHaveBeenCalled();
-    expect(await store.resetToDefaults({
+    expect(await granted(store).resetToDefaults({
       expectedCid: 'c3', expectedView: VIEW, sessionId: 's1', uid: 'u1', baseline: { kind: 'absent' },
     })).toEqual({ status: 'read-only', readOnlyReason: null });
     expect(h.writes()).toBe(0);
@@ -328,7 +329,7 @@ describe('the sync view over lithium_sync (A1-1b, m5)', () => {
 
   it('resetToDefaults reports view-changed when only inflight differs', async () => {
     const store = await loaded({ lithium_sync: syncRecord({ inflight: [ENTRY] }) });
-    const reset = (expectedView) => store.resetToDefaults({
+    const reset = (expectedView) => granted(store).resetToDefaults({
       expectedCid: 'c3', expectedView, sessionId: 's1', uid: 'u1', baseline: { kind: 'absent' },
     });
     expect(await reset(VIEW)).toEqual({ status: 'view-changed' });
@@ -341,7 +342,7 @@ describe('the sync view over lithium_sync (A1-1b, m5)', () => {
 
   it('a landing writes lithium_data and lithium_sync in one set and chains the sync record', async () => {
     const store = await loaded();
-    const r = await store.replace({ items: [link({ id: 'k1' })] }, {
+    const r = await granted(store).replace({ items: [link({ id: 'k1' })] }, {
       expectedCid: 'c3', sessionId: 's1', sync: (v) => ({ ...v, baseline: { kind: 'absent' } }),
     });
     expect(r.status).toBe('ok');
@@ -427,13 +428,13 @@ describe('sync events and refresh (A1-5)', () => {
         },
       },
     });
-    expect((await store.updateSync((v) => ({ ...v, syncedCid: 'c3' }), { sessionId: 's1' })).status).toBe('ok');
+    expect((await granted(store).updateSync((v) => ({ ...v, syncedCid: 'c3' }), { sessionId: 's1' })).status).toBe('ok');
     await flush();
     expect(syncEvents()).toEqual([{ type: 'sync', source: 'self' }]);
     h.events.length = 0;
 
     failNext = true;
-    expect((await store.updateSync((v) => ({ ...v, syncedCid: null }), { sessionId: 's1' })).status).toBe('write-failed');
+    expect((await granted(store).updateSync((v) => ({ ...v, syncedCid: null }), { sessionId: 's1' })).status).toBe('write-failed');
     await flush();
     expect(syncEvents()).toEqual([{ type: 'sync', source: 'other-page' }]);
   });
@@ -458,7 +459,7 @@ describe('sync events and refresh (A1-5)', () => {
 
   it('refresh after an own sync write reports nothing', async () => {
     const store = await loaded();
-    await store.updateSync((v) => ({ ...v, syncedCid: 'c3' }), { sessionId: 's1' });
+    await granted(store).updateSync((v) => ({ ...v, syncedCid: 'c3' }), { sessionId: 's1' });
     await flush();
     h.events.length = 0;
     await store.refresh();
@@ -475,7 +476,7 @@ describe('a higher-schema lithium_sync fails closed (review 1 I1)', () => {
     expect((await store.readSyncView()).view).toEqual(DEFAULT_VIEW);
     expect((await store.readConsistent()).sync).toEqual(DEFAULT_VIEW);
     const mutator = vi.fn((v) => ({ ...v, baseUid: 'u1' }));
-    expect(await store.updateSync(mutator, { sessionId: 's1' })).toEqual({ status: 'read-only', readOnlyReason: null });
+    expect(await granted(store).updateSync(mutator, { sessionId: 's1' })).toEqual({ status: 'read-only', readOnlyReason: null });
     expect(mutator).not.toHaveBeenCalled();
     expect(h.writes()).toBe(0);
     expect(h.cs._data.lithium_sync).toEqual(FUTURE());
@@ -484,9 +485,9 @@ describe('a higher-schema lithium_sync fails closed (review 1 I1)', () => {
   it('replace and resetToDefaults are read-only with zero writes', async () => {
     const store = await loaded({ lithium_sync: FUTURE() });
     const sync = vi.fn((v) => v);
-    expect(await store.replace({ items: [] }, { expectedCid: 'c3', sync, sessionId: 's1' })).toEqual({ status: 'read-only', readOnlyReason: null });
+    expect(await granted(store).replace({ items: [] }, { expectedCid: 'c3', sync, sessionId: 's1' })).toEqual({ status: 'read-only', readOnlyReason: null });
     expect(sync).not.toHaveBeenCalled();
-    expect(await store.resetToDefaults({
+    expect(await granted(store).resetToDefaults({
       expectedCid: 'c3', expectedView: DEFAULT_VIEW, sessionId: 's1', uid: 'u1', baseline: { kind: 'absent' },
     })).toEqual({ status: 'read-only', readOnlyReason: null });
     expect(h.writes()).toBe(0);
@@ -540,22 +541,22 @@ describe('a pending completion wakes on another page\'s sync write (review 1 m1)
 describe('mutators merge over the read view (review 1 m3)', () => {
   it('an updateSync mutator that omits inflight keeps it; an explicit null clears it', async () => {
     const store = await loaded({ lithium_sync: syncRecord({ inflight: [ENTRY], pending: { k: 1 } }) });
-    expect((await store.updateSync(() => ({ baseline: { kind: 'absent' } }), { sessionId: 's1' })).status).toBe('ok');
+    expect((await granted(store).updateSync(() => ({ baseline: { kind: 'absent' } }), { sessionId: 's1' })).status).toBe('ok');
     expect(h.cs._data.lithium_sync).toMatchObject({ baseline: { kind: 'absent' }, baseUid: 'u1', syncedCid: 'c2', inflight: [ENTRY], pending: { k: 1 } });
-    expect((await store.updateSync(() => ({ inflight: null }), { sessionId: 's1' })).status).toBe('ok');
+    expect((await granted(store).updateSync(() => ({ inflight: null }), { sessionId: 's1' })).status).toBe('ok');
     expect(h.cs._data.lithium_sync).toMatchObject({ inflight: null, pending: { k: 1 } });
   });
 
   it('a replace sync callback that omits inflight keeps it', async () => {
     const store = await loaded({ lithium_sync: syncRecord({ inflight: [ENTRY] }) });
-    const r = await store.replace({ items: [] }, { expectedCid: 'c3', sessionId: 's1', sync: () => ({ baseline: { kind: 'absent' } }) });
+    const r = await granted(store).replace({ items: [] }, { expectedCid: 'c3', sessionId: 's1', sync: () => ({ baseline: { kind: 'absent' } }) });
     expect(r.status).toBe('ok');
     expect(h.cs._data.lithium_sync).toMatchObject({ baseline: { kind: 'absent' }, baseUid: 'u1', inflight: [ENTRY], syncedCid: r.cid });
   });
 
   it('a mutator result that is not an object is still refused', async () => {
     const store = await loaded();
-    expect(await store.updateSync(() => null, { sessionId: 's1' })).toEqual({ status: 'aborted', reason: 'sync-view-invalid' });
+    expect(await granted(store).updateSync(() => null, { sessionId: 's1' })).toEqual({ status: 'aborted', reason: 'sync-view-invalid' });
     expect(h.writes()).toBe(0);
   });
 });

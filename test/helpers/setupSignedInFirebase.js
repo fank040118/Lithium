@@ -2,6 +2,7 @@ import { createMockChromeStorage } from './mockChromeStorage.js';
 import { createRoutedFetch, jsonResponse } from './mockFetch.js';
 import { installGlobalsStore } from './globalsStore.js';
 import { authRecord, syncRecord } from './seedStoreRecords.js';
+import { granted } from './syncLockWrites.js';
 
 export const TEST_UID = 'test-uid';
 const FIRESTORE_DOC_URL_PART = `/documents/users/${TEST_UID}/data/settings`;
@@ -139,7 +140,8 @@ export async function markSynced(fb) {
 // F8; replaces the removed _setCloudBaseline) and loads it into fb's memory.
 export async function setBaseline(fb, raw) {
   const store = globalThis.LithiumStore;
-  const r = await store.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw } }), { sessionId: store.readAuth().sessionId });
+  // As a sync task would: under the sync lock, with its grant (stage 3b A2-4).
+  const r = await granted(store).updateSync((view) => ({ ...view, baseline: { kind: 'known', raw } }), { sessionId: store.readAuth().sessionId });
   if (r.status !== 'ok') throw new Error(`setBaseline: ${r.status}`);
   await fb._loadCloudBaseline();
 }

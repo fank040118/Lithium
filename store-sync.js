@@ -151,7 +151,8 @@
     // one read in the lock (inc / seq, LithiumRecords.nextSyncRecord).
     // Checks in the lock, each with zero writes: the migration level (below 3: read-only, A0-2), a
     // later-schema sync record (read-only, review 1 I1), the record, the session (`sessionId`,
-    // required, D8, A3-1: the mutator is not called).
+    // required, D8, A3-1: the mutator is not called). `syncGrant`: the calling sync task's sync lock
+    // grant, required (stage 3b A2-4; a TypeError without it).
     // `markCloudReland` (stage 3b A2-5, S4): when the lithium_quarantine read in the lock is a
     // consented cloud record without cloudRelandAt, the mark is written in the same set (else the
     // sync view alone; no error).
@@ -160,6 +161,7 @@
     async function updateSync(mutator, { sessionId, syncGrant = null, markCloudReland = false } = {}) {
       if (typeof mutator !== 'function') throw new TypeError('LithiumStore.updateSync: mutator must be a function');
       ctx.writers.checkSessionId('updateSync', sessionId);
+      ctx.writers.checkSyncGrant('updateSync', syncGrant);
       if (!status().canWrite) return ctx.writers.readOnlyResult();
       const out = await ctx.writers.withWriteLock({ syncGrant }, (grant, area) => updateSyncLocked(grant, area, mutator, {
         sessionId, syncGrant, markCloudReland: markCloudReland === true,

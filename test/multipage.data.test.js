@@ -417,9 +417,9 @@ describe('resetToDefaults across pages (addendum B 0.9)', () => {
     const { world, pages: [a, b] } = await newtabPages();
     world.storage.seed({ lithium_auth: authRecord({ uid: 'new-uid' }) });
     const prev = stored(world);
-    const [r] = await settle(world, [a.run(`LithiumStore.readSyncView().then(({ view }) => LithiumStore.resetToDefaults({
-      expectedCid: LithiumStore.snapshot().cid, expectedView: view, sessionId: 'seed-session', uid: 'new-uid', baseline: { kind: 'absent' },
-    }))`)]);
+    const [r] = await settle(world, [a.run(`LithiumStore.withSyncLock((syncGrant) => LithiumStore.readSyncView().then(({ view }) => LithiumStore.resetToDefaults({
+      expectedCid: LithiumStore.snapshot().cid, expectedView: view, sessionId: 'seed-session', uid: 'new-uid', baseline: { kind: 'absent' }, syncGrant,
+    }))).then((out) => out.value)`)]);
     await world.clock.advance(100);
 
     expect(r).toMatchObject({ status: 'ok' });

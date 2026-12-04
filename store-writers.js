@@ -277,6 +277,14 @@
       }
     }
 
+    // Stage 3b A2-4 (D15, D16): a sync view write is made inside a sync task, holding its sync lock
+    // grant; one without it is a programming error, not an outcome (no write, no lock request).
+    function checkSyncGrant(name, syncGrant) {
+      if (!syncGrant || typeof syncGrant !== 'object') {
+        throw new TypeError(`LithiumStore.${name}: syncGrant (the sync task's sync lock grant) is required`);
+      }
+    }
+
     // The sessionId of the lithium_auth read in the lock; a missing or unusable value is null.
     function lockedSessionId(raw) {
       const auth = LithiumRecords.usableAuthRecord(raw);
@@ -286,7 +294,7 @@
     return Object.freeze({
       commit, rebuild,
       withWriteLock, writeLocked, settleUncertain, allLanded, writeStatus, chainGrants,
-      readOnlyResult, abortForRecord, finishWrite, writeRecordLocked, checkSessionId, lockedSessionId,
+      readOnlyResult, abortForRecord, finishWrite, writeRecordLocked, checkSessionId, checkSyncGrant, lockedSessionId,
     });
   }
 

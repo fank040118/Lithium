@@ -280,6 +280,11 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
   }
   // Holds this page's next `nth` _readSyncStorage (counting from now) after (`after`) or before its
   // read; window.__release() lets it go. Classic-script binding, as other tests swap _readSyncView.
+  // Page code: a lithium_sync write straight to storage (no store, no lock), with `patch` (object
+  // literal entries) over the stored record and the next seq.
+  const rawSyncWrite = (patch) => `chrome.storage.local.get('lithium_sync').then(({ lithium_sync: s }) =>
+    chrome.storage.local.set({ lithium_sync: { ...s, seq: s.seq + 1, ${patch} } }))`;
+
   function holdStorageRead(page, nth, { after }) {
     page.run(`(() => {
       const orig = _readSyncStorage;
@@ -707,25 +712,37 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
       expect(world.cloud.getDoc('uid-b')).toBeNull();
     });
 
-    it('a start blank landing between keep-local\'s start and its payload snapshot uploads nothing', async () => {
+    // Stage 3b A2-1 (D16): another page's start blank can no longer land between keep-local's start
+    // and its payload snapshot; it waits for the sync lock keep-local's task holds.
+    it('a start blank on another page waits for keep-local\'s task, which uploads first', async () => {
       const { world, pages: [a, b] } = await switchedPages('dirty', { pages: 2 });
+      watchToasts(a);
       watchToasts(b);
       // B's choose-local: the dequeue guard's read is the first, its own §8 re-read the second.
       holdStorageRead(b, 2, { after: false });
       $(b, 'sync-conflict-use-local').click();
       await world.clock.advance(200);
-      await clickSettled(world, a, 'sync-conflict-use-cloud');
-      expect(b.run('LithiumStore.snapshot().pristine')).toBe(true);
+      $(a, 'sync-conflict-use-cloud').click();
+      await world.clock.advance(2000);
+      expect(b.run('LithiumStore.snapshot().pristine')).toBe(false);
+      expect(patches(world)).toHaveLength(0);
 
       b.run('__release()');
-      for (let waited = 0; b.run('_conflictResolving') && waited < 20000; waited += 50) await world.clock.advance(50);
+      for (let waited = 0; (a.run('_conflictResolving') || b.run('_conflictResolving')) && waited < 20000; waited += 50) {
+        await world.clock.advance(50);
+      }
       await world.clock.advance(S.DEBOUNCE_MS * 3);
 
-      expect(patches(world)).toHaveLength(0);
-      expect(world.cloud.getDoc('uid-b')).toBeNull();
-      expect(conflictOf(b)).toBeNull();
-      expect(dialogOpen(b)).toBe(false);
-      expect(json(b, '__toasts')).toEqual([]); // resolved elsewhere: closed without an error
+      // B's keep-local uploaded; A's start blank then found the switch resolved and ended silently.
+      expect(patches(world)).toHaveLength(1);
+      expect(world.cloud.getDoc('uid-b')).not.toBeNull();
+      expect(a.run('LithiumStore.snapshot().pristine')).toBe(false);
+      expect(backups(world)).toEqual([]);
+      for (const page of [a, b]) {
+        expect(conflictOf(page)).toBeNull();
+        expect(dialogOpen(page)).toBe(false);
+      }
+      expect(json(a, '__toasts')).toEqual([]);
     });
 
     it('start blank refuses when another page changed the sync view during the lock wait', async () => {
@@ -735,7 +752,10 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
       holdStorageRead(a, 2, { after: true });
       $(a, 'sync-conflict-use-cloud').click();
       await world.clock.advance(200);
-      await S.runSettled(world, b, "LithiumStore.updateSync((view) => ({ ...view, syncedCid: 'moved-by-b' }), { sessionId: LithiumStore.readAuth().sessionId })");
+      // Every page's sync view write waits for the sync lock A's task holds (stage 3b A2-4), so the
+      // change comes from a writer outside it (a raw write, as a page of an older version would make);
+      // the view check stays the defence.
+      await S.runSettled(world, b, rawSyncWrite("syncedCid: 'moved-by-b'"));
 
       a.run('__release()');
       for (let waited = 0; a.run('_conflictResolving') && waited < 20000; waited += 50) await world.clock.advance(50);
@@ -757,7 +777,8 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
       $(a, 'sync-conflict-use-cloud').click();
       await world.clock.advance(200);
       // Another page names the new account in the sync view (it resolved the switch).
-      await S.runSettled(world, b, "LithiumStore.updateSync((view) => ({ ...view, baseUid: 'uid-b' }), { sessionId: LithiumStore.readAuth().sessionId })");
+      // A raw write (see the test above): a same-version page waits for A's sync lock.
+      await S.runSettled(world, b, rawSyncWrite("baseUid: 'uid-b'"));
       await world.clock.advance(200);
       expect(conflictOf(a)).toBeNull(); // the resolved-switch rule
 

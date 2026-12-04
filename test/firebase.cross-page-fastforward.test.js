@@ -152,28 +152,67 @@ describe('R-DC1: cross-page descendant fast-forward', () => {
     expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
   });
 
-  it('400 FAILED_PRECONDITION after another page uploaded mid-flight: fast-forwards, the re-PATCH succeeds', async () => {
+  // Stage 3b A2-1 (D16): another page can no longer upload while A's PATCH is in flight; its upload
+  // waits for the sync lock A's task holds and follows A's (the former 400-and-fast-forward race).
+  it('another page\'s upload waits for an upload in flight and lands on top of it', async () => {
     const { world, pages: [a, b] } = await signedInPages(2);
     const req0 = world.cloud.requests.length;
     const gate = gateNextPatch(world);
 
     await S.runSettled(world, a, editItem('l1', { name: 'FromA' }));
-    await advanceUntil(world, () => gate.held); // A's PATCH (precondition T0) is held
-    // B edits on top and uploads (its baseline is current): cloud and stored view move to B's record.
+    await advanceUntil(world, () => gate.held); // A's PATCH is held, A's task keeps the sync lock
     await S.runSettled(world, b, editItem('l2', { name: 'FromB' }));
     await world.clock.advance(S.DEBOUNCE_MS * 3);
-    expect(cloudNames(world)).toEqual(['FromA', 'FromB']);
-    // A edits again: its record is a dirty descendant of B's uploaded one.
-    await S.runSettled(world, a, editItem('l1', { name: 'FromA2' }));
+    // The held PATCH reaches the cloud double only once released: nothing else was sent (B waits).
+    expect(opsSince(world, req0)).toEqual([]);
+    expect(cloudNames(world)).toEqual(['One', 'Two']);
+
     gate.release();
     await world.clock.advance(S.DEBOUNCE_MS * 4);
 
+    expect(opsSince(world, req0)).toEqual(['PATCH', 'PATCH']);
     expect(conflictOf(a)).toBeNull();
     expect(conflictOf(b)).toBeNull();
-    expect(cloudNames(world)).toEqual(['FromA2', 'FromB']);
+    expect(cloudNames(world)).toEqual(['FromA', 'FromB']);
     expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
-    const patches = world.cloud.requests.slice(req0).filter((r) => r.op === 'PATCH');
-    expect(patches.length).toBe(3); // A's rejected one, B's, A's retry
+  });
+
+  it('two pages never run sync task bodies concurrently', async () => {
+    const { world, pages } = await signedInPages(2);
+    const spans = [];
+    for (const page of pages) {
+      page.run(`(() => {
+        globalThis.__spans = [];
+        const wrap = (name) => {
+          const orig = globalThis[name];
+          globalThis[name] = async function (...args) {
+            const span = { in: Date.now(), out: null };
+            __spans.push(span);
+            try { return await orig.apply(this, args); } finally { span.out = Date.now(); }
+          };
+        };
+        wrap('_uploadTask');
+        wrap('_pullCore');
+      })()`);
+    }
+    // Both pages edit, upload and pull back and forth with their timers interleaved.
+    for (let round = 0; round < 3; round += 1) {
+      await S.runSettled(world, pages[0], editItem('l1', { name: `A${round}` }));
+      await world.clock.advance(300);
+      await S.runSettled(world, pages[1], editItem('l2', { name: `B${round}` }));
+      await world.clock.advance(S.DEBOUNCE_MS - 200);
+      pages[1].run("syncFromCloud().catch(() => {})");
+      await world.clock.advance(S.DEBOUNCE_MS * 3);
+    }
+    for (const page of pages) spans.push(...json(page, '__spans').map((x) => ({ ...x, page: page.id })));
+    expect(spans.filter((x) => x.page === pages[0].id).length).toBeGreaterThan(0);
+    expect(spans.filter((x) => x.page === pages[1].id).length).toBeGreaterThan(0);
+    for (const x of spans) expect(x.out).not.toBeNull();
+    const other = (x) => spans.filter((y) => y.page !== x.page);
+    for (const x of spans) {
+      for (const y of other(x)) expect(x.out <= y.in || y.out <= x.in, JSON.stringify([x, y])).toBe(true);
+    }
+    expect(cloudNames(world)).toEqual(['A2', 'B2']);
   });
 
   it('a third device changed the cloud (GET time != stored baseline): still a conflict', async () => {
@@ -275,12 +314,16 @@ describe('R-DC1: cross-page descendant fast-forward', () => {
     const t1 = world.cloud.getDoc(S.UID).updateTime;
     expect(stale).not.toBe(t1);
     // Another page's view now names another account; A gets this sync event.
-    await S.runSettled(world, b, "LithiumStore.updateSync((view) => ({ ...view, baseUid: 'other-uid' }), { sessionId: LithiumStore.readAuth().sessionId })");
+    await S.runSettled(world, b, "LithiumStore.withSyncLock((syncGrant) => LithiumStore.updateSync((view) => ({ ...view, baseUid: 'other-uid' }), { sessionId: LithiumStore.readAuth().sessionId, syncGrant })).then((out) => out.value)");
     await world.clock.advance(200);
     expect(memBaseline(a)).toBe(stale); // direction 2 did not adopt it
+    const req0 = world.cloud.requests.length;
     await S.runSettled(world, a, editItem('l1', { name: 'FromA' }));
     await world.clock.advance(S.DEBOUNCE_MS * 3);
-    expect(conflictOf(a)).not.toBeNull(); // the recovery pull compared
+    // Stage 3b A0-6 item 6: the upload task judges the switch from its in-lock storage read (the
+    // stored view names another account): an automatic upload is switch-pending, sends nothing.
+    expect(opsSince(world, req0)).toEqual([]);
+    expect(conflictOf(a)).toBeNull();
     expect(cloudNames(world)).toEqual(['One', 'FromB']);
   });
 
@@ -372,7 +415,7 @@ describe('R-DC2: a stale pending conflict is dropped', () => {
     // backstop path could leave it, so that rule does not apply and the gate is reached alone.
     a.run(`_baselineUid = ${JSON.stringify(S.UID)}`);
     const newer = '2099-01-01T00:00:00.000001Z';
-    await S.runSettled(world, b, `LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(newer)} }, baseUid: ${JSON.stringify(S.UID)}, syncedCid: LithiumStore.snapshot().cid }), { sessionId: LithiumStore.readAuth().sessionId })`);
+    await S.runSettled(world, b, `LithiumStore.withSyncLock((syncGrant) => LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(newer)} }, baseUid: ${JSON.stringify(S.UID)}, syncedCid: LithiumStore.snapshot().cid }), { sessionId: LithiumStore.readAuth().sessionId, syncGrant })).then((out) => out.value)`);
     await world.clock.advance(S.DEBOUNCE_MS);
 
     expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
@@ -398,7 +441,7 @@ describe('R-DC2: a stale pending conflict is dropped', () => {
     const pending = conflictOf(a);
     const raw = which === 0 ? pending.cloudRaw : S.STALE_UPDATE_TIME;
     // A view naming A's record as synced, but not newer than what the conflict saw.
-    await S.runSettled(world, b, `LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(raw)} }, baseUid: ${JSON.stringify(S.UID)}, syncedCid: LithiumStore.snapshot().cid }), { sessionId: LithiumStore.readAuth().sessionId })`);
+    await S.runSettled(world, b, `LithiumStore.withSyncLock((syncGrant) => LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(raw)} }, baseUid: ${JSON.stringify(S.UID)}, syncedCid: LithiumStore.snapshot().cid }), { sessionId: LithiumStore.readAuth().sessionId, syncGrant })).then((out) => out.value)`);
     await world.clock.advance(200);
     expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
     expect(conflictOf(a)).not.toBeNull();
@@ -463,7 +506,7 @@ describe('R-DC2: the store gate', () => {
     await states[state](world, a, b);
 
     const newer = '2099-01-01T00:00:00.000001Z';
-    await S.runSettled(world, b, `LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(newer)} }, baseUid: ${JSON.stringify(S.UID)}, syncedCid: ${JSON.stringify(storedRecord(world).cid)} }), { sessionId: LithiumStore.readAuth().sessionId })`);
+    await S.runSettled(world, b, `LithiumStore.withSyncLock((syncGrant) => LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(newer)} }, baseUid: ${JSON.stringify(S.UID)}, syncedCid: ${JSON.stringify(storedRecord(world).cid)} }), { sessionId: LithiumStore.readAuth().sessionId, syncGrant })).then((out) => out.value)`);
     await world.clock.advance(200);
 
     expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
@@ -530,7 +573,7 @@ describe('_afterSyncEvent: the overlapped-read retry', () => {
   }
   const newer = '2099-01-01T00:00:00.000001Z';
   // B writes a newer baseline of this account; A's record is its synced one (direction 2 adopts it).
-  const writeNewerView = (world, b, syncedCid) => S.runSettled(world, b, `LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(newer)} }, baseUid: ${JSON.stringify(S.UID)}${syncedCid ? `, syncedCid: ${JSON.stringify(syncedCid)}` : ''} }), { sessionId: LithiumStore.readAuth().sessionId })`);
+  const writeNewerView = (world, b, syncedCid) => S.runSettled(world, b, `LithiumStore.withSyncLock((syncGrant) => LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(newer)} }, baseUid: ${JSON.stringify(S.UID)}${syncedCid ? `, syncedCid: ${JSON.stringify(syncedCid)}` : ''} }), { sessionId: LithiumStore.readAuth().sessionId, syncGrant })).then((out) => out.value)`);
 
   it('an overlapped first read is retried and adopted', async () => {
     const { world, pages: [a, b] } = await signedInPages(2);
@@ -580,7 +623,7 @@ describe('R-DC1 direction 2: store gates', () => {
     const before = memBaseline(a);
     // A newer view for this account whose synced cid is A's record (A would adopt it otherwise).
     const newer = '2026-06-01T00:00:00.000001Z';
-    await S.runSettled(world, b, `LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(newer)} }, baseUid: ${JSON.stringify(S.UID)} }), { sessionId: LithiumStore.readAuth().sessionId })`);
+    await S.runSettled(world, b, `LithiumStore.withSyncLock((syncGrant) => LithiumStore.updateSync((view) => ({ ...view, baseline: { kind: 'known', raw: ${JSON.stringify(newer)} }, baseUid: ${JSON.stringify(S.UID)} }), { sessionId: LithiumStore.readAuth().sessionId, syncGrant })).then((out) => out.value)`);
     await world.clock.advance(200);
     expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
     expect(memBaseline(a)).toBe(before);

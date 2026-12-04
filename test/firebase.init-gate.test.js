@@ -264,10 +264,12 @@ describe('a conflict choice refused during initialization (0.5)', () => {
     net.log.length = 0;
     return booted;
   }
+  // The n-th storage read of the tasks (stage 3b A2-6: readConsistent, the dequeue guard's first)
+  // finds the store initializing.
   function initializeOnRead(store, n) {
-    const real = store.readSyncView;
+    const real = store.readConsistent;
     let reads = 0;
-    store.readSyncView = async () => {
+    store.readConsistent = async () => {
       reads += 1;
       if (reads === n) store.setStatus(INITIALIZING);
       return real();

@@ -7,6 +7,7 @@ import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
 import { jsonResponse } from './helpers/mockFetch.js';
 import { setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute } from './helpers/setupSignedInFirebase.js';
 import { bootRealStore } from './helpers/firebaseRealStore.js';
+import { granted } from './helpers/syncLockWrites.js';
 
 // Stage 3a Task 3 (D8, spec §10.3; addendum A3-1, A3-1b, D row 13): replace, updateSync and
 // resetToDefaults compare the caller's sessionId with the lithium_auth read in the data lock; a
@@ -50,7 +51,7 @@ describe('replace: sessionId CAS (A3-1)', () => {
   it('replace with a stale sessionId is session-changed with zero writes', async () => {
     const store = await loaded(signedIn('s2'));
     const sync = vi.fn(adopt);
-    expect(await store.replace(cloudFields(), { expectedCid: 'c3', sync, sessionId: 's1' })).toEqual({ status: 'session-changed' });
+    expect(await granted(store).replace(cloudFields(), { expectedCid: 'c3', sync, sessionId: 's1' })).toEqual({ status: 'session-changed' });
     expect(sync).not.toHaveBeenCalled();
     expect(h.writes()).toBe(0);
     expect(h.events).toEqual([]);
@@ -58,7 +59,7 @@ describe('replace: sessionId CAS (A3-1)', () => {
 
   it('replace with the stored sessionId writes as before', async () => {
     const store = await loaded(signedIn('s1'));
-    const r = await store.replace(cloudFields(), { expectedCid: 'c3', sync: adopt, sessionId: 's1' });
+    const r = await granted(store).replace(cloudFields(), { expectedCid: 'c3', sync: adopt, sessionId: 's1' });
     expect(r.status).toBe('ok');
     expect(h.cs._data.lithium_data.fields.items[0].name).toBe('Cloud');
   });
@@ -67,11 +68,11 @@ describe('replace: sessionId CAS (A3-1)', () => {
     let store = await loaded({ ...signedIn('s2'), lithium_data: record({ schema: 2 }) });
     // A read-only page refuses before the lock; an invalid record read in the lock is aborted
     // before the session (A3-1 order: recordProblem, session, expectedCid).
-    expect((await store.replace(cloudFields(), { expectedCid: 'c3', sync: adopt, sessionId: 's1' })).status).toBe('read-only');
+    expect((await granted(store).replace(cloudFields(), { expectedCid: 'c3', sync: adopt, sessionId: 's1' })).status).toBe('read-only');
     unloadStoreModule();
     loadStoreModule({ storage: createMockChromeStorage().storage });
     store = await loaded(signedIn('s2'));
-    expect(await store.replace(cloudFields(), { expectedCid: 'moved', sync: adopt, sessionId: 's1' })).toEqual({ status: 'session-changed' });
+    expect(await granted(store).replace(cloudFields(), { expectedCid: 'moved', sync: adopt, sessionId: 's1' })).toEqual({ status: 'session-changed' });
     expect(h.writes()).toBe(0);
   });
 
@@ -81,21 +82,21 @@ describe('replace: sessionId CAS (A3-1)', () => {
     ['a newer-schema lithium_auth', { lithium_auth: { ...authRecord({ sessionId: 's1' }), schema: 99 } }],
   ])('%s reads as sessionId null', async (_, seed) => {
     const store = await loaded(seed);
-    expect(await store.replace(cloudFields(), { expectedCid: 'c3', sync: adopt, sessionId: 's1' })).toEqual({ status: 'session-changed' });
+    expect(await granted(store).replace(cloudFields(), { expectedCid: 'c3', sync: adopt, sessionId: 's1' })).toEqual({ status: 'session-changed' });
     expect(h.writes()).toBe(0);
-    expect((await store.replace(cloudFields(), { expectedCid: 'c3', sync: adopt, sessionId: null })).status).toBe('ok');
+    expect((await granted(store).replace(cloudFields(), { expectedCid: 'c3', sync: adopt, sessionId: null })).status).toBe('ok');
   });
 
   it('a signed-out lithium_auth keeps its sessionId', async () => {
     const store = await loaded({ lithium_auth: authRecord({ signedOut: true, sessionId: 'out' }) });
-    expect((await store.replace(cloudFields(), { expectedCid: 'c3', sync: adopt, sessionId: null })).status).toBe('session-changed');
-    expect((await store.replace(cloudFields(), { expectedCid: 'c3', sync: adopt, sessionId: 'out' })).status).toBe('ok');
+    expect((await granted(store).replace(cloudFields(), { expectedCid: 'c3', sync: adopt, sessionId: null })).status).toBe('session-changed');
+    expect((await granted(store).replace(cloudFields(), { expectedCid: 'c3', sync: adopt, sessionId: 'out' })).status).toBe('ok');
   });
 
   it('replace waiting for the lock fails CAS after an account switch and writes nothing', async () => {
     const store = await loaded(signedIn('s1'));
     const held = await h.client.acquire('data', { holderId: 'other-page' });
-    const pending = store.replace(cloudFields(), { expectedCid: 'c3', sync: adopt, sessionId: 's1' });
+    const pending = granted(store).replace(cloudFields(), { expectedCid: 'c3', sync: adopt, sessionId: 's1' });
     // The holder switches the account (what its updateAuth writes under this lock).
     h.cs._data.lithium_auth = authRecord({ sessionId: 's-c', uid: 'uid-c', seq: 2 });
     const before = JSON.stringify(h.cs._data);
@@ -111,7 +112,7 @@ describe('updateSync: sessionId CAS (A3-1)', () => {
   it('updateSync with a stale sessionId writes nothing', async () => {
     const store = await loaded({ ...viewKeys, ...signedIn('s2') });
     const mutator = vi.fn((v) => ({ ...v, syncedCid: null }));
-    expect(await store.updateSync(mutator, { sessionId: 's1' })).toEqual({ status: 'session-changed' });
+    expect(await granted(store).updateSync(mutator, { sessionId: 's1' })).toEqual({ status: 'session-changed' });
     expect(mutator).not.toHaveBeenCalled();
     expect(h.writes()).toBe(0);
     expect(h.cs._data.lithium_sync.syncedCid).toBe('c2');
@@ -123,21 +124,21 @@ describe('updateSync: sessionId CAS (A3-1)', () => {
     h.cs._data.lithium_data = { schema: 1, junk: true };
     h.cs._data.lithium_auth = authRecord({ sessionId: 's2', seq: 2 });
     const mutator = vi.fn((v) => v);
-    expect(await store.updateSync(mutator, { sessionId: 's1' })).toEqual({ status: 'aborted', reason: 'record-invalid' });
+    expect(await granted(store).updateSync(mutator, { sessionId: 's1' })).toEqual({ status: 'aborted', reason: 'record-invalid' });
     expect(mutator).not.toHaveBeenCalled();
     expect(h.writes()).toBe(0);
   });
 
   it('updateSync with the stored sessionId writes the view', async () => {
     const store = await loaded({ ...viewKeys, ...signedIn('s1') });
-    expect(await store.updateSync((v) => ({ ...v, syncedCid: null }), { sessionId: 's1' }))
+    expect(await granted(store).updateSync((v) => ({ ...v, syncedCid: null }), { sessionId: 's1' }))
       .toEqual({ status: 'ok', view: { ...VIEW, syncedCid: null } });
   });
 
   it('updateSync waiting for the lock fails CAS after a sign-out and writes nothing', async () => {
     const store = await loaded({ ...viewKeys, ...signedIn('s1') });
     const held = await h.client.acquire('data', { holderId: 'other-page' });
-    const pending = store.updateSync((v) => ({ ...v, syncedCid: null }), { sessionId: 's1' });
+    const pending = granted(store).updateSync((v) => ({ ...v, syncedCid: null }), { sessionId: 's1' });
     h.cs._data.lithium_auth = authRecord({ signedOut: true, sessionId: 's-out', seq: 2 });
     held.release();
 
@@ -147,7 +148,7 @@ describe('updateSync: sessionId CAS (A3-1)', () => {
 });
 
 describe('resetToDefaults: sessionId CAS (A3-1b)', () => {
-  const reset = (store, sessionId) => store.resetToDefaults({
+  const reset = (store, sessionId) => granted(store).resetToDefaults({
     expectedCid: 'c3', expectedView: VIEW, sessionId, uid: 'u1', baseline: { kind: 'absent' },
   });
 
@@ -163,13 +164,13 @@ describe('sessionId is required (D row 13)', () => {
   it('replace, updateSync and resetToDefaults reject a missing or empty sessionId', async () => {
     const store = await loaded(signedIn('s1'));
     for (const sessionId of [undefined, '', 5]) {
-      await expect(store.replace(cloudFields(), { expectedCid: 'c3', sync: adopt, sessionId })).rejects.toThrow(TypeError);
-      await expect(store.updateSync((v) => v, { sessionId })).rejects.toThrow(TypeError);
-      await expect(store.resetToDefaults({
+      await expect(granted(store).replace(cloudFields(), { expectedCid: 'c3', sync: adopt, sessionId })).rejects.toThrow(TypeError);
+      await expect(granted(store).updateSync((v) => v, { sessionId })).rejects.toThrow(TypeError);
+      await expect(granted(store).resetToDefaults({
         expectedCid: 'c3', expectedView: VIEW, sessionId, uid: 'u1', baseline: { kind: 'absent' },
       })).rejects.toThrow(TypeError);
     }
-    await expect(store.updateSync((v) => v)).rejects.toThrow(TypeError);
+    await expect(granted(store).updateSync((v) => v)).rejects.toThrow(TypeError);
     expect(h.writes()).toBe(0);
   });
 });
@@ -285,14 +286,17 @@ describe('firebase.js callers pass the session (A3-2)', () => {
     globalThis.items = [{ id: 'local-edit' }];
 
     expect(await fb.syncToCloud({ force: true })).toMatchObject({ ok: true });
-    expect(store.calls.updateSync.slice(before).map((c) => c.sessionId)).toEqual([sessionId]);
+    // The write before the PATCH (stage 3b A2-8) and the adoption.
+    expect(store.calls.updateSync.slice(before).map((c) => c.sessionId)).toEqual([sessionId, sessionId]);
   });
 
   it('re-landing after consent stops silently when the session changed', async () => {
     const fb = loadFirebaseModule();
     await setupSignedInFirebase(fb);
     const store = globalThis.LithiumStore;
-    store.quarantine = { get: () => ({ origin: 'cloud', consent: 'continue' }) };
+    const record = { origin: 'cloud', consent: { at: 1, rawHash: null } };
+    store.quarantine = { get: () => record };
+    store.quarantineRecord = record; // the in-lock read of the 'reland' task (stage 3b A2-5)
     store.nextReplaceResult = { status: 'session-changed' };
     const warn = vi.mocked(console.warn);
     warn.mockClear();

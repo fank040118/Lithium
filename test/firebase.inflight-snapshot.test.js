@@ -221,7 +221,8 @@ describe('recording the in-flight snapshot (§6.3)', () => {
     net.patch = async () => jsonResponse(200, {});
     await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'firestore' });
     expect(inflight(fb)).toMatchObject({ cidAtStart: cidOf(LOCAL_ITEMS) });
-    expect(inflight(fb).snap.items).toEqual(LOCAL_ITEMS);
+    // The payload's fields: the stored record's, normalized (stage 3b A2-7).
+    expect(inflight(fb).snap.items).toEqual(globalThis.LithiumNormalize.normalize({ items: LOCAL_ITEMS }, 'local').fields.items);
   });
 
   it('a definite HTTP error does not record; a later successful PATCH clears the snapshot', async () => {

@@ -11,6 +11,7 @@ import {
   storedBaseUid,
 } from './helpers/setupSignedInFirebase.js';
 import { authRecord } from './helpers/seedStoreRecords.js';
+import { granted } from './helpers/syncLockWrites.js';
 
 // Stage 2 Task 14: firebase.js writes the baseline and the sync metadata ONLY through
 // LithiumStore.updateSync and reads them ONLY through LithiumStore.readSyncView (the store owns the
@@ -54,11 +55,12 @@ describe('adoption through updateSync', () => {
     expect(await fb.syncToCloud({ force: true })).toMatchObject({ ok: true, skipped: false });
 
     expect(log).toEqual(['PATCH']);
-    expect(globalThis.LithiumStore.calls.updateSync.length - updates).toBe(1);
+    // Stage 3b A2-8: the write before the PATCH (under the task's sync grant), then the adoption.
+    expect(globalThis.LithiumStore.calls.updateSync.length - updates).toBe(2);
     const syncSets = setSpy.mock.calls.map(([v]) => v).filter(touchesSyncKeys);
-    expect(syncSets).toHaveLength(1);
-    expect(Object.keys(syncSets[0])).toEqual(['lithium_sync']);
-    expect(syncSets[0].lithium_sync).toMatchObject({
+    expect(syncSets).toHaveLength(2);
+    expect(Object.keys(syncSets[1])).toEqual(['lithium_sync']);
+    expect(syncSets[1].lithium_sync).toMatchObject({
       baseline: { kind: 'known', raw: PATCH_TS }, baseUid: TEST_UID, syncedCid: globalThis.LithiumStore.snapshot().cid,
     });
   });
@@ -71,7 +73,8 @@ describe('adoption through updateSync', () => {
     const { storage } = await setupSignedInFirebase(fb);
     const store = globalThis.LithiumStore;
     const sessionId = store.readAuth().sessionId;
-    const ctx = { alive: () => true, sessionId };
+    // The double does not check the grant beyond its presence (stage 3b A2-4).
+    const ctx = { alive: () => true, sessionId, syncGrant: Object.freeze({ lock: 'sync' }) };
     // _adoptCloudVersion is not in the loader's export list: called as the classic-script global.
     const transit = () => storage._data.lithium_sync;
     expect(transit().syncedCid).toEqual(expect.any(String));
@@ -82,13 +85,13 @@ describe('adoption through updateSync', () => {
     expect(transit().syncedCid).toBe(synced);
 
     for (const before of ['other-uid', null]) {
-      await store.updateSync((view) => ({ ...view, baseUid: before, syncedCid: synced }), { sessionId });
+      await granted(store).updateSync((view) => ({ ...view, baseUid: before, syncedCid: synced }), { sessionId });
       expect(await globalThis._adoptCloudVersion(ctx, { kind: 'absent' })).toBe(true);
       expect(transit().syncedCid).toBeNull();
       expect(storedBaseUid(storage)).toBe(TEST_UID);
     }
     // An explicit synced cid is written as given.
-    await store.updateSync((view) => ({ ...view, baseUid: 'other-uid' }), { sessionId });
+    await granted(store).updateSync((view) => ({ ...view, baseUid: 'other-uid' }), { sessionId });
     expect(await globalThis._adoptCloudVersion(ctx, { kind: 'absent' }, { syncedCid: 'given' })).toBe(true);
     expect(transit().syncedCid).toBe('given');
   });
@@ -114,7 +117,7 @@ describe('adoption through updateSync', () => {
   });
 });
 
-describe('§8 re-read through readSyncView', () => {
+describe('§8 re-read through readConsistent (stage 3b A2-6)', () => {
   const KNOWN = () => globalThis._knownBaseline(SEED_UPDATE_TIME);
   const ABSENT = { kind: 'absent' };
   const UNKNOWN = { kind: 'unknown' };
@@ -158,12 +161,12 @@ describe('§8 re-read through readSyncView', () => {
     }
     const mem = { known: KNOWN(), absent: ABSENT, unknown: UNKNOWN }[memKind];
     const getSpy = vi.spyOn(storage.storage.local, 'get');
-    const viewSpy = vi.spyOn(globalThis.LithiumStore, 'readSyncView');
+    const viewSpy = vi.spyOn(globalThis.LithiumStore, 'readConsistent');
 
     const read = await fb._readSyncStorage();
 
     expect(viewSpy).toHaveBeenCalledTimes(1);
-    // The only storage read is the store's own (one get, through readSyncView).
+    // The only storage read is the store's own (one get, through readConsistent).
     expect(getSpy).toHaveBeenCalledTimes(1);
     expect(fb._decideUploadStorage(read, mem)).toBe(expected);
     expect(fb._decideUploadStorage(read, mem, { exemptValueDiff: true })).toBe(exempt);
@@ -172,7 +175,7 @@ describe('§8 re-read through readSyncView', () => {
   it('a sync view read that rejects is storage-unavailable', async () => {
     const fb = loadFirebaseModule();
     await setupSignedInFirebase(fb);
-    globalThis.LithiumStore.readSyncView = async () => { throw new Error('read failed'); };
+    globalThis.LithiumStore.readConsistent = async () => { throw new Error('read failed'); };
     expect(fb._decideUploadStorage(await fb._readSyncStorage(), globalThis._knownBaseline(SEED_UPDATE_TIME)))
       .toBe('storage-unavailable');
   });

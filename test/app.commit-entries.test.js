@@ -355,7 +355,9 @@ describe('cloud landing through replace (D10, review I2)', () => {
     expect(a.run('fbGetSyncConflict()')).toBeNull();
     expect(b.run('fbGetSyncConflict()')).toBeNull();
     expect(stored(world).items).toEqual(S.CLOUD_ITEMS);
-    expect(world.storage.writes.filter((w) => w.area === 'local' && w.keys.includes('lithium_data') && w.file === 'store.js')).toHaveLength(1);
+    // Stage 3b A2-1 (D16): the two forced pulls no longer overlap (the sync lock); B's runs after A's
+    // landing and, forced, lands the same content once more over A's record (no conflict).
+    expect(world.storage.writes.filter((w) => w.area === 'local' && w.keys.includes('lithium_data') && w.file === 'store.js')).toHaveLength(2);
     await world.clock.advance(100);
     expect(S.gridNames(a)).toEqual(['CloudBeta', 'CloudGamma']);
     expect(S.gridNames(b)).toEqual(['CloudBeta', 'CloudGamma']);

@@ -92,6 +92,7 @@
         sessionChanged: 'Another tab just signed in or out; this page now follows it.',
         signOutFailed: 'Could not sign out; you are still signed in. Please try again.',
         sessionExpired: 'Your session expired and you were signed out. Please sign in again.',
+        syncBusy: 'Another tab is syncing. Please wait a moment.',
       },
 
       dialog: {

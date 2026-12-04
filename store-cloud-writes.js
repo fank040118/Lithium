@@ -110,7 +110,8 @@
     // the cid read under the lock is `expectedCid` and the sessionId of the lithium_auth read there
     // is `sessionId` (D8, A3-1; required: the session the caller's task began in, or null).
     // `sync(prevView) -> nextView`; the store sets its syncedCid. `quarantine`: { droppedCount, raw }
-    // for a cloud lossy landing. `syncGrant`: the caller's sync lock grant (review I7).
+    // for a cloud lossy landing. `syncGrant`: the caller's sync lock grant (review I7), required
+    // (stage 3b A2-4: a TypeError without it).
     // `markCloudReland` (stage 3b A2-5, S4): as updateSync's, not with `quarantine`.
     // Checks in the lock, each with zero writes: record, session, cid.
     // Resolves { status: 'ok' | 'local-changed' | 'session-changed' | 'aborted' | 'read-only'
@@ -122,6 +123,7 @@
       if (!isPlainObject(fields)) throw new TypeError('LithiumStore.replace: fields must be an object');
       if (typeof sync !== 'function') throw new TypeError('LithiumStore.replace: sync must be a function');
       ctx.writers.checkSessionId('replace', sessionId);
+      ctx.writers.checkSyncGrant('replace', syncGrant);
       if (!status().canWrite) return ctx.writers.readOnlyResult();
       const out = await ctx.writers.withWriteLock({ syncGrant }, (grant, area) => replaceLocked(grant, area, fields, {
         expectedCid, sync, sessionId, syntheticCloud: syntheticCloud === true, cloudLossy, syncGrant,
@@ -188,9 +190,10 @@
     // | 'read-only' | 'lock-unavailable' | 'lock-timeout' | 'lock-lost' | 'write-failed'
     // | 'write-unknown', reason?, readOnlyReason? }. `baseline`: the empty cloud's Absent or Known
     // baseline. A grant lost after the issue is judged like a commit (verdictAfterLostGrant).
-    // `sessionId`: required, as for replace (addendum A3-1b).
+    // `sessionId`: required, as for replace (addendum A3-1b); so is `syncGrant` (stage 3b A2-4).
     async function resetToDefaults({ expectedCid, expectedView, sessionId, uid, baseline, syncGrant = null } = {}) {
       ctx.writers.checkSessionId('resetToDefaults', sessionId);
+      ctx.writers.checkSyncGrant('resetToDefaults', syncGrant);
       if (typeof expectedCid !== 'string' || expectedCid === '') throw new TypeError('LithiumStore.resetToDefaults: expectedCid must be a non-empty string');
       if (!isPlainObject(expectedView)) throw new TypeError('LithiumStore.resetToDefaults: expectedView must be a sync view');
       if (typeof uid !== 'string' || uid === '') throw new TypeError('LithiumStore.resetToDefaults: uid must be a non-empty string');

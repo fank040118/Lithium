@@ -90,6 +90,13 @@ function authViewOf(raw) {
 const LEGACY_AUTH_KEYS = ['_fb_refresh', '_fb_uid', '_fb_email_verified', '_fb_email'];
 
 // The store's sessionId argument rule and the sessionId of the stored lithium_auth (null when none).
+// As the store (stage 3b A2-4): a sync view write without the sync task's grant is a TypeError.
+function checkSyncGrant(name, syncGrant) {
+  if (!syncGrant || typeof syncGrant !== 'object') {
+    throw new TypeError(`LithiumStore.${name}: syncGrant (the sync task's sync lock grant) is required`);
+  }
+}
+
 function checkSessionId(name, sessionId) {
   if (!(sessionId === null || (typeof sessionId === 'string' && sessionId !== ''))) {
     throw new TypeError(`globalsStore.${name}: sessionId must be a non-empty string or null`);
@@ -137,7 +144,8 @@ export function installGlobalsStore() {
     nextReplaceResult: null,
     // The record's editTs as snapshot() reports it (a test sets it, as a commit would stamp it).
     editTs: 0,
-    async replace(fields, { expectedCid, sessionId, sync, syntheticCloud = false, quarantine = null } = {}) {
+    async replace(fields, { expectedCid, sessionId, sync, syntheticCloud = false, quarantine = null, syncGrant } = {}) {
+      checkSyncGrant('replace', syncGrant);
       checkSessionId('replace', sessionId);
       calls.replace.push({ fields, expectedCid, sessionId, syntheticCloud, quarantine });
       if (store.nextReplaceResult) {
@@ -169,8 +177,9 @@ export function installGlobalsStore() {
       if (engineName && typeof globalThis.getSelectedEngine === 'function') engineName.textContent = globalThis.getSelectedEngine().name;
       return { status: 'ok', cid };
     },
-    async updateSync(mutator, { sessionId } = {}) {
+    async updateSync(mutator, { sessionId, syncGrant } = {}) {
       checkSessionId('updateSync', sessionId);
+      checkSyncGrant('updateSync', syncGrant);
       calls.updateSync.push({ mutator, sessionId });
       if ((await storedSessionId()) !== sessionId) return { status: 'session-changed' };
       let set;

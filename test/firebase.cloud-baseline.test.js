@@ -162,12 +162,14 @@ describe('baseline adoption / _clearAuth storage writes (I1)', () => {
 
     await fb.syncToCloud({ force: true });
 
+    // The write before the PATCH (stage 3b A2-8) leaves the view as it was; the adoption is the second.
     const baselineSets = setSpy.mock.calls.map(([v]) => v).filter((v) => 'lithium_sync' in v);
-    expect(baselineSets).toHaveLength(1);
-    expect(baselineSets[0].lithium_sync).toMatchObject({
+    expect(baselineSets).toHaveLength(2);
+    const adoption = baselineSets[1];
+    expect(adoption.lithium_sync).toMatchObject({
       baseline: { kind: 'known', raw: PATCH_TS }, baseUid: TEST_UID, syncedCid: globalThis.LithiumStore.snapshot().cid,
     });
-    for (const k of [RAW_KEY, MS_KEY, '_fb_sync_baseline_uid', 'lithium_sync_transit']) expect(baselineSets[0]).not.toHaveProperty(k);
+    for (const k of [RAW_KEY, MS_KEY, '_fb_sync_baseline_uid', 'lithium_sync_transit']) expect(adoption).not.toHaveProperty(k);
   });
 
   // Stage 2 Task 14 (spec §17 row 10): sign-out makes the stored baseline Unknown in one write

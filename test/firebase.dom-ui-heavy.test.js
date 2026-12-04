@@ -234,7 +234,7 @@ describe('_handleSyncBtn', () => {
     await callPromise;
 
     expect(globalThis._runPullTask).toHaveBeenCalledTimes(1);
-    expect(globalThis._runPullTask).toHaveBeenCalledWith({ mode: 'forced', trigger: 'manual-pull' });
+    expect(globalThis._runPullTask).toHaveBeenCalledWith({ mode: 'forced', trigger: 'manual-pull', manual: true });
     expect(globalThis.syncFromCloud).not.toHaveBeenCalled();
     expect(showToast).toHaveBeenCalledWith('toast.syncDownloaded', 'default');
     expect(globalThis._updateSyncUI).toHaveBeenCalled();

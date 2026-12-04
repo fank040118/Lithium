@@ -68,7 +68,7 @@ function holdLandingWrite(storage) {
 
 async function editDuringLanding(fb, hold) {
   await hold.reached;
-  globalThis.items = [...globalThis.items, { id: 'edit-during-landing' }];
+  globalThis.items = [...globalThis.items, canonLink('edit-during-landing')];
   fb.scheduleSyncToCloud();
   hold.release();
 }
@@ -120,7 +120,7 @@ describe('an edit during a landing keeps its own cid (D16)', () => {
 
     await vi.advanceTimersByTimeAsync(2000);
     expect(patches).toHaveLength(1);
-    expect(patches[0].items).toEqual([canonLink('cloud'), { id: 'edit-during-landing' }]);
+    expect(patches[0].items).toEqual([canonLink('cloud'), canonLink('edit-during-landing')]);
     expect(fb._isDirty()).toBe(false);
   });
 
@@ -153,7 +153,7 @@ describe('an edit during a landing keeps its own cid (D16)', () => {
     // schedule was suppressed; the landing must re-queue the upload.
     await vi.advanceTimersByTimeAsync(2000);
     expect(patches).toHaveLength(1);
-    expect(patches[0].items).toEqual([canonLink('cloud'), { id: 'edit-during-landing' }]);
+    expect(patches[0].items).toEqual([canonLink('cloud'), canonLink('edit-during-landing')]);
   });
 
   // The cloud item is sparse on purpose: LithiumNormalize reshapes it (changed, not lossy),
@@ -202,7 +202,7 @@ describe('an edit during a landing keeps its own cid (D16)', () => {
       expect(patches).toHaveLength(1);
       expect(patches[0].items).toEqual([
         canonLink('cloud'),
-        { id: 'edit-during-landing' },
+        canonLink('edit-during-landing'),
       ]);
       expect(fb._isDirty()).toBe(false);
     });
@@ -258,7 +258,7 @@ describe('recovery pull (internal pull inside an upload task): an edit during it
     // The landing did not mark the edit clean: the retry PATCH in the same
     // hold carried it.
     expect(patches).toHaveLength(1);
-    expect(patches[0].items).toEqual([canonLink('local'), { id: 'edit-during-landing' }]);
+    expect(patches[0].items).toEqual([canonLink('local'), canonLink('edit-during-landing')]);
     expect(fb._isDirty()).toBe(false);
     await vi.advanceTimersByTimeAsync(10000);
     expect(patches).toHaveLength(1);

@@ -75,7 +75,7 @@ async function seedDirty(fb, storage, items = [canonLink('local')]) {
 }
 
 async function editLocally(fb, id) {
-  globalThis.items = [...(globalThis.items || []), { id }];
+  globalThis.items = [...(globalThis.items || []), canonLink(id)];
   fb.scheduleSyncToCloud();
 }
 
@@ -407,7 +407,7 @@ describe('I4: the synchronous block after the last await', () => {
     tokenGate.resolve(tokenResponse());
 
     await expect(upload).resolves.toMatchObject({ ok: true, skipped: false });
-    expect(patchedItems(patches[0])).toEqual([canonLink('local'), { id: 'during-refresh' }]);
+    expect(patchedItems(patches[0])).toEqual([canonLink('local'), canonLink('during-refresh')]);
     expect(fb._isDirty()).toBe(false);
 
     // The edit's own debounce finds a clean state: no second PATCH.
@@ -441,7 +441,7 @@ describe('I4: the synchronous block after the last await', () => {
     await vi.advanceTimersByTimeAsync(2000);
     await flush();
     expect(count(log, 'PATCH')).toBe(2);
-    expect(patchedItems(patches[1])).toEqual([canonLink('local'), { id: 'during-patch' }]);
+    expect(patchedItems(patches[1])).toEqual([canonLink('local'), canonLink('during-patch')]);
     expect(preconditionOf(patches[1].url)).toEqual({ updateTime: PATCH_TS });
     expect(fb._isDirty()).toBe(false);
   });
@@ -455,12 +455,11 @@ describe('Review Focus 4: an unpersisted baseline is never used as a preconditio
     await seedDirty(fb, storage);
     const local = storage.storage.local;
     const realSet = local.set;
-    let failNext = true;
+    // The second sync write of the upload fails: the adoption after the PATCH (the first is the
+    // write before it, stage 3b A2-8).
+    let syncWrites = 0;
     local.set = async (values) => {
-      if (failNext && 'lithium_sync' in values) {
-        failNext = false;
-        throw new Error('quota');
-      }
+      if ('lithium_sync' in values && (syncWrites += 1) === 2) throw new Error('quota');
       return realSet(values);
     };
 
