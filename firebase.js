@@ -1107,11 +1107,13 @@ function _ctxSwitching(ctx) {
 
 // §7.1 condition ③ (S3): the stored baseline account is not the signed-in one
 // (none at all, a device that never synced, or another account), per the
-// task's latest in-lock read (_noteSwitching); outside a task, memory. An
+// task's latest in-lock read (_noteSwitching). Its only callers (_pullCore,
+// _writePending) run after that read, so there is no memory fallback; a read
+// with no sync view leaves it undefined, which counts as not this account (the
+// safe side: ask). An
 // empty cloud then asks before anything local goes into this account.
 function _ctxBaselineNotOwn(ctx) {
-  const baseUid = ctx && ctx.baseUid !== undefined ? ctx.baseUid : _baselineUid;
-  return baseUid !== _uid;
+  return ctx.baseUid !== _uid;
 }
 
 // The record of a readConsistent result in the shape of LithiumStore.snapshot()
@@ -3250,6 +3252,9 @@ async function _pullCore(ctx, {
       _updateSyncUI();
       return { applied: false, outcome: 'blank-ready', baseline, view: read.view };
     }
+    // Before the pristine check (pinned by a test): under a quarantine nothing
+    // is adopted either, pristine or not. Both halves: this page's memory may
+    // not have heard another page's quarantine write yet (the in-lock read).
     if (_storeQuarantined() || read.consistent.quarantined) {
       _syncState = 'idle';
       _updateSyncUI();

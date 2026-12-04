@@ -419,12 +419,12 @@ describe('the first sign-in import ask across pages (A2-4, A2-7, A2-8)', () => {
   });
 
   it.each([
-    ['a sign-out on the other page', async (world, a, b) => { await S.runSettled(world, b, 'fbSignOut()'); }],
-    ['a new session on the other page', async (world, a, b) => {
+    ['a sign-out on the other page', false, async (world, a, b) => { await S.runSettled(world, b, 'fbSignOut()'); }],
+    ['a new session on the other page', true, async (world, a, b) => {
       await S.runSettled(world, b, 'fbSignOut()');
       await S.signInThroughForm(world, b, 'y@example.com');
     }],
-  ])('%s clears the declined ask on every page', async (_n, change) => {
+  ])('%s clears the declined ask on every page', async (_n, newSession, change) => {
     const { world, a, b } = await firstSignIn();
     expect(await S.runSettled(world, a, `fbResolveSyncConflict('not-now', { pendingId: ${JSON.stringify(storedSync(world).pending.id)} })`)).toEqual({ ok: true });
     await world.clock.advance(200);
@@ -436,13 +436,45 @@ describe('the first sign-in import ask across pages (A2-4, A2-7, A2-8)', () => {
 
     // A new session asks afresh (a new id, not declined); a sign-out leaves nothing.
     const pending = storedSync(world).pending;
-    if (pending) {
+    if (newSession) {
+      expect(pending).toMatchObject({ kind: 'import', info: { isAccountSwitch: false } });
       expect(pending.id).not.toBe(declinedId);
       expect(pending.info).not.toHaveProperty('declined');
+    } else {
+      expect(pending).toBeNull();
     }
     for (const page of [a, b]) {
       const mirrored = json(page, 'fbGetSyncConflict()');
       expect(mirrored ? mirrored.declined : undefined).toBeUndefined();
     }
+  });
+
+  // Review (Task 2) m2: the consent's pull runs on every page that hears the quarantine lift; only
+  // the page that records the ask opens it ('consent' is an automatic trigger: a 'kept' pull does
+  // not re-open).
+  it('after the quarantine consent two visible pages open exactly one dialog', async () => {
+    const world = S.newWorld({ accounts });
+    world.storage.seed(seedStoreRecords(S.docFields([L1, L2, { id: 'x', type: 'mystery', name: 'Future' }]), { dirty: true }));
+    const a = await world.openPage();
+    const b = await world.openPage();
+    expect(a.run('LithiumStore.status().quarantined')).toBe(true);
+    await S.signInThroughForm(world, a, 'y@example.com');
+    await world.clock.advance(S.DEBOUNCE_MS * 4);
+    await idle(world, [a, b]);
+    expect(storedSync(world).pending).toBeNull();
+    const r0 = world.cloud.requests.length;
+
+    await S.runSettled(world, a, "handleQuarantineChoice('continue')");
+    await world.clock.advance(S.DEBOUNCE_MS * 4);
+    await idle(world, [a, b]);
+
+    const pending = storedSync(world).pending;
+    expect(pending).toMatchObject({ kind: 'import', info: { isAccountSwitch: false, trigger: 'consent' } });
+    const opened = [a, b].filter(dialogOpen);
+    expect(opened).toHaveLength(1);
+    expect(pageIdOf(opened[0])).toBe(pending.initiator);
+    // The pull that recorded the ask was the only one to write it: the other found it 'kept'.
+    expect(world.cloud.requests.slice(r0).filter((r) => r.op === 'GET')).toHaveLength(2);
+    expect(world.cloud.requests.slice(r0).filter((r) => r.op === 'PATCH')).toHaveLength(0);
   });
 });

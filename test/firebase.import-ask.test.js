@@ -234,6 +234,47 @@ describe('§7.1: an empty cloud asks when the baseline account is not this one (
       expect(fb._getSyncDebugState().firstPullRetryArmed).toBe(false);
     });
 
+    // Review (Task 2) m1: the in-lock read is the guard for a page whose memory has not heard
+    // another page's quarantine write yet; with only this page's status() a first sign-in's pull
+    // would pass and adopt or ask.
+    it('a quarantine only the in-lock read sees stops the pull too', async () => {
+      vi.useFakeTimers();
+      installUiMocks();
+      const fb = loadFirebaseModule();
+      const { storage, net, conflictHook, store } = await signedIn(fb, { baseUid });
+      const readConsistent = store.readConsistent.bind(store);
+      store.readConsistent = async () => ({ ...(await readConsistent()), quarantined: true });
+      expect(store.status().quarantined).toBe(false);
+      const before = storedSync(storage);
+
+      await firstPull(fb, { trigger: 'startup', force: true });
+
+      expect(net.gets).toBe(1);
+      expect(storedSync(storage)).toEqual(before);
+      expect(conflictHook).not.toHaveBeenCalled();
+      expect(net.patches).toEqual([]);
+    });
+
+    // Review (Task 2) m3: the quarantine is judged before the pristine check. A pristine record
+    // under a quarantine is probably unreachable with the real store (a lossy record reads
+    // pristine null, a cloud-origin landing is not pristine); the order is pinned regardless.
+    it('a quarantine stops the pull before a pristine record would adopt the empty cloud', async () => {
+      vi.useFakeTimers();
+      installUiMocks();
+      const fb = loadFirebaseModule();
+      const { storage, net, conflictHook, store } = await signedIn(fb, { baseUid });
+      store.pristine = true;
+      store.setStatus({ quarantined: true });
+      const before = storedSync(storage);
+
+      await firstPull(fb, { trigger: 'startup', force: true });
+
+      expect(net.gets).toBe(1);
+      expect(storedSync(storage)).toEqual(before);
+      expect(conflictHook).not.toHaveBeenCalled();
+      expect(net.patches).toEqual([]);
+    });
+
     it('a manual pull under a quarantine asks the quarantine question again', async () => {
       vi.useFakeTimers();
       installUiMocks();
