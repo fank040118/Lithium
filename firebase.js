@@ -1019,8 +1019,7 @@ function _getCloudBaseline() {
 // baseline written) since this page loaded its baseline into memory.
 
 // StorageRead = { ok: false }
-//             | { ok: true, view, consistent, authCleared, sessionChanged, baselinePresent, stored,
-//                 storedValid }
+//             | { ok: true, view, consistent, authCleared, sessionChanged, baselinePresent, stored }
 // One fresh LithiumStore.readConsistent (stage 3b A2-6: one storage get, no
 // cache; never readAuth()'s cache, review I6), also handed over whole as
 // `consistent`: authCleared from its authPresent,
@@ -1050,7 +1049,6 @@ async function _readSyncStorage(ctx = null) {
     sessionChanged: !c.sessionOk(ctx ? ctx.sessionId : _sessionId),
     baselinePresent: stored.kind !== 'unknown',
     stored,
-    storedValid: stored.kind !== 'unknown',
   };
 }
 
@@ -2588,7 +2586,7 @@ function _uploadAfterPull(pull) {
 // wrote. Each step is bounded by ctx.budget; running out returns
 // retry-exhausted with the local state left dirty. Other errors propagate.
 // precondition: explicit precondition for the first PATCH (undefined: the
-// in-memory baseline at send time).
+// stored baseline of the I4 block's readConsistent, see _pushCore).
 // compareWhenClean: passed to the recovery pull (manual upload, choose-local).
 // afterRecoveryPull(pull): what follows the recovery pull — { stop: PushResult }
 // to stop, or { precondition } for the retry (undefined: the baseline that
@@ -2701,7 +2699,7 @@ function _descentRefusal(ctx, record, manual, c) {
 // Choose-local and choose-cloud's import never judge D5c: their explicit or
 // captured precondition is the server's to judge.
 // precondition: explicit { updateTime } | { exists: false }; defaults to the
-// in-memory baseline at send time.
+// stored baseline of the I4 block's readConsistent (never memory alone).
 // requireDescent (rulings R-T13d, R-T13e): the B2 / fork condition is judged
 // again, unconditionally, on the record the payload is taken from, in the I4
 // block. A dirty non-descendant (unless an internal pull of this task found the

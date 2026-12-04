@@ -15,7 +15,7 @@ describe('session chain (current behavior)', () => {
   afterEach(() => S.assertWorldsClean());
 
   // 阶段 3a 起按规格 §8.2 改变：认证键并入 lithium_auth（D8 的 sessionId CAS），登出时基线失效随认证记录一并处理；阶段 3b 起按规格 §4.6：基线与 _fb_sync_baseline_uid 并入同步记录（baseUid）
-  it('sign-out removes auth keys, flags the baseline invalid, keeps baseline uid and synced cid', async () => {
+  it('sign-out removes auth keys, makes the stored baseline Unknown, keeps baseline uid and synced cid', async () => {
     const world = S.newWorld();
     const doc = world.cloud.setDoc(S.UID, S.docFields(S.LOCAL_ITEMS));
     world.storage.seed(S.signedInSeed({ baselineTime: doc.updateTime, editRev: 3, syncedRev: 3 }));

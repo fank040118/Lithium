@@ -132,16 +132,16 @@ describe('_decideUploadStorage: the §8 table (§10.1-15)', () => {
   const ABSENT = { kind: 'absent' };
   const UNKNOWN = { kind: 'unknown' };
   const read = (over = {}) => ({
-    ok: true, authCleared: false, baselinePresent: true, stored: KNOWN, storedValid: true, ...over,
+    ok: true, authCleared: false, baselinePresent: true, stored: KNOWN, ...over,
   });
-  const MISSING = read({ baselinePresent: false, stored: UNKNOWN, storedValid: false });
+  const MISSING = read({ baselinePresent: false, stored: UNKNOWN });
   // Spec §17 row 10 (GC 8, ruling F15): since stage 2 Task 14 the re-read goes through the store's
   // sync view, which reads keys that are present but invalid (failed I1 check, ms-only state) as
   // Unknown — so _readSyncStorage reports them exactly like missing keys (baselinePresent false).
   // The "invalid stored" rows keep their place; their expectation becomes baseline-cleared (the
   // conservative stop) instead of recovery-pull. test/firebase.update-sync.test.js runs this
   // table through the real read.
-  const INVALID = read({ baselinePresent: false, stored: UNKNOWN, storedValid: false });
+  const INVALID = read({ baselinePresent: false, stored: UNKNOWN });
 
   // [row, read, mem, expected, expected with exemptValueDiff]
   const rows = [
@@ -179,7 +179,7 @@ describe('_decideUploadStorage: the §8 table (§10.1-15)', () => {
       expect(fb._decideUploadStorage(read({ authCleared: true, stored: KNOWN_OTHER }), mem))
         .toBe('baseline-cleared');
       expect(fb._decideUploadStorage(
-        read({ authCleared: true, baselinePresent: false, stored: UNKNOWN, storedValid: false }), mem,
+        read({ authCleared: true, baselinePresent: false, stored: UNKNOWN }), mem,
       )).toBe('baseline-cleared');
     }
   });

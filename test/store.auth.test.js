@@ -419,7 +419,7 @@ describe('updateAuth (A1-6; D8, D22, §4.5)', () => {
     expect(h.removeSpy).not.toHaveBeenCalled(); // the legacy keys go only on sign-out
   });
 
-  it('a uid change flags the baseline invalid and keeps baseUid and syncedCid', async () => {
+  it('a uid change makes the stored baseline Unknown and keeps baseUid and syncedCid', async () => {
     const store = await loaded({ lithium_auth: signedOutRecord(), ...syncKeys() });
     expect((await store.updateAuth(OTHER, { expectSessionId: 's0', newSession: true })).status).toBe('ok');
     expect(h.cs._data.lithium_sync).toEqual({ ...SYNC, seq: 2, writer: expect.any(String), baseline: { kind: 'unknown' } });

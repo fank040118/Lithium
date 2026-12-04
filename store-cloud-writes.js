@@ -1,6 +1,7 @@
 // Lithium data store: the writes that put lithium_data and the sync view into ONE `set` (spec §4.3
 // landing and reset rows; D5a, D8, D10; stage 2 Task 8, stage 3a Task 0). Split out of
-// store-writers.js (stage 3b Task 0, a pure relocation).
+// store-writers.js; also owns the re-land mark of a consented cloud quarantine (markCloudReland)
+// and settling this page's own sync writes.
 //
 // replace lands a cloud (or synthetic) record; resetToDefaults starts blank. Both check the
 // session, the record and the cid in the lock, each with zero writes, and build on the write frame

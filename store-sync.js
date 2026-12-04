@@ -2,8 +2,8 @@
 // updateSync and the invalid-sync-record row; D5b, D8, D22, A3-1; stage 2 Task 8, stage 3b Task 1,
 // addendum A0-2, A1-1b, A1-3, A1-5). Split out of store-writers.js (stage 3b Task 0).
 //
-// updateSync writes lithium_sync in one `set` under the data lock (and the caller's sync grant,
-// when it passes one); readSyncView and readConsistent read it without a lock, never from a cache.
+// updateSync writes lithium_sync in one `set` under the data lock and the calling sync task's sync
+// grant (required: a TypeError without it); readSyncView and readConsistent read it without a lock, never from a cache.
 // Below migration level 3 the view is read from the transit keys (LithiumMigrate.syncViewFromRead).
 // Also owns the page's own-sync-write bookkeeping ((inc, seq), as the auth record's) and the last
 // sync view this page saw, which the storage events (store-events.js) and refresh() compare
