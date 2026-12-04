@@ -3815,6 +3815,10 @@ async function _pullAfterSignIn({ trigger = 'startup', force = false } = {}) {
     return;
   }
   const forced = force || _needsSwitchPull();
+  // The continuation belongs to the session that started the pull: one that
+  // settles after a sign-out or switch neither schedules nor clears anything
+  // of the next session.
+  const epoch = _authEpoch;
   let pull;
   try {
     pull = await _runFirstPullTask({ trigger, force, forced });
@@ -3826,9 +3830,10 @@ async function _pullAfterSignIn({ trigger = 'startup', force = false } = {}) {
     // retried by the backoff (A4-4 item 4), any other waits for the next
     // trigger (an edit's upload pulls first, the page being shown, a reload).
     console.error('[firebase] initial pull failed', err);
-    if (_FIRST_PULL_RETRY_CODES.has(err && err.code)) _armFirstPullRetry(trigger, force);
+    if (epoch === _authEpoch && _FIRST_PULL_RETRY_CODES.has(err && err.code)) _armFirstPullRetry(trigger, force);
     return;
   }
+  if (epoch !== _authEpoch) return;
   // Skipped while the store initializes: redo it, with this whole function's
   // semantics, once the initialization completed (review #3 I2).
   if (pull.outcome === 'store-initializing') {

@@ -388,6 +388,30 @@ describe('visibility gates network sync (single page)', () => {
 
 // ── display (A4-5: O1, O3) and the readiness retry (A4-6) ─────────────────────────────────────────
 
+describe('a first pull settling after the session changed', () => {
+  afterEach(dispose);
+
+  it.each(['cloud-empty', 'baseline-shared'])('its %s result schedules no upload and clears nothing of the new session', async (outcome) => {
+    const b = await bootLocked();
+    let settle;
+    globalThis._runFirstPullTask = () => new Promise((resolve) => { settle = resolve; });
+    const pulling = b.fb._pullAfterSignIn({ trigger: 'startup' });
+    await tick();
+    expect(typeof settle).toBe('function');
+    b.fb._resetSession();
+    // The new session armed its own first-pull retry meanwhile.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    global("_armFirstPullRetry('startup', false)");
+    expect(debug(b).firstPullRetryArmed).toBe(true);
+    expect(b.fb._isDirty()).toBe(true);
+
+    settle({ applied: false, outcome });
+    await pulling;
+    expect(debug(b).uploadScheduled).toBe(false);
+    expect(debug(b).firstPullRetryArmed).toBe(true);
+  });
+});
+
 describe('follower display (A4-5)', () => {
   afterEach(() => {
     dispose();
