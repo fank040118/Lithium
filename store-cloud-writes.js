@@ -1,5 +1,5 @@
 // Lithium data store: the writes that put lithium_data and the sync view into ONE `set` (spec §4.3
-// landing and reset rows; D5a, D8, D10; stage 2 Task 8, stage 3a Task 0). Split out of
+// landing and reset rows; D5a, D8, D10). Split out of
 // store-writers.js; also owns the re-land mark of a consented cloud quarantine (markCloudReland)
 // and settling this page's own sync writes.
 //
@@ -43,9 +43,9 @@
       const R = LithiumRecords;
       const M = LithiumMigrate;
       const read = (await area.get([KEYS.data, KEYS.quarantine, ...M.SYNC_VIEW_KEYS, KEYS.auth])) || {};
-      // Addendum A0-2 (m6): below level 3 the completion has not run on this storage; zero writes.
+      // Below level 3 the completion has not run on this storage; zero writes.
       if (R.migrationLevel(read) < R.MIGRATION_LEVEL) return ctx.writers.readOnlyResult();
-      if (R.isUnsupportedSyncRecord(read[KEYS.sync])) return ctx.writers.readOnlyResult(); // review 1 I1
+      if (R.isUnsupportedSyncRecord(read[KEYS.sync])) return ctx.writers.readOnlyResult(); // never rewritten
       const prev = read[KEYS.data];
       const problem = recordProblem(prev);
       if (problem) return ctx.writers.abortForRecord(problem);
@@ -60,7 +60,7 @@
       try {
         const next = sync(deepFreeze(LithiumNormalize.deepClone(prevView)));
         // §4.6 落地行: syncedCid is the new cid, or the synthetic one (a dirty descendant).
-        // Merged over the read view: a field left out keeps its value (review 1 m3).
+        // Merged over the read view: a field left out keeps its value.
         // A result that is not a plain object comes back as is, for syncViewWrites to refuse.
         const merged = M.mergeSyncView(prevView, next);
         const view = merged === next ? next : { ...merged, syncedCid: syntheticCid || record.cid };
@@ -74,13 +74,13 @@
       let quarantineRecord = null;
       let mark = null;
       if (cloudLossy) {
-        // Addendum A rows 1–2: backup, quarantine record and landing in ONE set, key made here.
+        // Backup, quarantine record and landing in ONE set, key made here.
         const { key, ms } = await allocBackupKeyLocked(area);
         set[key] = cloudLossy.raw === undefined ? null : cloudLossy.raw;
         set[KEYS.quarantine] = cloudLossyQuarantine(parseQuarantine(read[KEYS.quarantine]), key, ms, cloudLossy.droppedCount);
         quarantineRecord = parseQuarantine(set[KEYS.quarantine]);
       } else if (markCloudReland) {
-        // Stage 3b A2-5 (S4): the re-landing of consented cloud content marks its record.
+        // The re-landing of consented cloud content marks its record.
         mark = cloudRelandMark(read[KEYS.quarantine]);
         if (mark) set[KEYS.quarantine] = mark;
       }
@@ -93,11 +93,11 @@
       return settleOwnSync(out, ownSync, { ...read, ...set }, { mark, ownMark });
     }
 
-    // After a write holding lithium_sync (A1-5): an ok write is the page's view now; a failed one
+    // After a write holding lithium_sync: an ok write is the page's view now; a failed one
     // is not this page's; an uncertain one is settled by the caller after the verdict
     // (settleOwnSyncVerdict).
-    // `mark` / `ownMark`: a re-land mark written in the same set and its own-write registration
-    // (A2-5), settled alike.
+    // `mark` / `ownMark`: a re-land mark written in the same set and its own-write registration,
+    // settled alike.
     function settleOwnSync(out, ownSync, written, { mark = null, ownMark = { revoke() {} } } = {}) {
       if (out.status === 'ok') ctx.sync.adoptRead(written);
       else if (out.status === 'uncertain') return { ...out, ownSync, written, mark, ownMark };
@@ -121,11 +121,11 @@
 
     // A landing (D5a, D10): lithium_data (kind 'landing') and the sync view in one `set`, only while
     // the cid read under the lock is `expectedCid` and the sessionId of the lithium_auth read there
-    // is `sessionId` (D8, A3-1; required: the session the caller's task began in, or null).
+    // is `sessionId` (D8; required: the session the caller's task began in, or null).
     // `sync(prevView) -> nextView`; the store sets its syncedCid. `quarantine`: { droppedCount, raw }
-    // for a cloud lossy landing. `syncGrant`: the caller's sync lock grant (review I7), required
-    // (stage 3b A2-4: a TypeError without it).
-    // `markCloudReland` (stage 3b A2-5, S4): as updateSync's, not with `quarantine`.
+    // for a cloud lossy landing. `syncGrant`: the caller's sync lock grant, required
+    // (a TypeError without it).
+    // `markCloudReland`: as updateSync's, not with `quarantine`.
     // Checks in the lock, each with zero writes: record, session, cid.
     // Resolves { status: 'ok' | 'local-changed' | 'session-changed' | 'aborted' | 'read-only'
     //   | 'lock-unavailable' | 'lock-timeout' | 'lock-lost' | 'write-failed' | 'write-unknown', reason?, cid? }.
@@ -148,27 +148,27 @@
       return result;
     }
 
-    // Addendum B 0.9 ("start blank", R3-1 .. R3-10): checks in the lock, in this order, each
+    // "Start blank": checks in the lock, in this order, each
     // with zero writes: the session (the locked lithium_auth signed in as `uid` in the caller's
-    // `sessionId`, R4-1, A3-1b), the record, the cid (local-changed), the sync view against
-    // `expectedView`, compared as SyncViews (view-changed: another page wrote it meanwhile,
-    // R4-5). Then ONE set: the read record whole as a backup (no quarantine reference; no upload
+    // `sessionId`), the record, the cid (local-changed), the sync view against
+    // `expectedView`, compared as SyncViews (view-changed: another page wrote it meanwhile).
+    // Then ONE set: the read record whole as a backup (no quarantine reference; no upload
     // reads it), a pristine default record that chains on it (kind 'reset'), the sync view
     // { baseline, baseUid: uid, syncedCid: null } and lithium_quarantine null (what it asked about
     // is discarded; earlier backups stay, Q13).
     // The order session -> record -> cid -> view differs on purpose from replace (record -> session
-    // -> cid) and updateSync (record -> session; it has no cid check): addendum B 0.9 puts the
-    // session check first. When both the record and the session changed, this reports
+    // -> cid) and updateSync (record -> session; it has no cid check): here the session check
+    // comes first. When both the record and the session changed, this reports
     // session-changed rather than aborted; both write nothing. All three refuse below migration
-    // level 3 (read-only) before any of these checks (3b A0-2).
+    // level 3 (read-only) before any of these checks.
     async function resetLocked(grant, area, { expectedCid, expectedView, sessionId, uid, baseline, syncGrant }) {
       const R = LithiumRecords;
       const M = LithiumMigrate;
       const N = LithiumNormalize;
       const read = (await area.get([KEYS.data, ...M.SYNC_VIEW_KEYS, KEYS.auth])) || {};
-      if (R.migrationLevel(read) < R.MIGRATION_LEVEL) return ctx.writers.readOnlyResult(); // 3b A0-2
-      if (R.isUnsupportedSyncRecord(read[KEYS.sync])) return ctx.writers.readOnlyResult(); // review 1 I1
-      // R4-1, A3-1b: signed in as `uid` in the caller's session per the locked lithium_auth (the
+      if (R.migrationLevel(read) < R.MIGRATION_LEVEL) return ctx.writers.readOnlyResult(); // not completed yet
+      if (R.isUnsupportedSyncRecord(read[KEYS.sync])) return ctx.writers.readOnlyResult(); // never rewritten
+      // Signed in as `uid` in the caller's session per the locked lithium_auth (the
       // legacy auth keys are never read past the migration).
       const auth = R.usableAuthRecord(read[KEYS.auth]);
       if (!auth || auth.signedOut === true || auth.uid !== uid || auth.sessionId !== sessionId) {
@@ -183,7 +183,7 @@
       const { record } = R.nextDataRecord(prev, {
         ...recordOptions(grant), kind: 'reset', fields: N.normalize({}, 'local').fields, syncedCid: prevView.syncedCid,
       });
-      // A3-2b: a full view; pending, hold and inflight are cleared explicitly (review 1 m3).
+      // A full view; pending, hold and inflight are cleared explicitly.
       const set = M.syncViewWrites({
         baseline, baseUid: uid, syncedCid: null, pending: null, hold: null, inflight: null,
       }, read[KEYS.sync], { pageId: PAGE_ID });
@@ -203,7 +203,7 @@
     // | 'read-only' | 'lock-unavailable' | 'lock-timeout' | 'lock-lost' | 'write-failed'
     // | 'write-unknown', reason?, readOnlyReason? }. `baseline`: the empty cloud's Absent or Known
     // baseline. A grant lost after the issue is judged like a commit (verdictAfterLostGrant).
-    // `sessionId`: required, as for replace (addendum A3-1b); so is `syncGrant` (stage 3b A2-4).
+    // `sessionId`: required, as for replace; so is `syncGrant`.
     async function resetToDefaults({ expectedCid, expectedView, sessionId, uid, baseline, syncGrant = null } = {}) {
       ctx.writers.checkSessionId('resetToDefaults', sessionId);
       ctx.writers.checkSyncGrant('resetToDefaults', syncGrant);

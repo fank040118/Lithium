@@ -8,7 +8,7 @@
 //  - the classification of a lithium_data onChanged event (spec 4.4 通知, D29, R5-I2);
 //  - the auth record (lithium_auth, spec 4.2; stage 3a Task 1): its two shells, how the next one
 //    is derived (inc / seq by D21, sessionId by D8) and the ordering of its onChanged events;
-//  - the sync record (lithium_sync, spec 4.2; stage 3b Task 1): its shell, how the next one is
+//  - the sync record (lithium_sync, spec 4.2): its shell, how the next one is
 //    derived from a sync view (inc / seq as the auth record) and the ordering of its events.
 // Callers (store-migrate.js, store.js and its parts) normalize the fields and own every storage
 // access.
@@ -21,14 +21,14 @@
   const SCHEMA = 1;
   // The migration level written to lithium_migration.to (addendum A0-1): a separate number from the
   // data schema. 2 = the auth record exists (stage 3a); 3 = lithium_sync is written, or not needed
-  // (a fresh store; stage 3b, addendum A0-2).
+  // (a fresh store).
   const MIGRATION_LEVEL = 3;
   // The lithium_auth schema this code reads and writes; a higher one is 'unsupported' (spec 4.3).
   const AUTH_SCHEMA = 1;
   // The lithium_sync schema this code reads and writes; a later or non-integer one is unsupported,
   // any other value an invalid sync record.
   const SYNC_SCHEMA = 1;
-  // The most entries lithium_sync.inflight holds (addendum A3-2b, S3).
+  // The most entries lithium_sync.inflight holds.
   const INFLIGHT_MAX = 3;
   const KEYS = Object.freeze({
     data: 'lithium_data',
@@ -287,7 +287,7 @@
     return { drop: false, action: 'refresh', source };
   }
 
-  // ---- the sync record (spec 4.2 lithium_sync row; stage 3b Task 1) -----------------------------
+  // ---- the sync record (spec 4.2 lithium_sync row) ----------------------------------------------
 
   function isValidBaseline(b) {
     if (!isObject(b)) return false;
@@ -301,7 +301,7 @@
 
   // The view fields of a sync record (and of a SyncView): baseUid / syncedCid a non-empty string or
   // null; pending / hold null or an object (always null before stage 4); inflight null or a list of
-  // at most INFLIGHT_MAX { uid, payloadHash, cidAtStart } (addendum A3-2b; an empty list is written
+  // at most INFLIGHT_MAX { uid, payloadHash, cidAtStart } (an empty list is written
   // as null). A Known baseline's raw is
   // only checked to be a string here; whether it parses is LithiumMigrate's (an unparsable one reads
   // as Unknown).
@@ -358,8 +358,8 @@
     };
   }
 
-  // Ordering of a lithium_sync onChanged event against the cached record, as classifyAuthEvent
-  // (addendum A1-5): drop an unchanged write, accept a later seq of the cached inc, else refresh.
+  // Ordering of a lithium_sync onChanged event against the cached record, as classifyAuthEvent:
+  // drop an unchanged write, accept a later seq of the cached inc, else refresh.
   // `ownKeys` holds `${inc}:${seq}` of this page's sync writes: source 'self'.
   function classifySyncEvent(oldValue, newValue, { cache, ownKeys }) {
     return classifySeqEvent(oldValue, newValue, { cache, ownKeys, usable: usableSyncRecord });

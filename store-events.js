@@ -4,7 +4,7 @@
 // One storage listener, local area only (R5-m5): the background's storage.session writes never
 // reach subscribers. Per batch, in this order: lithium_auth (stage 3a A1-8: the session first, so
 // a page follows it before it looks at the sync view), lithium_data (fork first, then the ordering
-// step), lithium_quarantine, lithium_sync (ordered by (inc, seq) in store-sync.js, stage 3b A1-5),
+// step), lithium_quarantine, lithium_sync (ordered by (inc, seq) in store-sync.js),
 // the wallpaper keys. A batch arriving while this page
 // holds the data lock in a write frame waits for the frame's own events (D17): the frame brackets
 // itself with hold() / release(). Also owns refresh() (the unlocked re-read that read-only recovery, visibility
@@ -65,8 +65,8 @@
     }
 
     // R-T5a: checkAll() only refreshes the client's own view; no write is gated on it here.
-    // Stage 3b A4-1: then { type: 'shown' }, after the refresh's own events and in `finally`
-    // (review 2 m-f): the grants were checked, and what the page held back while hidden (queued
+    // Then { type: 'shown' }, after the refresh's own events and in `finally`
+    // (so even a failed refresh sends it): the grants were checked, and what the page held back while hidden (queued
     // sync tasks, a pending pull, an upload) must not wait for the next time it is shown.
     function onShown() {
       getLockClient().checkAll();
@@ -112,7 +112,7 @@
       return status().canWrite && state.pendingInit === null;
     }
 
-    // lithium_sync events (store-sync.js onEvent). Review 1 m1: while an initialization is pending,
+    // lithium_sync events (store-sync.js onEvent). While an initialization is pending,
     // another page's sync write may be its completion (a level-3 completion writes only lithium_sync
     // and lithium_migration), the moment the pending initialization may succeed (as a data event, F5).
     function syncEvents(change) {
@@ -190,7 +190,7 @@
     // (its initialization reads it under the lock).
     function quarantineEvents({ newValue }) {
       if (!following()) return [];
-      // This page's own re-land mark (stage 3b A2-5, registered as A1-5 does): taken in, no event.
+      // This page's own re-land mark (registered as its own sync writes are): taken in, no event.
       if (takeOwnQuarantineWrite(newValue)) {
         adoptCloudRelandMark(newValue);
         return [];
@@ -217,7 +217,7 @@
       refresh().catch((err) => console.error('[Lithium] Store resync failed:', err));
     }
 
-    // Re-reads lithium_data, lithium_quarantine and the sync view (stage 3b A1-5) in one get without
+    // Re-reads lithium_data, lithium_quarantine and the sync view in one get without
     // the lock and adopts them (D9: the result is accepted) while the store is writable and
     // initialized; a changed sync view is reported as { type: 'sync', source: 'refresh' }. Resolves
     // { record (null when not a usable record), events }. refresh() and the write verdict build on

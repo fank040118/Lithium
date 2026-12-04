@@ -6,11 +6,11 @@
 //    join only where extension storage has no value (spec 8.1, 8.2 row 1);
 //  - the migration plan (spec 8.2): the record to write (via LithiumRecords.nextDataRecord), the
 //    "trust v1" syncedCid, the lithium_sync it writes (a ms-only baseline as Unknown, the
-//    baseline-uid upgrade seed as baseUid, review I7), and what the caller must back up when the
+//    baseline-uid upgrade seed as baseUid), and what the caller must back up when the
 //    legacy data is lossy;
-//  - the sync view (SyncView) read from and written to lithium_sync (stage 3b Task 1), and below
+//  - the sync view (SyncView) read from and written to lithium_sync, and below
 //    migration level 3 read from the stage-2 representation it is completed from: the v1 baseline
-//    keys and lithium_sync_transit (planSyncFromTransit, addendum A0-2, A1-1b);
+//    keys and lithium_sync_transit (planSyncFromTransit);
 //  - the auth record planned from the four legacy auth keys (planAuthFromLegacy, stage 3a Task 1),
 //    which the load writes once with its initialization (D20: the legacy keys are read only there,
 //    and removed only by a sign-out, LEGACY_AUTH_KEYS).
@@ -236,9 +236,9 @@
     };
   }
 
-  // ---- the sync view (stage 2 Task 8; lithium_sync from stage 3b Task 1) -----------------------
+  // ---- the sync view ---------------------------------------------------------------------------
 
-  // What a sync view is read from: lithium_sync and, below migration level 3 (addendum A1-1b), the
+  // What a sync view is read from: lithium_sync and, below migration level 3, the
   // stage-2 representation it is completed from: the transit record (`{ schema, syncedCid,
   // baselineInvalid }`), the two v1 baseline keys and the baseline uid. lithium_migration says which
   // applies. The last four are only read, never written; stage 5 drops them with the transit key.
@@ -291,29 +291,29 @@
   // The sync view of a read of SYNC_VIEW_KEYS:
   //  - a usable lithium_sync -> its view;
   //  - lithium_sync missing below migration level 3 (a level-2 or v1 store whose completion is not
-  //    written yet, e.g. a load pending on lock-timeout; A1-1b) -> the view of the transit and v1
+  //    written yet, e.g. a load pending on lock-timeout) -> the view of the transit and v1
   //    keys, the same one the completion writes (planSyncFromTransit), so it does not change when
   //    the completion lands;
-  //  - otherwise (missing at level 3: a fresh store, m6; or an invalid / other-schema record, spec
+  //  - otherwise (missing at level 3: a fresh store; or an invalid / other-schema record, spec
   //    §4.3) -> the default view: Unknown baseline, no syncedCid. Never written back.
   function syncViewFromRead(read) {
     const raw = read[R().KEYS.sync];
     const rec = R().usableSyncRecord(raw);
     if (rec) return recordView(rec);
-    // A stored null is absent too (review 1 m4).
+    // A stored null is absent too.
     if (raw == null && R().migrationLevel(read) < R().MIGRATION_LEVEL) return transitView(read);
     return defaultSyncView();
   }
 
-  // The lithium_sync record completing a store below level 3 from the transit and v1 keys
-  // (addendum A0-2): baselineInvalid becomes an Unknown baseline. A new inc, seq 1.
+  // The lithium_sync record completing a store below level 3 from the transit and v1 keys:
+  // baselineInvalid becomes an Unknown baseline. A new inc, seq 1.
   function planSyncFromTransit(read, { pageId }) {
     return R().nextSyncRecord(null, transitView(read), { pageId });
   }
 
   // What the completion of a store below level 3 writes for the sync record: nothing when
   // lithium_sync is present (valid or not: a newer record is never overwritten), else (missing or
-  // null, review 1 m4) the record planned from the transit keys.
+  // null) the record planned from the transit keys.
   function planSyncCompletion(read, { pageId }) {
     const K = R().KEYS;
     if (read[K.sync] != null) return {};
@@ -348,7 +348,7 @@
 
   // ---- the plan -------------------------------------------------------------------------------
 
-  // The sync view a v1 migration writes (spec 8.2, addendum A0-2): the v1 baseline (a ms-only one,
+  // The sync view a v1 migration writes (spec 8.2): the v1 baseline (a ms-only one,
   // spec 17 row 10, reads as Unknown), the trusted syncedCid and the stored baseline uid.
   function v1SyncView(read, v1, syncedCid) {
     const b = v1.baseline;
@@ -358,8 +358,8 @@
     return { ...defaultSyncView(), baseline, baseUid: nonEmptyOrNull(read[META.baselineUid]), syncedCid };
   }
 
-  // The baseline-uid upgrade seed (review I7): without a baseline uid and without lithium_auth, the
-  // legacy _fb_uid is the baseline account. Written into lithium_sync.baseUid (A0-2), no longer into
+  // The baseline-uid upgrade seed: without a baseline uid and without lithium_auth, the
+  // legacy _fb_uid is the baseline account. Written into lithium_sync.baseUid, no longer into
   // the baseline uid key.
   function withUidSeed(read, view) {
     if (view.baseUid !== null || read[R().KEYS.auth] !== undefined) return view;
@@ -416,7 +416,7 @@
     // Records already present are newer than the legacy keys: kept, never overwritten. A transit
     // record (a stage-2 store whose data record is missing or broken) is the sync view's source as
     // in the level-3 completion; otherwise the v1 keys with the trusted syncedCid.
-    if (read[K.sync] == null) { // missing or null (review 1 m4)
+    if (read[K.sync] == null) { // missing or null
       const syncView = read[K.transit] !== undefined ? transitView(read) : v1SyncView(read, v1, syncedCid);
       set[K.sync] = R().nextSyncRecord(null, withUidSeed(read, syncView), { pageId });
     }

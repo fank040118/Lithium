@@ -67,7 +67,7 @@
       return changed || force ? [authEvent(source)] : [];
     }
 
-    // Stage 3b A2-11 (store-s3a-store-minors item 3): own keys are never used up by their events,
+    // Own keys are never used up by their events,
     // so those of the adopted inc below the adopted seq go (an older write's late event is then
     // classified other-page and re-read, which accepts what is stored).
     function pruneOwnKeys(raw) {
@@ -172,11 +172,11 @@
       if (prev && sameContent(prev, record)) return { status: 'unchanged', sessionId: current };
 
       const set = { [KEYS.auth]: record };
-      // D22, §4.5, A0-2 / 3b A0-3, A1-4: in the same `set`, a sign-out flags the baseline Unknown
+      // D22, §4.5: in the same `set`, a sign-out flags the baseline Unknown
       // and clears pending, hold and inflight; a sign-in to another uid (from signed out included)
       // flags the baseline Unknown only (inflight entries keep their uid and never match another
       // account). Both keep baseUid and syncedCid. Frozen (unsupported-schema) data, or a
-      // later-schema sync record (review 1 I1), writes the auth record only.
+      // later-schema sync record, writes the auth record only.
       const data = read[KEYS.data];
       const dataFrozen = (R.isValidDataRecord(data) && data.schema > R.SCHEMA) || R.isUnsupportedSyncRecord(read[KEYS.sync]);
       const uidChanged = !signedOut && (!prev || prev.signedOut === true || prev.uid !== record.uid);

@@ -1,6 +1,5 @@
 // Lithium data store: the sync record lithium_sync (spec §4.2 lithium_sync row, §4.3 readConsistent,
-// updateSync and the invalid-sync-record row; D5b, D8, D22, A3-1; stage 2 Task 8, stage 3b Task 1,
-// addendum A0-2, A1-1b, A1-3, A1-5). Split out of store-writers.js (stage 3b Task 0).
+// updateSync and the invalid-sync-record row; D5b, D8, D22). Split out of store-writers.js.
 //
 // updateSync writes lithium_sync in one `set` under the data lock and the calling sync task's sync
 // grant (required: a TypeError without it); readSyncView and readConsistent read it without a lock, never from a cache.
@@ -22,7 +21,7 @@
       noteOwnQuarantineWrite,
     } = ctx;
 
-    // ---- the page's view of lithium_sync (A1-5) --------------------------------------------------
+    // ---- the page's view of lithium_sync ----------------------------------------------------------
 
     // The lithium_sync value last seen (load, own write, event, refresh): the cache the event
     // ordering compares against; and the canonical JSON of the view it showed, which refresh()
@@ -57,7 +56,7 @@
 
     // Registers the sync record in `set` (if any) as this page's own, before the `set` is issued
     // (its storage event may arrive first). revoke() when the write is not known to have landed, so
-    // a late landing is followed like another page's write (A1-5).
+    // a late landing is followed like another page's write.
     function noteOwnWrite(set) {
       const record = set[KEYS.sync];
       if (!record || typeof record !== 'object') return { revoke() {} };
@@ -107,9 +106,9 @@
       const M = LithiumMigrate;
       const R = LithiumRecords;
       const read = (await area.get([KEYS.data, ...M.SYNC_VIEW_KEYS, KEYS.auth, KEYS.quarantine])) || {};
-      // Addendum A0-2 (m6): below level 3 the completion has not run on this storage; zero writes.
+      // Below level 3 the completion has not run on this storage; zero writes.
       if (R.migrationLevel(read) < R.MIGRATION_LEVEL) return ctx.writers.readOnlyResult();
-      // Review 1 I1: a later-schema sync record is never rewritten; zero writes.
+      // A later-schema sync record is never rewritten; zero writes.
       if (R.isUnsupportedSyncRecord(read[KEYS.sync])) return ctx.writers.readOnlyResult();
       const problem = recordProblem(read[KEYS.data]);
       if (problem) return ctx.writers.abortForRecord(problem);
@@ -129,7 +128,7 @@
         console.warn('[Lithium] updateSync: invalid sync view, nothing written:', err);
         return { status: 'aborted', reason: 'sync-view-invalid' };
       }
-      // A2-5 (S4): the consented cloud quarantine's re-land mark, in the same set.
+      // The consented cloud quarantine's re-land mark, in the same set.
       const mark = markCloudReland ? cloudRelandMark(read[KEYS.quarantine]) : null;
       if (mark) set[KEYS.quarantine] = mark;
       const written = { ...read, ...set };
@@ -150,13 +149,13 @@
 
     // Writes lithium_sync in ONE `set` under the data lock: `mutator(prevView) -> nextView`
     // (SyncView, see LithiumMigrate.syncViewFromRead), merged over prevView: a field left out keeps
-    // its value, clearing one takes an explicit null (review 1 m3). The record is derived from the
+    // its value, clearing one takes an explicit null. The record is derived from the
     // one read in the lock (inc / seq, LithiumRecords.nextSyncRecord).
-    // Checks in the lock, each with zero writes: the migration level (below 3: read-only, A0-2), a
-    // later-schema sync record (read-only, review 1 I1), the record, the session (`sessionId`,
-    // required, D8, A3-1: the mutator is not called). `syncGrant`: the calling sync task's sync lock
-    // grant, required (stage 3b A2-4; a TypeError without it).
-    // `markCloudReland` (stage 3b A2-5, S4): when the lithium_quarantine read in the lock is a
+    // Checks in the lock, each with zero writes: the migration level (below 3: read-only), a
+    // later-schema sync record (read-only), the record, the session (`sessionId`,
+    // required, D8: the mutator is not called). `syncGrant`: the calling sync task's sync lock
+    // grant, required (a TypeError without it).
+    // `markCloudReland`: when the lithium_quarantine read in the lock is a
     // consented cloud record without cloudRelandAt, the mark is written in the same set (else the
     // sync view alone; no error).
     // Resolves { status: 'ok' | 'session-changed' | 'aborted' | 'read-only' | 'lock-unavailable'
@@ -178,7 +177,7 @@
         const N = LithiumNormalize;
         if (now && N.canonicalJson(now) === N.canonicalJson(out.view)) {
           adoptRead(out.written);
-          if (out.mark) adoptCloudRelandMark(out.mark); // as the ok path (review 1 m4)
+          if (out.mark) adoptCloudRelandMark(out.mark); // as the ok path
           return { status: 'ok', view: out.view };
         }
         out.own.revoke();
@@ -200,19 +199,19 @@
     }
 
     // The sync view, whether auth is present and the sessionId of a usable lithium_auth (null when
-    // none), in ONE `get`, no lock, never from a cache (review I6, A1-7). Rejects when the read
+    // none), in ONE `get`, no lock, never from a cache. Rejects when the read
     // does. authPresent: a usable lithium_auth of the signed-in shape (a higher schema or an
-    // invalid value reads as signed out, A1-5); the legacy auth keys are never read here.
+    // invalid value reads as signed out); the legacy auth keys are never read here.
     async function readSyncView() {
       const read = (await getArea().get([...LithiumMigrate.SYNC_VIEW_KEYS, KEYS.auth])) || {};
       const { authPresent, authSessionId } = authOf(read[KEYS.auth]);
       return { view: LithiumMigrate.syncViewFromRead(read), authPresent, authSessionId };
     }
 
-    // The I4 block's single source (spec §4.3, D22; addendum A1-3): lithium_data, lithium_sync,
+    // The I4 block's single source (spec §4.3, D22): lithium_data, lithium_sync,
     // lithium_auth and lithium_quarantine in ONE `get` (with the transit keys a store below level 3
-    // reads its view from, A1-1b), no lock, never from a cache; it updates no cache and dispatches
-    // no event. Rejects when the read does (callers fail closed, A0-6 item 4). Resolves (frozen):
+    // reads its view from), no lock, never from a cache; it updates no cache and dispatches
+    // no event. Rejects when the read does (callers fail closed). Resolves (frozen):
     //   data: the lithium_data record, null when unusable (recordProblem);
     //   sync: the SyncView;
     //   auth: { state: 'signed-in' | 'signed-out', uid, sessionId } (no token);
@@ -223,8 +222,8 @@
     //   baselineValid: signed in as sync.baseUid with a baseline other than Unknown;
     //   sessionOk(sessionId): the lithium_auth read has that sessionId (null: none), the store
     //   writes' session CAS (D8);
-    //   quarantine: the lithium_quarantine record as quarantine.get() shows it (null: none; stage 3b
-    //   A2-5, the re-land decision).
+    //   quarantine: the lithium_quarantine record as quarantine.get() shows it (null: none; for
+    //   the re-land decision).
     async function readConsistent() {
       const R = LithiumRecords;
       const read = (await getArea().get([KEYS.data, KEYS.auth, KEYS.quarantine, ...LithiumMigrate.SYNC_VIEW_KEYS])) || {};

@@ -277,7 +277,7 @@
       }
     }
 
-    // Stage 3b A2-4 (D15, D16): a sync view write is made inside a sync task, holding its sync lock
+    // D15, D16: a sync view write is made inside a sync task, holding its sync lock
     // grant; one without it is a programming error, not an outcome (no write, no lock request).
     function checkSyncGrant(name, syncGrant) {
       if (!syncGrant || typeof syncGrant !== 'object') {

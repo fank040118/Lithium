@@ -17,8 +17,8 @@
 // initialization), store-events.js (the storage listener, D17 hold, refresh),
 // store-writers.js (the write frame, commit / rebuild), store-sync.js (the
 // sync record: updateSync, readSyncView, readConsistent), store-cloud-writes.js (replace,
-// resetToDefaults) and store-auth.js (the auth record: readAuth, updateAuth;
-// stage 3a Task 1). This file keeps the storage area, the state, the quarantine
+// resetToDefaults) and store-auth.js (the auth record: readAuth, updateAuth).
+// This file keeps the storage area, the state, the quarantine
 // API, prefs and the public API, and assembles the parts over one shared
 // context (see "context" below).
 //
@@ -260,13 +260,13 @@
       consent,
       at: Number.isFinite(src.at) ? src.at : 0,
       cloudBackupKeys,
-      // Stage 3b A2-5 (S4): when the consented cloud content was re-landed or uploaded; only on a
+      // When the consented cloud content was re-landed or uploaded; only on a
       // record that has it.
       ...(Number.isFinite(src.cloudRelandAt) ? { cloudRelandAt: src.cloudRelandAt } : {}),
     });
   }
 
-  // Stage 3b A2-5 (S4, review 3 n-5): the quarantine record a sync write marked as re-landed, or
+  // The quarantine record a sync write marked as re-landed, or
   // null when the stored one is not a consented cloud record without the mark (then only the sync
   // view / record is written, no error). `raw`: the lithium_quarantine value read in the lock.
   function cloudRelandMark(raw) {
@@ -281,7 +281,7 @@
     if (!state.readOnly) adoptQuarantine(parseQuarantine(next));
   }
 
-  // A2-5 / A1-5: a quarantine record this page writes (the re-land mark) is registered as its own
+  // A quarantine record this page writes (the re-land mark) is registered as its own
   // before the `set` is issued (its storage event may arrive first); the event that brings it is
   // then taken in silently (takeOwnQuarantineWrite), never reported as another page's. revoke()
   // when the write is not known to have landed, so a late landing is followed like another page's.
@@ -308,7 +308,7 @@
   }
 
   // SHA-256 hex of the canonical JSON of a backup's raw content (P11; the digest firebase.js's
-  // payloadHash shares, addendum A3-3).
+  // payloadHash shares).
   function rawHashOf(raw) {
     return LithiumNormalize.sha256Canonical(raw);
   }
@@ -442,7 +442,7 @@
     return getLockClient().acquire('data', { holderId: LithiumRecords.newId() });
   }
 
-  // Stage 3b addendum A0-5: the sync lock for one sync task (spec §4.4; the restricted form of §4.3
+  // The sync lock for one sync task (spec §4.4; the restricted form of §4.3
   // withLock: the data lock stays inside the store's write frame, D15). `body(syncGrant)` runs while
   // the grant is held, with a fresh holderId 'sync-' + id; the grant is given back once the body
   // ended (returned or threw) and every write issued under it has settled. `signal` aborts the

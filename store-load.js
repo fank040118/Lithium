@@ -8,7 +8,7 @@
 // or completed by the next write entry under its own grant (ensureInitializedLocked). Owns the
 // load-in-flight promise and the read-only transition (enterReadOnly).
 //
-// Stage 3a Task 1 (addendum A1-2, A1-4), stage 3b Task 1 (addendum A0-2): a store below
+// A store below
 // LithiumRecords.MIGRATION_LEVEL completes lithium_auth from the legacy auth keys
 // (LithiumMigrate.planAuthFromLegacy) and lithium_sync from the transit keys
 // (LithiumMigrate.planSyncCompletion): a valid data record gets the 'complete' row (writes the
@@ -85,13 +85,13 @@
     //    -> 'migration'; nothing -> 'fresh'.
     // `fields` is what the page shows until (or instead of) the write; `rawKey` identifies the
     // source the fields were computed from, so a pending view's generated ids can be reused.
-    // Below MIGRATION_LEVEL (A1-2, 3b A0-2): 'ok' becomes 'complete' (its rawKey is the auth
+    // Below MIGRATION_LEVEL: 'ok' becomes 'complete' (its rawKey is the auth
     // plan's), and lossy / shell carry `auth`, the planAuthFromLegacy result, and `syncSet`, the
     // planSyncCompletion result, their write includes; migration carries `auth` (its plan writes
-    // lithium_sync itself). Fresh writes neither (A1-5, m6: level 3 without lithium_sync reads the
+    // lithium_sync itself). Fresh writes neither (level 3 without lithium_sync reads the
     // default view) and unsupported-schema writes nothing. `authRaw` is the auth value the page
     // shows. `previous`: the pending plan, whose auth session is kept while the legacy auth keys
-    // still describe the same account (A1-4).
+    // still describe the same account.
     const COMPLETING_ROWS = Object.freeze(['complete', 'lossy', 'shell', 'migration']);
 
     function planLoad(read, previous = null) {
@@ -164,7 +164,7 @@
       let quarantine = null; // { droppedCount, backup }
       let spRemove = [];
       if (plan.row === 'complete') {
-        // A1-2, 3b A0-2: the data record stays as read; only the missing auth and sync records and
+        // The data record stays as read; only the missing auth and sync records and
         // the level are written, in one `set`.
         return {
           set: { ...plan.auth.set, ...plan.syncSet, [KEYS.migration]: levelMarker(read) },
@@ -187,7 +187,7 @@
         set = { [KEYS.data]: record };
         quarantine = { droppedCount: plan.droppedCount, backup: plan.backup, hasBackup: plan.row === 'lossy' || plan.hasBackup };
       }
-      // A1-2, 3b A0-2 / D20: below the level, the auth and sync completion and the new level join
+      // D20: below the level, the auth and sync completion and the new level join
       // the same `set`.
       if (plan.auth) {
         Object.assign(set, plan.auth.set, plan.syncSet || {}, { [KEYS.migration]: set[KEYS.migration] || levelMarker(read) });
@@ -241,7 +241,7 @@
         };
       }
       const write = await buildInitWrite(area, read, plan, grant);
-      // Its events are this page's own (Task 9; A1-8, 3b A1-5), registered before the set.
+      // Its events are this page's own, registered before the set.
       if (write.dataWritten) ownCids.add(write.record.cid);
       const ownAuth = write.set[KEYS.auth] !== undefined ? ctx.auth.noteOwnWrite(write.set[KEYS.auth]) : null;
       const ownSync = ctx.sync.noteOwnWrite(write.set);
