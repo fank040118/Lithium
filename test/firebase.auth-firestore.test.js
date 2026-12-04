@@ -1006,6 +1006,8 @@ describe('_fsSet', () => {
       clocks: fb._toFV(JSON.stringify(snap.clocks)),
       grid_columns: fb._toFV(5),
       updated_at: fb._toFV(123),
+      // Stage 3b Task 5 (D25, §8.4): an integer, so the rules' `is int` check passes (appendix A).
+      format_version: { integerValue: '1' },
     });
   });
 });

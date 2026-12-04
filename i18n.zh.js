@@ -66,6 +66,7 @@
           syncedAt: '{time} 已同步',
           conflict: '有冲突未解决',
           cloudEmpty: '云端暂无数据',
+          formatTooNew: '云端数据来自更新版本，同步已暂停；请更新扩展',
         },
         conflictHint: '本地与云端不一致，自动同步已暂停。点「上传」重新打开选择窗口。',
       },
@@ -93,6 +94,7 @@
         signOutFailed: '退出失败，仍保持登录；请稍后重试。',
         sessionExpired: '登录已过期，已退出账号；请重新登录。',
         syncBusy: '另一标签页正在同步，请稍候。',
+        cloudFormatTooNew: '云端数据由更新版本的 Lithium 写入，本版本无法读取，云同步已暂停。请更新扩展。',
       },
 
       dialog: {

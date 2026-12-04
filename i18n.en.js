@@ -66,6 +66,7 @@
           syncedAt: 'Synced at {time}',
           conflict: 'Unresolved conflict',
           cloudEmpty: 'Nothing in the cloud yet',
+          formatTooNew: 'Cloud data is from a newer version; sync paused. Update the extension',
         },
         conflictHint: 'Local and cloud data differ, so auto-sync is paused. Click Upload to choose again.',
       },
@@ -93,6 +94,7 @@
         signOutFailed: 'Could not sign out; you are still signed in. Please try again.',
         sessionExpired: 'Your session expired and you were signed out. Please sign in again.',
         syncBusy: 'Another tab is syncing. Please wait a moment.',
+        cloudFormatTooNew: 'The cloud data was written by a newer version of Lithium that this version cannot read, so cloud sync is paused. Please update the extension.',
       },
 
       dialog: {

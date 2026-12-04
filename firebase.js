@@ -24,6 +24,9 @@ const FB_PROJECT_ID = 'mainpage-ext';
 // payloads may under-count bytes and then fall through to the server's 403,
 // which keeps the session and shows the dedicated toast as a backstop.
 const FB_PAYLOAD_MAX_BYTES = 90000;
+// The cloud document format this build writes and reads (spec §8.4, D25). A
+// document without the field is version 1 (1.0.4 writes it back without it, §8.3).
+const FB_FORMAT_VERSION = 1;
 // Upper bound for one cloud request, measured until the response body has
 // been read. A hung request would otherwise block every later sync step.
 const FB_FETCH_TIMEOUT_MS = 20000;
@@ -1216,6 +1219,7 @@ function _buildUploadBody(snap, now) {
     clocks: JSON.stringify(snap.clocks),
     grid_columns: snap.grid_columns,
     updated_at: now, // 兼容旧客户端/UI 显示，不作为冲突判断依据
+    format_version: FB_FORMAT_VERSION, // spec §8.4, D25; the Firestore rules must allow it (appendix A)
   };
   const fields = Object.fromEntries(Object.entries(data).map(([k, v]) => [k, _toFV(v)]));
   return JSON.stringify({ fields });
@@ -1370,6 +1374,12 @@ let _conflictPending = null;
 // (_dequeueGuard, spec §7.3 step 2) and again in _pushCore's I4 block, since
 // a deletion can start while an upload task is already running.
 let _accountDeleting = false;
+// True once this session's pull read a cloud document of a format_version
+// higher than this build's (or an unreadable one): sync is paused, nothing is
+// landed or uploaded (spec §6.5, D25; addendum A5-2). Memory only: cleared by
+// _resetSession, judged again after a reload; a pull that reads a supported
+// version again lifts it.
+let _cloudFormatTooNew = false;
 // In-flight list (spec §3.2, §6.3, D16; stage 3b addendum A3-2b, S3): lithium_sync.inflight =
 // null | [{ uid, payloadHash, cidAtStart }], at most LithiumRecords.INFLIGHT_MAX entries, oldest
 // first. Every upload appends its entry in the write right before its PATCH (_pushCore segment 1),
@@ -1575,6 +1585,17 @@ function _countSyncItems(items) {
   };
   walk(items);
   return counts;
+}
+
+// Whether a cloud document's format_version is one this build cannot read
+// (spec §6.5, D25): missing means 1 (§8.3); a value that is not an integer
+// fails closed, as a newer format would.
+function _cloudFormatUnsupported(fields) {
+  const fv = fields && fields.format_version;
+  if (fv === undefined) return false;
+  if (!fv || typeof fv !== 'object' || !('integerValue' in fv)) return true;
+  const n = Number(fv.integerValue);
+  return !Number.isInteger(n) || n > FB_FORMAT_VERSION;
 }
 
 // Convert a Firestore `fields` map into the same snapshot shape. A missing key
@@ -2293,6 +2314,13 @@ async function _dequeueGuard(task, ctx) {
       && (_UPLOAD_TASK_KINDS.has(task.kind) || (task.kind === 'pull' && task.auto))) {
     return skip('quarantined');
   }
+  // §6.5 / D25: a cloud of a newer format pauses sync: no upload, no
+  // automatic pull. A manual pull and choose-cloud still run (each judges the
+  // cloud again, _pullCore).
+  if (_cloudFormatTooNew
+      && (_UPLOAD_TASK_KINDS.has(task.kind) || (task.kind === 'pull' && task.auto))) {
+    return skip('format-too-new');
+  }
   // 4. Pending conflict. A pull is not intercepted (its landing is
   // constrained instead, see _pullCore).
   if (task.kind === 'upload' && _conflictPending) {
@@ -2353,6 +2381,8 @@ function _resetSession() {
   // A sync event noted while the previous session's view read was not done
   // (A4-5 N1) is that session's: the next read judges the view afresh.
   _syncEventWhileNotReady = false;
+  // A newer cloud format pauses this session only (A5-2): the next one judges again.
+  _cloudFormatTooNew = false;
   // The cloud baseline belongs to the previous session: the new one must
   // re-establish it with a pull. Persisted keys are only removed by _clearAuth.
   _cloudBaseline = { kind: 'unknown' };
@@ -2691,6 +2721,9 @@ async function _pushCore(ctx, { precondition, requireDescent = false, manual = f
   };
   if (!ctx.alive()) return stopIdle('session-changed');
   if (_accountDeleting) return stopIdle('account-deleting');
+  // §6.5 / D25: never overwrite a cloud of a newer format (every caller; the
+  // dequeue guard already stops upload tasks).
+  if (_cloudFormatTooNew) return stopIdle('format-too-new');
   if (!token) throw new CloudSyncError('not-signed-in', 0);
   // Stage 3b A2-7: the payload, cidAtStart and the clean / descent judgment come
   // from ONE readConsistent taken after the token (storage, not this page's
@@ -3003,6 +3036,8 @@ async function _pullCore(ctx, {
   };
 
   if (!doc) {
+    // No document, so no newer format either (D25): a pause is lifted.
+    _cloudFormatTooNew = false;
     if (switching) return switchEmpty({ kind: 'absent' }, 'not-found', null, 0);
     return pendingRules ? markCloudAbsent('not-found', null, 0) : cloudEmpty({ kind: 'absent' }, 'not-found');
   }
@@ -3016,6 +3051,19 @@ async function _pullCore(ctx, {
     throw new CloudSyncError('firestore', 0, new Error('Invalid updateTime from server'));
   }
   const cloudTsMs = _updateTimeToMs(cloudUpdateTime);
+
+  // §6.5 / D25 (A5-2): a newer cloud format is neither landed, adopted nor
+  // compared, in every mode (choose-cloud and an upload's internal pulls
+  // included): sync pauses with a notice. Before the empty-document branch, so
+  // a newer document is never taken for an empty cloud to import into. A
+  // supported version (re)read here lifts the pause.
+  if (_cloudFormatUnsupported(doc.fields)) {
+    _cloudFormatTooNew = true;
+    _syncState = 'idle';
+    _updateSyncUI();
+    return { applied: false, outcome: 'format-too-new' };
+  }
+  _cloudFormatTooNew = false;
 
   if (!doc.fields) {
     if (switching) return switchEmpty(cloudBaseline, 'empty', cloudUpdateTime, cloudTsMs);
@@ -3366,6 +3414,8 @@ function scheduleSyncToCloud() {
   // state is known to disagree with the cloud and must not overwrite it before
   // the user resolves the conflict (Tasks 4/5).
   if (_conflictPending) return;
+  // A newer cloud format pauses sync (§6.5): the upload would only be refused.
+  if (_cloudFormatTooNew) return;
   // The timer belongs to the session that armed it: if the session changed
   // before it fires, drop it instead of queueing an upload (spec §7.4).
   const epoch = _authEpoch;
@@ -3577,7 +3627,7 @@ function _afterShown() {
 // user decides that one); the pull always GETs (trigger 'shown').
 function _maybeFirstPullOnShown() {
   if (!fbIsSignedIn() || !fbIsEmailVerified() || !_syncViewReady) return;
-  if (_cloudBaseline.kind !== 'unknown' || _conflictPending || _pendingPullAfterInit) return;
+  if (_cloudBaseline.kind !== 'unknown' || _conflictPending || _pendingPullAfterInit || _cloudFormatTooNew) return;
   if (_firstPullRetryTimer !== null) return;
   if ((_syncCurrent && _syncCurrent.kind === 'pull') || _syncQueue.some((t) => t.kind === 'pull')) return;
   _pullAfterSignIn({ trigger: 'shown' }).catch((err) => console.error('[firebase] pull on shown failed', err));
@@ -3925,6 +3975,8 @@ function _syncErrorToastKey(code) {
     case 'sync-busy': return 'store.toast.syncBusy';
     case 'baseline-cleared': return 'toast.syncBaselineCleared';
     case 'retry-exhausted': return 'toast.syncRetryExhausted';
+    // §6.5 / D25: the cloud was written by a newer Lithium.
+    case 'format-too-new': return 'store.toast.cloudFormatTooNew';
     default: return 'toast.syncFailed';
   }
 }
@@ -4053,6 +4105,7 @@ function _getSyncDebugState() {
     firstPullRetryArmed: _firstPullRetryTimer !== null,
     firstPullRetryMs: _firstPullRetryTimer !== null ? _firstPullRetryMs : 0,
     syncViewReady: _syncViewReady,
+    cloudFormatTooNew: _cloudFormatTooNew,
     syncViewRetryArmed: _syncViewRetryTimer !== null,
     syncViewRetryMs: _syncViewRetryTimer !== null ? _syncViewRetryMs : 0,
   };
@@ -4092,6 +4145,10 @@ function _updateSyncUI(ts) {
     loggedSection?.classList.remove('hidden');
     if (!fbIsEmailVerified()) {
       statusEl.textContent = t('sidebar.sync.status.notVerified');
+    } else if (_cloudFormatTooNew) {
+      // §6.5 / D25: paused until the extension is updated (ahead of a conflict,
+      // which cannot be resolved while paused).
+      statusEl.textContent = t('sidebar.sync.status.formatTooNew');
     } else if (conflict) {
       statusEl.textContent = t('sidebar.sync.status.conflict');
     } else if (_syncLockWaiting) {
