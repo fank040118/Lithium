@@ -83,15 +83,16 @@ export function createLockLedger({ clock, onReceive = () => {} }) {
     return null;
   }
 
-  // The page's data grants the ledger still holds valid at `now`.
-  function validDataGrants(pageId, limits) {
+  // The page's grants of `lock` the ledger still holds valid at `now`.
+  function validGrants(pageId, lock, limits) {
     return [...grants.entries()]
-      .filter(([id, g]) => g.pageId === pageId && g.lock === 'data' && invalidReason(id, pageId, limits) === null)
+      .filter(([id, g]) => g.pageId === pageId && g.lock === lock && invalidReason(id, pageId, limits) === null)
       .map(([id, g]) => ({ grantId: id, instanceId: g.instanceId }));
   }
+  const validDataGrants = (pageId, limits) => validGrants(pageId, 'data', limits);
 
   return {
-    attach, invalidReason, validDataGrants, denies,
+    attach, invalidReason, validGrants, validDataGrants, denies,
     owner: (grantId) => (grants.get(grantId) ? grants.get(grantId).pageId : null),
   };
 }
