@@ -52,6 +52,8 @@ const EXPORTED_NAMES = [
   'fbResolveSyncConflict',
   '_toFV',
   '_fromFV',
+  '_payloadHashOf',
+  '_appendInflight',
   '_getToken',
   '_parseEmailVerifiedFromToken',
   'fbGetEmail',

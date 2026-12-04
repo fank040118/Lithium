@@ -12,6 +12,8 @@ import {
 
 // Spec §6.3 (an upload whose outcome is unknown), §7.3 (an in-flight snapshot
 // hit while a conflict is pending counts as "same content"), §10.1-9/12/14.
+// Stage 3b Task 3 (addendum A3-2b, S3): the snapshot is the persisted list
+// lithium_sync.inflight, appended before every PATCH; the in-memory record is gone.
 
 const RAW_KEY = '_fb_cloud_update_time';
 const CLOUD_V1 = '2024-06-02T00:00:00.000000Z';
@@ -64,8 +66,10 @@ async function flush() {
 }
 
 // (Stage 2 Task 13: different globals are a new cid against the synced one.)
+// A copy: a test editing the globals in place must not change LOCAL_ITEMS for the next one
+// (upload-precondition-followups §1.2).
 async function seedDirty(fb, storage, items = LOCAL_ITEMS) {
-  globalThis.items = items;
+  globalThis.items = structuredClone(items);
 }
 
 // The cid the store snapshot had for `items` (the globals store double's cid of the globals).
@@ -113,7 +117,11 @@ function mountOpenDialog() {
   return overlay;
 }
 
-const inflight = (fb) => fb._getSyncDebugState().inflightUpload;
+// The stored in-flight list (lithium_sync.inflight): null or [{ uid, payloadHash, cidAtStart }].
+const inflight = () => globalThis.chrome._data.lithium_sync?.inflight ?? null;
+const entryOf = (fb, items, sent) => ({
+  uid: 'test-uid', cidAtStart: cidOf(items), payloadHash: fb._payloadHashOf(sent.body.fields),
+});
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -142,7 +150,7 @@ describe('recording the in-flight snapshot (§6.3)', () => {
     const { fb, net, storage } = await setup();
     net.patch = networkFail;
     await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'network' });
-    expect(inflight(fb)).toMatchObject({ cidAtStart: cidOf(LOCAL_ITEMS) });
+    expect(inflight()).toEqual([entryOf(fb, LOCAL_ITEMS, net.patches[0])]);
     expect(fb._isDirty()).toBe(true);
     expect(storedBaselineRaw(storage)).toBe(SEED_UPDATE_TIME);
 
@@ -156,7 +164,7 @@ describe('recording the in-flight snapshot (§6.3)', () => {
     expect(globalThis.render).not.toHaveBeenCalled();
     expect(landingKeys()).toEqual([]);
     expect(fb._isDirty()).toBe(false);
-    expect(inflight(fb)).toBeNull();
+    expect(inflight()).toBeNull();
   });
 
   it('2. an edit after the failed PATCH stays dirty and is re-uploaded once against the adopted raw', async () => {
@@ -199,48 +207,63 @@ describe('recording the in-flight snapshot (§6.3)', () => {
     expect(fb._isDirty()).toBe(true);
   });
 
-  it('3. a PATCH timeout (20s) records the snapshot too (§10.1-12)', async () => {
+  it('3. a PATCH timeout (20s) keeps the entry appended before the PATCH (§10.1-12)', async () => {
     const { fb, net } = await setup();
     net.patch = hang;
     let err = null;
     fb.syncToCloud().catch((e) => { err = e; });
     await flush();
-    expect(inflight(fb)).toBeNull();
+    // A3-2: on record before the request went out.
+    expect(net.patches).toHaveLength(1);
+    expect(inflight()).toEqual([entryOf(fb, LOCAL_ITEMS, net.patches[0])]);
     await vi.advanceTimersByTimeAsync(TIMEOUT_MS);
     await flush();
     expect(err).toMatchObject({ code: 'network' });
-    expect(inflight(fb)).toMatchObject({ cidAtStart: cidOf(LOCAL_ITEMS) });
+    expect(inflight()).toEqual([entryOf(fb, LOCAL_ITEMS, net.patches[0])]);
 
     net.get = getDoc(landedDoc(net.patches[0]));
     await expect(fb._runPullTask()).resolves.toMatchObject({ outcome: 'adopted' });
     expect(fb._isDirty()).toBe(false);
   });
 
-  it('4. a 200 without updateTime rejects firestore and records the snapshot', async () => {
+  it('4. a 200 without updateTime rejects firestore and keeps the entry', async () => {
     const { fb, net } = await setup();
     net.patch = async () => jsonResponse(200, {});
     await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'firestore' });
-    expect(inflight(fb)).toMatchObject({ cidAtStart: cidOf(LOCAL_ITEMS) });
-    // The payload's fields: the stored record's, normalized (stage 3b A2-7).
-    expect(inflight(fb).snap.items).toEqual(globalThis.LithiumNormalize.normalize({ items: LOCAL_ITEMS }, 'local').fields.items);
+    // The payload hashed is the body sent: the stored record's fields, normalized (stage 3b A2-7).
+    expect(net.patches[0].body.fields.items).toEqual(fb._toFV(JSON.stringify(
+      globalThis.LithiumNormalize.normalize({ items: LOCAL_ITEMS }, 'local').fields.items)));
+    expect(inflight()).toEqual([entryOf(fb, LOCAL_ITEMS, net.patches[0])]);
   });
 
-  it('a definite HTTP error does not record; a later successful PATCH clears the snapshot', async () => {
+  it('a 2xx with an unparsable updateTime keeps inflight', async () => {
+    const { fb, net } = await setup();
+    net.patch = async () => jsonResponse(200, { updateTime: 'not-a-time' });
+    await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'firestore' });
+    expect(inflight()).toEqual([entryOf(fb, LOCAL_ITEMS, net.patches[0])]);
+    expect(storedBaselineRaw(globalThis.chrome)).toBe(SEED_UPDATE_TIME);
+
+    net.get = getDoc(landedDoc(net.patches[0]));
+    await expect(fb._runPullTask()).resolves.toMatchObject({ outcome: 'adopted' });
+    expect(fb._isDirty()).toBe(false);
+  });
+
+  it('a definite HTTP error keeps the list; a later successful PATCH clears it (A3-2b item 3)', async () => {
     const { fb, net } = await setup();
     net.patch = async () => jsonResponse(500, { error: { status: 'INTERNAL', message: 'boom' } });
     await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'firestore' });
-    expect(inflight(fb)).toBeNull();
+    expect(inflight()).toEqual([entryOf(fb, LOCAL_ITEMS, net.patches[0])]);
 
     net.patch = networkFail;
     await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'network' });
-    expect(inflight(fb)).not.toBeNull();
+    expect(inflight()).toHaveLength(2);
 
     net.patch = okPatch;
     await expect(fb.syncToCloud()).resolves.toMatchObject({ skipped: false });
-    expect(inflight(fb)).toBeNull();
+    expect(inflight()).toBeNull();
   });
 
-  it('8. only the latest is kept: after two failures, a cloud equal to the first payload is not a hit', async () => {
+  it('8. after two failures, a cloud equal to the first payload is still a hit (the list keeps both)', async () => {
     const { fb, net } = await setup();
     net.patch = networkFail;
     await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'network' });
@@ -248,21 +271,42 @@ describe('recording the in-flight snapshot (§6.3)', () => {
     fb.scheduleSyncToCloud();
     await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'network' });
     expect(net.patches).toHaveLength(2);
-    expect(inflight(fb)).toMatchObject({ cidAtStart: cidOf([{ id: 'second' }]) });
+    expect(inflight().map((e) => e.cidAtStart)).toEqual([cidOf(LOCAL_ITEMS), cidOf([{ id: 'second' }])]);
 
     net.get = getDoc(landedDoc(net.patches[0]));
     const r = await fb._runPullTask();
-    expect(r).toMatchObject({ applied: false, outcome: 'conflict' });
-    expect(fb.fbGetSyncConflict()).toMatchObject({ cloudRaw: CLOUD_V2 });
+    expect(r).toMatchObject({ applied: true, outcome: 'adopted' });
+    expect(fb.fbGetSyncConflict()).toBeNull();
+    // The first payload's record is the synced one; the later edit stays dirty.
+    expect(globalThis.chrome._data.lithium_sync.syncedCid).toBe(cidOf(LOCAL_ITEMS));
+    expect(fb._isDirty()).toBe(true);
+    expect(inflight()).toBeNull();
   });
 
-  it('9. _resetSession clears the snapshot', async () => {
+  it('9. _resetSession keeps the stored list (it belongs to the profile); only a sign-out clears it', async () => {
     const { fb, net } = await setup();
     net.patch = networkFail;
     await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'network' });
-    expect(inflight(fb)).not.toBeNull();
     fb._resetSession();
-    expect(inflight(fb)).toBeNull();
+    expect(inflight()).toHaveLength(1);
+    await fb.fbSignOut();
+    expect(inflight()).toBeNull();
+  });
+
+  it('an old session\'s PATCH timing out after the reset records nothing', async () => {
+    const { fb, net } = await setup();
+    net.patch = hang;
+    let err = null;
+    fb.syncToCloud().catch((e) => { err = e; });
+    await flush();
+    expect(inflight()).toHaveLength(1);
+    await fb.fbSignOut(); // clears the list in the sign-out's own write (A1-4)
+    expect(inflight()).toBeNull();
+    const before = JSON.stringify(globalThis.chrome._data.lithium_sync);
+    await vi.advanceTimersByTimeAsync(TIMEOUT_MS);
+    await flush();
+    expect(err).not.toBeNull();
+    expect(JSON.stringify(globalThis.chrome._data.lithium_sync)).toBe(before);
   });
 });
 
@@ -271,7 +315,7 @@ describe('in-flight snapshot while a conflict is pending (§7.3)', () => {
     const { fb, net, storage } = await setupConflict();
     net.patch = networkFail;
     await expect(fb.fbResolveSyncConflict('local')).resolves.toEqual({ ok: false, code: 'network' });
-    expect(inflight(fb)).not.toBeNull();
+    expect(inflight()).toHaveLength(1);
     expect(fb.fbGetSyncConflict()).not.toBeNull();
 
     const landingKeys = trackStorageWrites(storage);
@@ -282,7 +326,8 @@ describe('in-flight snapshot while a conflict is pending (§7.3)', () => {
     expect(globalThis.render).toHaveBeenCalled();
     expect(landingKeys()).toContain('lithium_data');
     expect(fb.fbGetSyncConflict()).toBeNull();
-    expect(inflight(fb)).toBeNull();
+    // The landing cleared the list in its own write (A3-4b).
+    expect(inflight()).toBeNull();
   });
 
   it('6. a hit while pending → pending cleared, dialog closed, clean, no landing, no hook', async () => {

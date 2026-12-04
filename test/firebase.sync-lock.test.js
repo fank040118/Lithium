@@ -342,7 +342,9 @@ describe('the I4 block reads readConsistent and rechecks the grant (A2-7, A2-8, 
     expect(JSON.stringify(b.storage._data.lithium_sync)).toBe(before);
   });
 
-  it('sync lease lost after PATCH keeps the unknown outcome in memory only', async () => {
+  // Stage 3b A2-9 / A3-2b (W2): the entry appended before the PATCH is the record of its unknown
+  // outcome; nothing is kept in memory and nothing is written after the PATCH.
+  it('sync lease lost after PATCH leaves the persisted in-flight entry, written before the PATCH', async () => {
     const b = await boot();
     b.net.onPatch = async () => {
       const g = b.lockClient.grants().find((x) => x.lock === 'sync');
@@ -351,10 +353,32 @@ describe('the I4 block reads readConsistent and rechecks the grant (A2-7, A2-8, 
     };
     const before = JSON.stringify(b.storage._data.lithium_sync);
     await expect(b.fb.syncToCloud({ force: true })).rejects.toMatchObject({ code: 'network' });
-    expect(b.fb._getSyncDebugState().inflightUpload).toMatchObject({ cidAtStart: globalThis.LithiumStore.snapshot().cid });
-    // The identity write before the PATCH is the only sync write; nothing after it.
-    expect(b.storage._data.lithium_sync.inflight).toBeNull();
+    expect(b.fb._getSyncDebugState()).not.toHaveProperty('inflightUpload');
+    // The in-flight append before the PATCH is the only sync write; nothing after it.
+    expect(b.storage._data.lithium_sync.inflight).toEqual([{
+      uid: TEST_UID, cidAtStart: globalThis.LithiumStore.snapshot().cid,
+      payloadHash: b.fb._payloadHashOf(b.net.patches[0].fields),
+    }]);
     expect(JSON.parse(JSON.stringify(b.storage._data.lithium_sync)).seq).toBe(JSON.parse(before).seq + 1);
+  });
+
+  it('a grant lost after the PATCH succeeded keeps the entry for a later pull to recognise (W2)', async () => {
+    const b = await boot();
+    b.net.doc = firestoreDoc(b.fb, fields(CLOUD_ITEMS), SEED_UPDATE_TIME);
+    const synced0 = b.storage._data.lithium_sync.syncedCid;
+    b.net.onPatch = async () => {
+      const g = b.lockClient.grants().find((x) => x.lock === 'sync');
+      b.lockClient.forceInvalidate(g.grantId);
+      return undefined; // the PATCH lands
+    };
+    await expect(b.fb.syncToCloud({ force: true })).rejects.toBeTruthy();
+    // The success bookkeeping could not be written: the baseline and synced cid are the old ones.
+    expect(b.storage._data.lithium_sync.syncedCid).toBe(synced0);
+    expect(b.storage._data.lithium_sync.inflight).toHaveLength(1);
+    b.net.onPatch = null;
+    expect(await b.fb._runPullTask()).toEqual({ applied: true, outcome: 'adopted' });
+    expect(b.storage._data.lithium_sync.inflight).toBeNull();
+    expect(b.storage._data.lithium_sync.syncedCid).toBe(globalThis.LithiumStore.snapshot().cid);
   });
 
   // A2-8 / review 2 m-e: the pre-PATCH write may settle 'ok' by its re-read after the grant was lost

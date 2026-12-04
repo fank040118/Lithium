@@ -229,7 +229,8 @@ describe('in-flight snapshot (D16)', () => {
     const startCid = store.snapshot().cid;
     net.failPatch = async () => { throw new TypeError('Failed to fetch'); };
     await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'network' });
-    expect(fb._getSyncDebugState().inflightUpload).toMatchObject({ cidAtStart: startCid });
+    // Stage 3b A3-2b: the persisted in-flight list.
+    expect(storage._data.lithium_sync.inflight).toMatchObject([{ cidAtStart: startCid }]);
 
     // The PATCH did land: the cloud holds exactly its payload.
     net.doc = { updateTime: NEWER_TIME, fields: net.patches[0].fields };
@@ -244,7 +245,7 @@ describe('in-flight snapshot (D16)', () => {
     net.doc = firestoreDoc(fb, fields(LOCAL_ITEMS, { grid_columns: 12 }), NEWER_TIME);
     // Make the next PATCH (grid 12) fail on the network, then edit once more.
     await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'network' });
-    const second = fb._getSyncDebugState().inflightUpload;
+    const second = storage._data.lithium_sync.inflight.at(-1);
     expect(second.cidAtStart).not.toBe(editedCid);
     expect((await store.commit((d) => { d.grid_columns = 9; })).status).toBe('ok');
     net.doc = { updateTime: '2024-06-06T00:00:00.000000000Z', fields: net.patches[1].fields };

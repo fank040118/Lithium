@@ -4,9 +4,11 @@
 // what firebase.js uses over them:
 //  - snapshot(): { fields, cid, anc, pristine: false, editTs (store.editTs) } of the globals now; the cid is their
 //    content, so a test that changes the globals makes the state dirty (cid vs syncedCid, Task 13)
-//    and, between a pull's snapshot and its landing, gets local-changed (D10). `anc` is
-//    [cid, syncedCid]: every edit descends from the synced record (the B2 non-descendant cases run
-//    against the real store);
+//    and, between a pull's snapshot and its landing, gets local-changed (D10). `anc` is the chain
+//    of the cids snapshot() has shown, newest first (stage 3b Task 3: an in-flight hit needs the
+//    upload's cidAtStart among the record's ancestors), plus the last synced cid when not among
+//    them: every edit descends from the synced record (the B2 non-descendant cases run against the
+//    real store). Content changed back to an earlier one moves that cid to the front;
 //  - replace(fields, { expectedCid, sessionId, sync, syntheticCloud, quarantine }): like the store
 //    (stage 3a Task 3, D8), sessionId is required (a non-empty string or null; anything else
 //    throws) and session-changed with nothing written when the stored lithium_auth has another
@@ -115,6 +117,8 @@ export function installGlobalsStore() {
   let statusPatch = {};
   // The last syncedCid this double read or wrote, for snapshot().anc (synchronous).
   let lastSyncedCid = null;
+  // The cids snapshot() has shown, newest first (snapshot().anc).
+  let chain = [];
   const store = {
     calls,
     status: () => ({ load: 'ok', readOnly: false, readOnlyReason: null, quarantined: false, pendingInit: null, canWrite: true, ...statusPatch }),
@@ -125,7 +129,9 @@ export function installGlobalsStore() {
     snapshot() {
       const fields = N().deepClone(globalsFields());
       const cid = cidOf(fields);
-      return { fields, cid, anc: lastSyncedCid && lastSyncedCid !== cid ? [cid, lastSyncedCid] : [cid], pristine: false, editTs: store.editTs };
+      if (chain[0] !== cid) chain = [cid, ...chain.filter((c) => c !== cid)].slice(0, 20);
+      const anc = lastSyncedCid && !chain.includes(lastSyncedCid) ? [...chain, lastSyncedCid] : [...chain];
+      return { fields, cid, anc, pristine: false, editTs: store.editTs };
     },
     subscribe(listener) {
       listeners.add(listener);
@@ -140,6 +146,7 @@ export function installGlobalsStore() {
       // Only the synced cid: the baseline stays as the test seeded it.
       await local().set(syncWrites({ ...view, syncedCid }, prevSync));
       lastSyncedCid = syncedCid;
+      if (chain[0] !== syncedCid) chain = [syncedCid, ...chain.filter((c) => c !== syncedCid)].slice(0, 20);
     },
     nextReplaceResult: null,
     // The record's editTs as snapshot() reports it (a test sets it, as a commit would stamp it).

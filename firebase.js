@@ -1317,17 +1317,18 @@ let _conflictPending = null;
 // (_dequeueGuard, spec §7.3 step 2) and again in _pushCore's I4 block, since
 // a deletion can start while an upload task is already running.
 let _accountDeleting = false;
-// In-flight snapshot (spec §3.2, §6.3, D16): the payload of the latest PATCH
-// whose outcome is unknown (network failure, timeout, malformed response), with
-// the record cid it was taken from: { snap, cidAtStart } | null (in memory
-// only until 3b). A later pull that
-// finds exactly this content in the cloud adopts it as our own write instead
-// of treating it as a conflict. Only the latest one is kept: if two uploads
-// fail in a row and the earlier one is what actually landed, that pull falls
-// back to an ordinary comparison and may surface one extra conflict — the
-// accepted safe direction (§6.3), never an overwrite. Lost on reload, too.
-// Cleared by a successful PATCH, any landing and _resetSession.
-let _inflightUpload = null;
+// In-flight list (spec §3.2, §6.3, D16; stage 3b addendum A3-2b, S3): lithium_sync.inflight =
+// null | [{ uid, payloadHash, cidAtStart }], at most LithiumRecords.INFLIGHT_MAX entries, oldest
+// first. Every upload appends its entry in the write right before its PATCH (_pushCore segment 1),
+// so a PATCH whose outcome stays unknown (timeout, network failure, malformed response) — or whose
+// bookkeeping after success could not be written — is still on record, on every page of the
+// profile and across a reload. A later pull that finds exactly such a payload in the cloud adopts
+// it as our own write instead of comparing it (_inflightHit). Recognition only: the list never
+// blocks, delays or redirects an upload and never adds a GET. Cleared as a whole, in the same write,
+// by an upload's success, a hit, a landing, an _afterLocalChanged adoption, "start blank" and a
+// sign-out (A3-4b); a definite rejection leaves it as it is (A3-2b item 3). More than three uploads
+// of unknown outcome in a row drop the oldest entry: if that one lands late it is compared as
+// another device's write (a conflict, never an overwrite).
 
 // Dirty (spec §4.6, D7): the record `snap` is not the one the cloud holds.
 // A pristine record (defaults never edited) is never dirty: it is not uploaded
@@ -1449,14 +1450,55 @@ function _localEditTime() {
   return snap && Number.isFinite(snap.editTs) ? snap.editTs : 0;
 }
 
-// True when the cloud snapshot is exactly the in-flight upload's payload: every
-// field compared (none skipped) and equal.
-function _matchesInflight(cloudSnap) {
-  if (!_inflightUpload) return false;
-  // D12: a lossy cloud is never our own write (our payloads are normalized).
-  if (_normalizeCloudSnapshot(cloudSnap).lossy) return false;
-  const { equal, skippedFields } = _compareSnapshots(_inflightUpload.snap, cloudSnap);
-  return equal && skippedFields.length === 0;
+// payloadHash (addendum A3-3, S3): SHA-256 of the canonical JSON of a Firestore `fields` map,
+// decoded field by field, without updated_at and format_version. The same digest for the body a
+// PATCH sends and the fields a GET returns, and the one a quarantine's rawHash uses
+// (LithiumNormalize.sha256Canonical).
+function _payloadHashOf(fields) {
+  const decoded = {};
+  for (const [name, fv] of Object.entries(fields || {})) {
+    if (name === 'updated_at' || name === 'format_version') continue;
+    decoded[name] = _fromFV(fv);
+  }
+  return LithiumNormalize.sha256Canonical(decoded);
+}
+
+// The in-flight list after appending `entry` (A3-2b item 2): entries of another account dropped,
+// the oldest dropped beyond INFLIGHT_MAX.
+function _appendInflight(list, entry) {
+  const kept = Array.isArray(list) ? list.filter((e) => e && e.uid === entry.uid) : [];
+  return [...kept, entry].slice(-LithiumRecords.INFLIGHT_MAX);
+}
+
+// The in-flight entry the cloud document `fields` is the payload of (A3-2b item 5, A3-4), or null.
+// `c`: a readConsistent result (the record the pull judges, the stored list, the quarantine).
+// The newest entry of this account whose payloadHash equals the cloud's and that is not older than
+// the last landing: its cidAtStart is the local record or one of its ancestors, and the synced cid
+// is not after it on that chain (a synced cid not on the chain — null after an import, or pushed
+// out of the window — counts as not after it, review 4 m-3). D12: a lossy cloud is never our own
+// write (our payloads are normalized), unless a consented cloud quarantine's rawHash is exactly this
+// cloud's raw (spec §17 rows 29, 30; a local-origin record or a null rawHash never).
+function _inflightHit(c, fields, cloudSnap) {
+  const list = c && c.sync && Array.isArray(c.sync.inflight) ? c.sync.inflight : [];
+  const data = c && c.data;
+  if (!_uid || !data || !Array.isArray(data.anc) || !list.some((e) => e.uid === _uid)) return null;
+  if (_normalizeCloudSnapshot(cloudSnap).lossy) {
+    const q = c.quarantine;
+    const rawHash = q && q.origin === 'cloud' && q.consent && typeof q.consent.rawHash === 'string'
+      ? q.consent.rawHash : null;
+    if (!rawHash || rawHash !== LithiumNormalize.sha256Canonical(_cloudRawOf(cloudSnap))) return null;
+  }
+  const hash = _payloadHashOf(fields);
+  const syncedAt = c.sync.syncedCid ? data.anc.indexOf(c.sync.syncedCid) : -1;
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const e = list[i];
+    if (e.uid !== _uid || e.payloadHash !== hash) continue;
+    const at = data.anc.indexOf(e.cidAtStart);
+    if (at < 0) continue;
+    if (syncedAt >= 0 && syncedAt < at) continue;
+    return e;
+  }
+  return null;
 }
 
 // Recursively count shortcuts and folders in a sync snapshot's items for the
@@ -1883,7 +1925,6 @@ async function _resolveBlankTask(ctx, expectedCid) {
   if (r.status === 'ok') {
     _adoptSyncView(r.view, ctx.epoch);
     _clearConflictPending();
-    _inflightUpload = null;
     _syncState = 'idle';
     _updateSyncUI();
     return { resolved: true };
@@ -1901,7 +1942,6 @@ async function _resolveBlankTask(ctx, expectedCid) {
     if (landed) {
       _adoptSyncView(landed, ctx.epoch);
       _clearConflictPending();
-      _inflightUpload = null;
       _syncState = 'idle';
       _updateSyncUI();
       return { resolved: true };
@@ -2238,8 +2278,6 @@ function _resetSession() {
   // so the next session starts clean (the conflict is re-detected on the next
   // pull from its own persisted state, not from a stale pending record).
   _clearConflictPending();
-  // So is an upload of unknown outcome: it was written for the old account.
-  _inflightUpload = null;
   // And the work deferred while the store initialized (Task 13b).
   _pendingPullAfterInit = null;
   _uploadDeferredForInit = false;
@@ -2263,14 +2301,18 @@ function _resetSession() {
 // markCloudReland (stage 3b A2-5, S4): this version holds the content a
 // consented cloud quarantine asked to send (an upload's success, an in-flight
 // hit): the store marks that record re-landed in the same write.
-async function _adoptCloudVersion(ctx, baseline, { syncedCid, markCloudReland = false } = {}) {
+// clearInflight (stage 3b A3-4b): the in-flight list is cleared in the same
+// write (an upload's success, an in-flight hit; not cloudEmpty, switchEmpty
+// or an ordinary adoption, as the in-memory record before it).
+async function _adoptCloudVersion(ctx, baseline, { syncedCid, markCloudReland = false, clearInflight = false } = {}) {
   const epoch = _authEpoch;
   const uid = _uid;
   const r = await LithiumStore.updateSync((view) => {
     let synced = {};
     if (syncedCid !== undefined) synced = { syncedCid };
     else if (view.baseUid !== uid) synced = { syncedCid: null };
-    return { ...view, baseline: _baselineToView(baseline), baseUid: uid, ...synced };
+    const inflight = clearInflight ? { inflight: null } : {};
+    return { ...view, baseline: _baselineToView(baseline), baseUid: uid, ...synced, ...inflight };
   }, { sessionId: ctx.sessionId, syncGrant: ctx.syncGrant, markCloudReland });
   if (!ctx.alive() || r.status === 'session-changed') return false;
   if (r.status !== 'ok') {
@@ -2545,8 +2587,9 @@ function _descentRefusal(ctx, record, manual, c) {
 // _resolveLocalTask and _resolveCloudImport, whose exemptValueDiff a check
 // here would override). Its I4 block follows that re-read and the token
 // await, and takes the payload from its own readConsistent (stage 3b A2-7);
-// it writes once before the PATCH under the task's sync grant (A2-8) and
-// sends nothing when that write is not made (lock-lost: the grant is gone).
+// it appends the upload's in-flight entry before the PATCH under the task's
+// sync grant (A2-8, A3-2) and sends nothing when that write is not made
+// (lock-lost: the grant is gone).
 // precondition: explicit { updateTime } | { exists: false }; defaults to the
 // in-memory baseline at send time.
 // requireDescent (rulings R-T13d, R-T13e): the B2 / fork condition is judged
@@ -2584,11 +2627,11 @@ async function _pushCore(ctx, { precondition, requireDescent = false, manual = f
     throw new CloudSyncError('storage-unavailable', 0, err);
   }
 
-  // I4 (spec §3.1), segment 1: from here to the pre-PATCH write is one
+  // I4 (spec §3.1), segment 1: from here to the in-flight write is one
   // synchronous block — no await. The epoch, the stored session, the
-  // precondition, uid, cidAtStart and the payload all describe the same read,
-  // so a sign-out/sign-in or an edit during the token await cannot slip
-  // between them.
+  // precondition, uid, cidAtStart, the payload and its hash all describe the
+  // same read, so a sign-out/sign-in or an edit during the token await cannot
+  // slip between them.
   if (!ctx.alive() || !c.sessionOk(ctx.sessionId)) return stopIdle('session-changed');
   if (_accountDeleting) return stopIdle('account-deleting');
   // The default precondition is the stored baseline of the same read (A2-7);
@@ -2600,7 +2643,8 @@ async function _pushCore(ctx, { precondition, requireDescent = false, manual = f
   const uid = _uid;
   // Edits made after this point (while the request is in flight) get a new
   // cid, stay dirty and are picked up by a follow-up upload. The body (from
-  // snap) and cidAtStart are also the in-flight snapshot of spec §6.3 (D16).
+  // snap) and cidAtStart also make this upload's in-flight entry (spec §6.3,
+  // D16, A3-2b).
   const record = _recordOfConsistent(c);
   // The store state first: a pending initialization without fields is
   // reported as initializing, not read-only (its own toast).
@@ -2618,12 +2662,16 @@ async function _pushCore(ctx, { precondition, requireDescent = false, manual = f
   if (_isPayloadTooLarge(body)) {
     throw new CloudSyncError('payload-too-large', 413);
   }
-  // A2-8: the write before the PATCH goes through guardedWrite with the sync
-  // grant, which is the rule-3 pre-check of that grant (never isValid(): a
-  // long-queued grant would be judged lost before its first heartbeat, spec
-  // §17 row 34 ③). Until stage 3b Task 3 writes the persisted in-flight entry
-  // here, an identity updateSync stands in for it. Not ok: no PATCH.
-  const w = await LithiumStore.updateSync((view) => view, { sessionId: ctx.sessionId, syncGrant: ctx.syncGrant });
+  // A3-2: the end of segment 1 appends this upload's in-flight entry (A3-2b)
+  // in one updateSync. That write goes through guardedWrite with the sync
+  // grant: it is also the rule-3 pre-check of that grant (A2-8; never
+  // isValid(): a long-queued grant would be judged lost before its first
+  // heartbeat, spec §17 row 34 ③). Not ok: no PATCH. session-changed ends
+  // silently (no error shown, review 4 m-2); lock-lost is re-armed (A2-3).
+  const entry = { uid, payloadHash: _payloadHashOf(JSON.parse(body).fields), cidAtStart };
+  const w = await LithiumStore.updateSync((view) => ({ ...view, inflight: _appendInflight(view.inflight, entry) }), {
+    sessionId: ctx.sessionId, syncGrant: ctx.syncGrant,
+  });
   if (w.status === 'session-changed') return stopIdle('session-changed');
   if (w.status === 'lock-lost') return stopIdle('lock-lost');
   if (w.status !== 'ok') {
@@ -2640,28 +2688,14 @@ async function _pushCore(ctx, { precondition, requireDescent = false, manual = f
   if (_accountDeleting) return stopIdle('account-deleting');
   if (ctx.syncGrant && ctx.syncGrant.invalidated) return stopIdle('lock-lost');
   ctx.budget.patch -= 1;
-  // The outcome of this PATCH is unknown (spec §6.3): the cloud may or may not
-  // hold `snap` now. Remember it so a later pull can recognise our own write.
-  // The baseline is left as it was and the local state stays dirty. Not for a
-  // previous session's request (_resetSession has cleared the record).
-  // The snapshot is decoded from the body actually sent: what a later pull
-  // compares against is the cloud's form of it.
-  const recordUnknownOutcome = () => {
-    if (ctx.alive()) {
-      _inflightUpload = { snap: _cloudSnapshotFromFields(JSON.parse(body).fields), cidAtStart };
-    }
-  };
-  let cloudUpdateTime;
-  try {
-    cloudUpdateTime = await _fsSet({ url: _docUrl(uid) + _preconditionQuery(pre), token, body });
-  } catch (err) {
-    // Network failure or timeout (_timedFetch: network, status 0). A definite
-    // rejection did not write and is not recorded: precondition, rules, any
-    // other HTTP error — including a 401/403 whose token refresh then failed
-    // on the network (network with the HTTP status).
-    if (err?.code === 'network' && !err.status) recordUnknownOutcome();
-    throw err;
-  }
+  // Whatever happens to this PATCH, its entry is on record already: an
+  // outcome left unknown (network failure or timeout: _timedFetch's network
+  // with status 0; a 2xx without a usable updateTime) and a definite
+  // rejection (precondition, rules, any other HTTP error, a 401/403 whose
+  // token refresh then failed) alike leave the list as it is (A3-2b items 3,
+  // 4); a later pull recognises the payload if it is what the cloud holds.
+  // The baseline is left as it was and the local state stays dirty.
+  const cloudUpdateTime = await _fsSet({ url: _docUrl(uid) + _preconditionQuery(pre), token, body });
 
   // The response landed after the identity changed (sign-out/sign-in while the
   // request was in flight). This upload belongs to the previous session: drop
@@ -2674,21 +2708,21 @@ async function _pushCore(ctx, { precondition, requireDescent = false, manual = f
   // is no version to base on.
   const cloudBaseline = cloudUpdateTime ? _knownBaseline(cloudUpdateTime) : null;
   if (!cloudBaseline) {
-    recordUnknownOutcome();
     throw new CloudSyncError('firestore', 0, new Error(cloudUpdateTime
       ? 'Invalid updateTime from server' : 'No updateTime in response'));
   }
-  // The outcome is known: this payload (not an earlier unknown one) is what
-  // the cloud holds now.
-  _inflightUpload = null;
   const serverMs = _updateTimeToMs(cloudUpdateTime);
   // The cloud now holds the record cidAtStart, so it becomes the sync baseline
   // and the synced cid (an edit made meanwhile has another cid: still dirty).
-  // A session change during the bookkeeping stops it with the local state
-  // still dirty — the safe direction (spec §7.4).
+  // The outcome is known: the in-flight list is cleared in that same write
+  // (S-L2, A3-4b). A session change during the bookkeeping stops it with the
+  // local state still dirty — the safe direction (spec §7.4); so does a lost
+  // grant, the list then keeping this upload's entry for a later pull (A2-9).
   // A consented cloud quarantine's content is in the cloud now: no re-landing
   // needed (A2-5, review 2 m-c).
-  if (!(await _adoptCloudVersion(ctx, cloudBaseline, { syncedCid: cidAtStart, markCloudReland: true }))) {
+  if (!(await _adoptCloudVersion(ctx, cloudBaseline, {
+    syncedCid: cidAtStart, markCloudReland: true, clearInflight: true,
+  }))) {
     return { uploaded: false, reason: 'session-changed' };
   }
   // A successful upload resolves any prior conflict: the cloud now mirrors
@@ -2860,19 +2894,20 @@ async function _pullCore(ctx, {
     return markCloudAbsent(cloudState, cloudRaw, cloudUpdateTime);
   };
 
-  // An in-flight snapshot hit: adopt the GET's raw string as the baseline
-  // without landing anything (the cloud content is our own payload). The
-  // cloud holds the record cidAtStart, which becomes the synced cid (D16): the
-  // state is clean when no edit was made since that upload started, otherwise
-  // dirty with a follow-up upload. A pending conflict is resolved silently (§7.3).
-  const adoptInflight = async (baseline) => {
-    const { cidAtStart } = _inflightUpload;
-    _inflightUpload = null;
+  // An in-flight hit: adopt the GET's raw string as the baseline without
+  // landing anything (the cloud content is our own payload). The cloud holds
+  // the record cidAtStart, which becomes the synced cid (D16): the state is
+  // clean when no edit was made since that upload started, otherwise dirty
+  // with a follow-up upload. The in-flight list is cleared in the same write
+  // (A3-4). A pending conflict is resolved silently (§7.3).
+  const adoptInflight = async (baseline, cidAtStart) => {
     _syncState = 'idle';
     _updateSyncUI();
     // A hit: the cloud holds our normalized payload, so a consented cloud
     // quarantine needs no re-landing (A2-5, review 4 m-7).
-    if (!(await _adoptCloudVersion(ctx, baseline, { syncedCid: cidAtStart, markCloudReland: true }))) {
+    if (!(await _adoptCloudVersion(ctx, baseline, {
+      syncedCid: cidAtStart, markCloudReland: true, clearInflight: true,
+    }))) {
       return sessionChanged();
     }
     _clearConflictPending();
@@ -2904,12 +2939,16 @@ async function _pullCore(ctx, {
       : cloudEmpty(cloudBaseline, 'empty');
   }
 
-  // The cloud holds exactly the payload of our upload of unknown outcome
-  // (spec §6.3): that write succeeded. Checked before the fast path and, while
-  // a conflict is pending, before the content comparison (a hit counts as
-  // "same content", §7.3). Not for choose-cloud, which lands unconditionally.
-  if (mode !== 'resolve-cloud' && _matchesInflight(_cloudSnapshotFromFields(doc.fields))) {
-    return adoptInflight(cloudBaseline);
+  // The cloud holds exactly the payload of one of our uploads of unknown
+  // outcome (spec §6.3, A3-2b item 5): that write succeeded. Checked before the
+  // fast path and, while a conflict is pending, before the content comparison
+  // (a hit counts as "same content", §7.3). Not for choose-cloud, which lands
+  // unconditionally. Judged on this pull's storage read (A3-4, review 4 m-9;
+  // an upload task's internal pull reuses its §8 read: the sync lock is held
+  // and the local record only moves forward, so the ancestry still holds).
+  if (mode !== 'resolve-cloud') {
+    const hit = _inflightHit(read.consistent, doc.fields, _cloudSnapshotFromFields(doc.fields));
+    if (hit) return adoptInflight(cloudBaseline, hit.cidAtStart);
   }
 
   // The local state this pull judges and lands over (review I2, D10): its cid
@@ -2995,7 +3034,12 @@ async function _pullCore(ctx, {
   // Captured before any await below: the sync view written with the landing
   // names the account this pull ran for.
   const uid = _uid;
-  const syncedView = (view) => ({ ...view, baseline: { kind: 'known', raw: cloudBaseline.raw }, baseUid: uid });
+  // A landing or an _afterLocalChanged adoption of this cloud version clears
+  // the in-flight list in the same write (A3-4b): an entry left behind would
+  // still descend into the landed record's ancestry.
+  const syncedView = (view) => ({
+    ...view, baseline: { kind: 'known', raw: cloudBaseline.raw }, baseUid: uid, inflight: null,
+  });
 
   // Records (or updates) the pending conflict for this cloud document and
   // pauses automatic uploads until the user resolves it. §6.7: a lossy cloud is
@@ -3090,9 +3134,6 @@ async function _pullCore(ctx, {
   if (result.status !== 'ok') return _landingNotWritten(result.status, sessionChanged);
   if (!(await adoptWritten())) return sessionChanged();
   _clearConflictPending();
-  // The local state is now the landed cloud content: an earlier upload of
-  // unknown outcome no longer describes anything to recognise.
-  _inflightUpload = null;
 
   _syncState = 'idle';
   _updateSyncUI(cloudTsMs);
@@ -3178,7 +3219,6 @@ async function _afterLocalChanged(ctx, {
     if (r.status !== 'ok') return _landingNotWritten(r.status, sessionChanged);
     if (!(await adoptWritten())) return sessionChanged();
     _clearConflictPending();
-    _inflightUpload = null;
     _syncState = 'idle';
     _updateSyncUI(cloudTsMs);
     if (_isDirty()) scheduleSyncToCloud();
@@ -3807,7 +3847,6 @@ function _getSyncDebugState() {
   return {
     lastSyncDisplayTs: _lastSyncDisplayTs,
     accountDeleting: _accountDeleting,
-    inflightUpload: _inflightUpload,
     uploadScheduled: _syncTimer !== null,
     uploadDeferredForInit: _uploadDeferredForInit,
     syncBusy: _syncCurrent !== null || _syncQueue.length > 0,

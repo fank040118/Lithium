@@ -243,8 +243,10 @@ describe('recovery pull (internal pull inside an upload task): an edit during it
     });
     const { storage } = await setupSignedInFirebase(fb, {
       extraRoutes: [
-        // Same content as the local state: the recovery pull lands it.
-        firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, [canonLink('local')]))),
+        // Same content as the local state, in a non-canonical (lossless) form, so the recovery
+        // pull lands it: the canonical form would be the rejected PATCH's own payload, which the
+        // stored in-flight list recognises without landing (stage 3b A3-2b item 3).
+        firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, [{ id: 'local', type: 'link', name: '' }]))),
         patchRoute,
       ],
     });
