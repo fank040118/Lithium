@@ -1811,13 +1811,16 @@ function _reopensKeptPending(ctx, info) {
 // The page that opens a new pending's dialog by itself. Every page schedules the upload of any
 // edit (so an edit is still uploaded when its page closes within the debounce), so an automatic
 // upload often runs on another page than the one the user edits on, whichever page the sync lock
-// was granted to first. The pending its rejected PATCH records belongs to the user's edit: its
-// initiator is the page that wrote the local record (ctx.localWriter, the recovery pull's in-lock
-// read), which opens it when it follows the stored pending. Gone by then (closed, reloaded): no
-// page opens it by itself, and every page shows the badge. Every other pending (a pull's, or of
-// the user's own action on this page) is this page's.
+// was granted to first. A pending one of its internal pulls records (its baseline pull, its
+// compare pull, the recovery pull after a rejected PATCH) belongs to the user's edit: its
+// initiator is the page that wrote the local record (ctx.localWriter, that pull's in-lock read),
+// which opens it when it follows the stored pending. Gone by then (closed, reloaded): no page
+// opens it by itself, and every page shows the badge. Every other pending (a standalone pull's,
+// or of the user's own action on this page) is this page's.
+const _UPLOAD_PULL_TRIGGERS = new Set(['baseline', 'upload-compare', 'upload-precondition']);
+
 function _pendingInitiator(ctx, info) {
-  const fromEdit = ctx.kind === 'upload' && !ctx.manual && info.trigger === 'upload-precondition';
+  const fromEdit = ctx.kind === 'upload' && !ctx.manual && _UPLOAD_PULL_TRIGGERS.has(info.trigger);
   return fromEdit && typeof ctx.localWriter === 'string' ? ctx.localWriter : LithiumStore.pageId();
 }
 
@@ -1870,7 +1873,11 @@ async function _writePending(ctx, info) {
   if (outcome === 'written') {
     if (next.initiator === LithiumStore.pageId()) {
       ctx.notifyConflict = true;
-      _initiatorOpenedId = next.id; // this task's notice opens it, the follow does not again
+      // This task's notice opens it; the follow must not open it again. The writing page's own
+      // storage.onChanged may arrive before or after its set resolves (the order is not fixed
+      // across browsers): when it comes after the executor's notice and the user has already
+      // closed the dialog with 「稍后处理」, only this mark keeps that follow from re-opening it.
+      _initiatorOpenedId = next.id;
     }
   } else if (_reopensKeptPending(ctx, info)) {
     ctx.notifyConflict = true;

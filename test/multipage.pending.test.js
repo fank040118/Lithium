@@ -699,6 +699,33 @@ describe('the dialog opens on the editing page whichever page uploads', () => {
     expect(opens(b)).toEqual([]);
   });
 
+  // The automatic upload's other internal pulls record a pending for the edit too. B runs them
+  // (A's own upload is cancelled): B's memory stands in for an Unknown baseline (a failed startup
+  // pull) or a fork event heard, so B's upload pulls before its PATCH.
+  it.each([
+    ['baseline', "_cloudBaseline = { kind: 'unknown' };"],
+    ['upload-compare', '_forkSeq += 1;'],
+  ])('B\'s upload pulls first (%s): the pending is A\'s and opens on A', async (trigger, prepareB) => {
+    const { world, pages } = await signedInPages(2);
+    for (const page of pages) countOpens(page);
+    const [a, b] = pages;
+    world.cloud.setDoc(S.UID, S.docFields([L1, L2, L3]));
+    b.run(prepareB);
+    const req0 = world.cloud.requests.length;
+    await S.runSettled(world, a, editItem('l1', { name: 'Local' }));
+    a.run('clearTimeout(_syncTimer); _syncTimer = null;');
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    await idle(world, pages);
+
+    expect(cloudOps(world, req0)).toEqual(['GET']);
+    const pending = storedSync(world).pending;
+    expect(pending).toMatchObject({ kind: 'conflict', initiator: pageIdOf(a), info: { trigger } });
+    expect(opens(a)).toEqual([pending.id]);
+    expect(dialogOpen(a)).toBe(true);
+    expect(opens(b)).toEqual([]);
+    expect(badgeShown(b)).toBe(true);
+  });
+
   // A's own state only (the stand-ins are set on A alone, so B's upload still runs): the same
   // gates as a task's own notice and the badge.
   it.each([
