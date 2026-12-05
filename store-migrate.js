@@ -1,22 +1,22 @@
-// Lithium v1 -> lithium_data migration planning (pure: no storage, no locks). Stage 2 Task 7.
+// Lithium v1 -> lithium_data migration planning (pure: no storage, no locks).
 //
 // Single authority for:
 //  - the legacy (v1) keys and how they read as one view: the five startpage_* data keys, the
-//    legacy weather cities merged into items (spec 8.2), and the `sp_*` localStorage copies that
-//    join only where extension storage has no value (spec 8.1, 8.2 row 1);
-//  - the migration plan (spec 8.2): the record to write (via LithiumRecords.nextDataRecord), the
+//    legacy weather cities merged into items, and the `sp_*` localStorage copies that
+//    join only where extension storage has no value;
+//  - the migration plan: the record to write (via LithiumRecords.nextDataRecord), the
 //    "trust v1" syncedCid, the lithium_sync it writes (a ms-only baseline as Unknown, the
 //    baseline-uid upgrade seed as baseUid), and what the caller must back up when the
 //    legacy data is lossy;
 //  - the sync view (SyncView) read from and written to lithium_sync, and below
-//    migration level 3 read from the stage-2 representation it is completed from: the v1 baseline
-//    keys and lithium_sync_transit (planSyncFromTransit);
-//  - the auth record planned from the four legacy auth keys (planAuthFromLegacy, stage 3a Task 1),
-//    which the load writes once with its initialization (D20: the legacy keys are read only there,
-//    and removed only by a sign-out, LEGACY_AUTH_KEYS).
+//    migration level 3 read from the earlier (level 2) representation it is completed from: the v1
+//    baseline keys and lithium_sync_transit (planSyncFromTransit);
+//  - the auth record planned from the four legacy auth keys (planAuthFromLegacy), which the load
+//    writes once with its initialization (the legacy keys are read only there, and removed only by
+//    a sign-out, LEGACY_AUTH_KEYS).
 // The store (store.js) reads storage, allocates the backup key under the data lock and writes the
 // plan in ONE `set` together with the backup and the quarantine record. Nothing here deletes a
-// legacy key (D20); the `sp_*` copies are removed by the caller only after that `set` succeeded.
+// legacy key; the `sp_*` copies are removed by the caller only after that `set` succeeded.
 //
 // Classic script, mounted as globalThis.LithiumMigrate. Loads after store-normalize.js and
 // store-records.js, before store.js.
@@ -49,13 +49,13 @@
     email: '_fb_email',
     emailVerified: '_fb_email_verified',
   });
-  // The v1 auth keys (firebase.js): read once, by the auth migration (D20); removed on sign-out.
+  // The v1 auth keys (firebase.js): read once, by the auth migration; removed on sign-out.
   const LEGACY_AUTH_KEYS = Object.freeze([META.refresh, META.uid, META.email, META.emailVerified]);
   const CLOUD_ABSENT = 'absent';
   const UPDATE_TIME_RE = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$/;
 
   // Keys whose presence marks an existing (v1) user, so the load is a migration and never fresh
-  // (addendum A, Task 7 row; same set as stage 1's fresh check).
+  // (the same set as the fresh-store check).
   const PROBE_KEYS = Object.freeze([...DATA_KEYS, 'lithium_quarantine', META.refresh, META.editRev]);
   // Everything a migration reads from extension storage.
   const READ_KEYS = Object.freeze([...new Set([...DATA_KEYS, ...PROBE_KEYS, ...Object.values(META)])]);
@@ -69,7 +69,7 @@
     return !!v && typeof v === 'object' && !Array.isArray(v);
   }
 
-  // v1 firebase.js _normalizeTs (removed in stage 2 Task 14): a finite positive number, else 0.
+  // v1 firebase.js _normalizeTs (since removed): a finite positive number, else 0.
   function toTs(value) {
     const ts = Number(value);
     return Number.isFinite(ts) && ts > 0 ? ts : 0;
@@ -80,7 +80,7 @@
     return Number.isSafeInteger(rev) ? rev : 0;
   }
 
-  // ---- legacy weather cities (spec 8.2) -------------------------------------------------------
+  // ---- legacy weather cities ------------------------------------------------------------------
 
   function hasNearbyWeatherCity(list, lat, lon) {
     for (const item of list) {
@@ -146,7 +146,7 @@
   }
 
   // The raw legacy data the view is computed from; a view can be reused while this is unchanged
-  // (review #2 m11: ids generated for the view stay valid).
+  // (ids generated for the view stay valid).
   function legacyRawKey(read) {
     const { values } = mergeLocalStorage(read);
     const out = {};
@@ -157,8 +157,8 @@
   // Normalizes the v1 data into fields. Not deterministic (generated ids), see legacyRawKey.
   // Resolves { fields, lossy, droppedCount, contentChanged, backup, spWrites, spRemove, rawKey }:
   //  - contentChanged: normalize changed something, or legacy weather cities were merged
-  //    (spec 8.2: a merge counts as a content change);
-  //  - backup: the raw legacy data keys (backup shape 1, spec 17 row 30), for a lossy view.
+  //    (a merge counts as a content change);
+  //  - backup: the raw legacy data keys, for a lossy view.
   function legacyView(read) {
     const { values, spWrites, spRemove } = mergeLocalStorage(read);
     const input = {};
@@ -191,7 +191,7 @@
     };
   }
 
-  // ---- trust v1 (spec 8.2) --------------------------------------------------------------------
+  // ---- trust v1 -------------------------------------------------------------------------------
 
   function parseUpdateTimeNs(raw) {
     if (typeof raw !== 'string') return null;
@@ -202,8 +202,8 @@
     return BigInt(secondsMs) * 1000000n + BigInt((m[2] || '').padEnd(9, '0'));
   }
 
-  // The I1 check of v1 firebase.js _baselineFromStorage (removed in stage 2 Task 14; this is now
-  // the only one): 'known' | 'absent' | 'unknown', the ms value v1 kept as lastCloudTs, and
+  // The baseline validation of v1 firebase.js _baselineFromStorage (since removed; this is now the
+  // only copy): 'known' | 'absent' | 'unknown', the ms value v1 kept as lastCloudTs, and
   // whether this is the ms-only migration state.
   function v1Baseline(rawVal, msVal) {
     const ms = toTs(msVal);
@@ -239,9 +239,9 @@
   // ---- the sync view ---------------------------------------------------------------------------
 
   // What a sync view is read from: lithium_sync and, below migration level 3, the
-  // stage-2 representation it is completed from: the transit record (`{ schema, syncedCid,
+  // earlier (level 2) representation it is completed from: the transit record (`{ schema, syncedCid,
   // baselineInvalid }`), the two v1 baseline keys and the baseline uid. lithium_migration says which
-  // applies. The last four are only read, never written; stage 5 drops them with the transit key.
+  // applies. The last four are only read, never written; they are to be dropped together with the transit key.
   const SYNC_VIEW_KEYS = Object.freeze([
     R().KEYS.sync, R().KEYS.migration, R().KEYS.transit, META.cloudUpdateTime, META.cloudSyncTs, META.baselineUid,
   ]);
@@ -268,9 +268,9 @@
     return { kind: 'unknown' };
   }
 
-  // The stage-2 view of the transit record and the v1 keys. The baseline keys go through the I1
-  // check (v1Baseline); a ms-only migration state, or a transit flagged baselineInvalid (spec §17
-  // row 10, ruling F9), reads as Unknown.
+  // The view of the transit record and the v1 keys (the level 2 representation). The baseline keys
+  // go through the v1 baseline validation (v1Baseline); a ms-only migration state, or a transit
+  // flagged baselineInvalid, reads as Unknown.
   function transitView(read) {
     const transit = isPlainObject(read[R().KEYS.transit]) ? read[R().KEYS.transit] : {};
     const baseline = transit.baselineInvalid === true
@@ -279,13 +279,13 @@
   }
 
   // The view of a usable lithium_sync record; a Known baseline whose raw does not parse reads as
-  // Unknown (the I1 rule, as for the v1 keys), and a pending not of the current shape
+  // Unknown (the same validation as for the v1 keys), and a pending not of the current shape
   // (LithiumRecords.isValidPending) reads as null while the rest of the record stays valid (one bad
   // field never costs the baseline).
   // Any change to the shape of pending or hold MUST raise SYNC_SCHEMA (store-records.js): an older
   // page then reads the record as unsupported (read-only) instead of reading the new shape as "no
   // pending" here and uploading on.
-  // Exception (stage 4 Task 3): dropping the optional info.declined did not raise it: the new shape
+  // Exception: dropping the optional info.declined did not raise it: the new shape
   // is a subset of the old one, and a stored declined (written by an older build) is stripped here
   // on read, so nothing above this layer sees it and the next write drops it from storage.
   function recordView(rec) {
@@ -306,8 +306,8 @@
   //    written yet, e.g. a load pending on lock-timeout) -> the view of the transit and v1
   //    keys, the same one the completion writes (planSyncFromTransit), so it does not change when
   //    the completion lands;
-  //  - otherwise (missing at level 3: a fresh store; or an invalid / other-schema record, spec
-  //    §4.3) -> the default view: Unknown baseline, no syncedCid. Never written back.
+  //  - otherwise (missing at level 3: a fresh store; or an invalid / other-schema record)
+  //    -> the default view: Unknown baseline, no syncedCid. Never written back.
   function syncViewFromRead(read) {
     const raw = read[R().KEYS.sync];
     const rec = R().usableSyncRecord(raw);
@@ -343,8 +343,8 @@
     return merged;
   }
 
-  // Defence in depth for D19 on the write side: a pending in `view` that does not
-  // belong to the writing session is written as null. `authRaw`: the lithium_auth read under the
+  // Defence in depth on the write side: a pending belongs to one (uid, sessionId), so a pending
+  // in `view` that does not belong to the writing session is written as null. `authRaw`: the lithium_auth read under the
   // lock, whose sessionId the write's session CAS has just matched; the pending must name its uid and
   // sessionId (signed out or unusable: no pending belongs). A malformed pending is left for
   // syncViewWrites to refuse; a result that is not a plain object is returned as is.
@@ -372,8 +372,8 @@
 
   // ---- the plan -------------------------------------------------------------------------------
 
-  // The sync view a v1 migration writes (spec 8.2): the v1 baseline (a ms-only one,
-  // spec 17 row 10, reads as Unknown), the trusted syncedCid and the stored baseline uid.
+  // The sync view a v1 migration writes: the v1 baseline (a ms-only one reads as Unknown), the
+  // trusted syncedCid and the stored baseline uid.
   function v1SyncView(read, v1, syncedCid) {
     return { ...defaultSyncView(), baseline: baselineFromV1(read, v1.baseline), baseUid: nonEmptyOrNull(read[META.baselineUid]), syncedCid };
   }
@@ -416,11 +416,12 @@
       params,
       wallNow,
       syntheticCloud: v1.trusted && !clean,
-      // Overview P3; never pristine when lossy (spec 17 row 20).
+      // Never pristine when lossy.
       pristine: !lossy && v1.edit === 0 && N().isPristineContent(v.fields),
       editTs: v1.editTs,
     };
-    // F1: over a value with a valid cid, n5 fixes rev (read rev + 1); otherwise spec 8.2.
+    // Over a value with a valid cid nextDataRecord fixes rev (read rev + 1); otherwise the v1 edit
+    // revision carries over (+ 1).
     if (!R().hasValidCid(prev)) options.rev = v1.edit + 1;
     const { record, syntheticCid } = R().nextDataRecord(prev, options);
 
@@ -434,7 +435,7 @@
       [K.migration]: { from: 'v1', to: R().MIGRATION_LEVEL, at: wallNow() },
     };
     // Records already present are newer than the legacy keys: kept, never overwritten. A transit
-    // record (a stage-2 store whose data record is missing or broken) is the sync view's source as
+    // record (a level-2 store whose data record is missing or broken) is the sync view's source as
     // in the level-3 completion; otherwise the v1 keys with the trusted syncedCid.
     if (read[K.sync] == null) { // missing or null
       const syncView = read[K.transit] !== undefined ? transitView(read) : v1SyncView(read, v1, syncedCid);
@@ -452,7 +453,7 @@
     };
   }
 
-  // ---- the auth record from the legacy keys (stage 3a Task 1; addendum A1-3, A1-4) --------------
+  // ---- the auth record from the legacy keys ----------------------------------------------------
 
   // The account the legacy keys describe, as a reuse key for a pending plan: the uid and whether a
   // refresh token is present. The token itself is never compared (presence only).
@@ -464,17 +465,17 @@
     });
   }
 
-  // The lithium_auth to write with an initialization (D20: in the same `set`), from the values read
+  // The lithium_auth to write with an initialization (in the same `set`), from the values read
   // under the data lock. Returns { set, record, rawKey }:
-  //  - lithium_auth present, valid or not -> set {} and record null: it is kept (spec 17 row 7: an
+  //  - lithium_auth present, valid or not -> set {} and record null: it is kept (an
   //    existing auth is never overwritten by the legacy keys; an invalid one reads as signed out
   //    and is not written back);
   //  - else _fb_refresh and _fb_uid non-empty strings -> the signed-in shell (email a string or
   //    null, emailVerified = _fb_email_verified === true); otherwise the signed-out shell. Both
   //    with a new sessionId, a new inc and seq 1.
-  // `planned`: an earlier result of a pending initialization (A1-4). While its rawKey still
+  // `planned`: an earlier result of a pending initialization. While its rawKey still
   // matches, its sessionId and inc are kept, so the session the page showed meanwhile is the one
-  // written; the other values come from this read. No legacy key is deleted here (D20).
+  // written; the other values come from this read. No legacy key is deleted here.
   function planAuthFromLegacy(read, { pageId, planned = null } = {}) {
     const K = R().KEYS;
     const rawKey = legacyAuthKey(read);

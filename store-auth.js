@@ -1,11 +1,10 @@
-// Lithium data store: the auth record (spec §4.2 lithium_auth row, §4.3 updateAuth and the auth
-// rows of the load matrix, §4.5; D8, D9, D17, D21, D22; stage 3a Task 1, addendum A1-1, A1-5,
-// A1-6, A1-8).
+// Lithium data store: the auth record (the lithium_auth key, updateAuth, the auth rows of the load
+// matrix, and the sync-view reset that a sign-out or an account switch performs in the same write).
 //
 // Holds the cached auth value (what the last load, event, refresh or own write showed) and
 // derives readAuth() from it; owns updateAuth, the only writer of lithium_auth outside the load's
 // initialization, and the own-write bookkeeping its storage events are told apart by. The value is
-// followed regardless of the data's read-only state (A1-8): a read-only page still follows another
+// followed regardless of the data's read-only state: a read-only page still follows another
 // page's sign-out or account switch.
 //
 // Never logs a refresh token: only its presence is ever reported.
@@ -25,12 +24,13 @@
     let cached;
     let view = viewOf(undefined);
     let generation = 0;
-    // `${inc}:${seq}` of this page's auth writes (A1-8): their storage events are 'self' (D17).
+    // `${inc}:${seq}` of this page's auth writes: their storage events are classified 'self'
+    // (updateAuth reports its own write itself).
     const ownKeys = new Set();
 
     // AuthView = { state: 'signed-in' | 'signed-out', sessionId, uid?, refresh?, email?,
     // emailVerified?, unsupported } (deep-frozen). A higher schema reads as signed out and
-    // unsupported (spec §4.3); a missing or invalid value as signed out with sessionId null (A1-5).
+    // unsupported; a missing or invalid value as signed out with sessionId null.
     function viewOf(raw) {
       const R = LithiumRecords;
       if (R.isUnsupportedAuthRecord(raw)) return deepFreeze({ state: 'signed-out', sessionId: null, unsupported: true });
@@ -88,16 +88,17 @@
 
     // Registers an auth record this page is about to write (before the `set`: its storage event
     // may arrive first). revoke() when the write is not known to have landed, so a late landing
-    // is followed like another page's write (A1-8, review I3).
+    // is followed like another page's write.
     function noteOwnWrite(record) {
       const key = `${record.inc}:${record.seq}`;
       ownKeys.add(key);
       return { revoke: () => ownKeys.delete(key) };
     }
 
-    // The unlocked re-read of lithium_auth (refresh(), a 'refresh' ordering verdict, D9: the
-    // result is accepted). Skipped while an initialization is pending: the page shows the planned
-    // record until the initialization settles (A1-4). A value adopted meanwhile is newer and kept.
+    // The unlocked re-read of lithium_auth (refresh(), a 'refresh' ordering verdict): events are
+    // only hints, so the value read is accepted as is and never written back. Skipped while an
+    // initialization is pending: the page shows the planned record until the initialization
+    // settles. A value adopted meanwhile is newer and kept.
     async function refreshAuth() {
       if (state.pendingInit !== null) return [];
       const gen = generation;
@@ -106,17 +107,16 @@
       return adopt(read[KEYS.auth], 'refresh');
     }
 
-    // ---- updateAuth (A1-6) -----------------------------------------------------------------------
+    // ---- updateAuth ------------------------------------------------------------------------------
 
     function readOnlyResult() {
       return { status: 'read-only', readOnlyReason: state.readOnlyReason };
     }
 
-    // Who may write (A1-6, user ruling 2026-12-03): sign-in, sign-up, token refresh and
-    // emailVerified need a writable store; sign-out is refused only when the lock broker is
-    // unavailable, the auth record is unsupported, or the page failed closed while its
-    // initialization was still owed (m7). Read-failed, page-failed and unsupported-schema data
-    // still sign out.
+    // Who may write: sign-in, sign-up, token refresh and emailVerified need a writable store;
+    // sign-out is refused only when the lock broker is unavailable, the auth record is
+    // unsupported, or the page failed closed while its initialization was still owed.
+    // Read-failed, page-failed and unsupported-schema data still sign out.
     function refusal(signedOut) {
       if (view.unsupported) return readOnlyResult();
       if (!signedOut) return status().canWrite ? null : readOnlyResult();
@@ -133,9 +133,9 @@
     }
 
     // After an 'uncertain' write (issued and resolved, grant lost meanwhile), decided here rather
-    // than by settleUncertain, which has no write-unknown (A1-6, review I3): a re-read showing this
-    // write (same inc, seq and sessionId) is ok, one showing something else write-failed, a failed
-    // re-read write-unknown.
+    // than by settleUncertain, which has no write-unknown: a re-read showing this write (same inc,
+    // seq and sessionId) is ok, one showing something else write-failed, a failed re-read
+    // write-unknown.
     async function settleUncertainAuth(area, record) {
       let read;
       try {
@@ -158,7 +158,7 @@
       const refused = refusal(signedOut);
       if (refused) return refused;
       const read = (await area.get([KEYS.auth, KEYS.data, KEYS.migration, ...M.SYNC_VIEW_KEYS])) || {};
-      // Below the migration level (final review M1): the load's migration has not run on this
+      // Below the migration level: the load's migration has not run on this
       // storage (a read-failed page, or no load yet). An auth record or sync view written now would
       // make that migration skip the v1 seeds (trusted syncedCid, baseline uid); zero writes.
       if (R.migrationLevel(read) < R.MIGRATION_LEVEL) return readOnlyResult();
@@ -166,13 +166,14 @@
       if (R.isUnsupportedAuthRecord(raw)) return { ...readOnlyResult(), events: adopt(raw, 'refresh') };
       const prev = R.usableAuthRecord(raw);
       const current = prev ? prev.sessionId : null;
-      // D8: another page signed in or out since the caller read its session; zero writes.
+      // Compare-and-set on the session: another page signed in or out since the caller read its
+      // session; zero writes.
       if (current !== expectSessionId) return { status: 'session-changed', sessionId: current };
       const record = R.nextAuthRecord(prev, next, { newSession, pageId: PAGE_ID });
       if (prev && sameContent(prev, record)) return { status: 'unchanged', sessionId: current };
 
       const set = { [KEYS.auth]: record };
-      // D22, §4.5: in the same `set`, a sign-out flags the baseline Unknown and clears pending, hold
+      // In the same `set`, a sign-out flags the baseline Unknown and clears pending, hold
       // and inflight; a sign-in to another uid (from signed out included) flags the baseline Unknown
       // and clears pending (inflight entries keep their uid and never match another account); a new
       // session of the same uid, not signed out in between, clears pending only and keeps the
@@ -202,11 +203,11 @@
         return W.writeStatus(w);
       }
       if (set[KEYS.sync]) ctx.sync.adoptRead({ ...read, ...set });
-      // Its own event (D17), always sent: an unlocked refresh may have adopted the record already.
+      // Its own event, always sent: an unlocked refresh may have adopted the record already.
       const events = adopt(record, 'self', { force: true });
       if (signedOut) {
-        // A second write under the same lock, through the same lease check (D28, review m4). A
-        // failure is only logged (A1-6 ruling): past the migration level the keys are never read.
+        // A second write under the same lock, through the same lease check. A failure is only
+        // logged: past the migration level the keys are never read.
         const r = await W.writeLocked([grant], () => area.remove([...M.LEGACY_AUTH_KEYS]), { gated: false });
         if (r !== 'ok') console.warn('[Lithium] Could not remove the legacy auth keys after sign-out:', r);
       }
@@ -224,15 +225,15 @@
 
     // next: { uid, refresh, email, emailVerified } | { signedOut: true }; emailVerified may be
     // omitted when !newSession (the stored flag is kept, LithiumRecords.nextAuthRecord). Holds the data lock
-    // (the shared write frame, ungated: this entry judges its own gate, A1-6), completing a pending
-    // initialization first. CAS on the sessionId read in the lock (D8). Resolves { status: 'ok'
+    // (the shared write frame, ungated: this entry judges its own gate), completing a pending
+    // initialization first. CAS on the sessionId read in the lock. Resolves { status: 'ok'
     // | 'unchanged' | 'session-changed' | 'read-only' | 'lock-unavailable' | 'lock-timeout'
     // | 'lock-lost' | 'write-failed' | 'write-unknown', sessionId?, readOnlyReason? }: sessionId is
     // the written one for ok, the read one for unchanged and session-changed. lock-lost and
     // lock-timeout are the caller's to redo (COMMIT_REDO_MAX).
     async function updateAuth(next, { expectSessionId, newSession } = {}) {
       checkArgs(next, expectSessionId, newSession);
-      // Never alongside a load in flight (Task 1 carry): its migration seeds the trusted
+      // Never alongside a load in flight: its migration seeds the trusted
       // syncedCid / baseUid from the stored auth, and the refusal below reads the load's state.
       const loading = ctx.load && ctx.load.inFlight();
       if (loading) await Promise.resolve(loading).catch(() => {});

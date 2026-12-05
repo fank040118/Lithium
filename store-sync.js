@@ -1,5 +1,5 @@
-// Lithium data store: the sync record lithium_sync (spec §4.2 lithium_sync row, §4.3 readConsistent,
-// updateSync and the invalid-sync-record row; D5b, D8, D22). Split out of store-writers.js.
+// Lithium data store: the sync record lithium_sync (its views, readConsistent, updateSync and the
+// handling of an invalid sync record). Split out of store-writers.js.
 //
 // updateSync writes lithium_sync in one `set` under the data lock and the calling sync task's sync
 // grant (required: a TypeError without it); readSyncView and readConsistent read it without a lock, never from a cache.
@@ -30,7 +30,7 @@
     let cachedRaw;
     let viewKey = null;
     let generation = 0;
-    // `${inc}:${seq}` of this page's sync writes: their storage events are 'self' (D17). Kept only
+    // `${inc}:${seq}` of this page's sync writes: their storage events are reported as 'self'. Kept only
     // while the write is ok or may still be; used up by its event.
     const ownKeys = new Set();
 
@@ -67,8 +67,8 @@
 
     // A lithium_sync onChanged event: dropped when unchanged (LithiumRecords.classifySyncEvent),
     // else reported as { type: 'sync', source } ('self' for an own write). The cache follows a later
-    // seq of its inc; anything else re-reads the keys (D9: the result is accepted; the event above
-    // already told the page).
+    // seq of its inc; anything else re-reads the keys (the event is only a hint: the page accepts
+    // what the re-read returns; the event above already told the page).
     function onEvent({ oldValue, newValue }) {
       const c = LithiumRecords.classifySyncEvent(oldValue, newValue, { cache: cachedRaw, ownKeys });
       if (c.drop) return [];
@@ -112,7 +112,7 @@
       if (R.isUnsupportedSyncRecord(read[KEYS.sync])) return ctx.writers.readOnlyResult();
       const problem = recordProblem(read[KEYS.data]);
       if (problem) return ctx.writers.abortForRecord(problem);
-      if (ctx.writers.lockedSessionId(read[KEYS.auth]) !== sessionId) return { status: 'session-changed' }; // D8
+      if (ctx.writers.lockedSessionId(read[KEYS.auth]) !== sessionId) return { status: 'session-changed' }; // the session changed: zero writes
       let next;
       const prevView = M.syncViewFromRead(read);
       try {
@@ -155,7 +155,7 @@
     // one read in the lock (inc / seq, LithiumRecords.nextSyncRecord).
     // Checks in the lock, each with zero writes: the migration level (below 3: read-only), a
     // later-schema sync record (read-only), the record, the session (`sessionId`,
-    // required, D8: the mutator is not called). `syncGrant`: the calling sync task's sync lock
+    // required; on a mismatch the mutator is not called). `syncGrant`: the calling sync task's sync lock
     // grant, required (a TypeError without it).
     // `markCloudReland`: when the lithium_quarantine read in the lock is a
     // consented cloud record without cloudRelandAt, the mark is written in the same set (else the
@@ -210,7 +210,7 @@
       return { view: LithiumMigrate.syncViewFromRead(read), authPresent, authSessionId };
     }
 
-    // The I4 block's single source (spec §4.3, D22): lithium_data, lithium_sync,
+    // The single source of data for a sync (upload) decision: lithium_data, lithium_sync,
     // lithium_auth and lithium_quarantine in ONE `get` (with the transit keys a store below level 3
     // reads its view from), no lock, never from a cache; it updates no cache and dispatches
     // no event. Rejects when the read does (callers fail closed). Resolves (frozen):
@@ -221,11 +221,11 @@
     //   auth: { state: 'signed-in' | 'signed-out', uid, sessionId } (no token);
     //   authPresent, authSessionId: as readSyncView;
     //   quarantined: a lithium_quarantine record without consent;
-    //   clean: data.cid === sync.syncedCid, or pristine data (D7);
+    //   clean: data.cid === sync.syncedCid, or pristine data;
     //   descends: data.anc holds sync.syncedCid;
     //   baselineValid: signed in as sync.baseUid with a baseline other than Unknown;
     //   sessionOk(sessionId): the lithium_auth read has that sessionId (null: none), the store
-    //   writes' session CAS (D8);
+    //   writes' session compare-and-swap;
     //   quarantine: the lithium_quarantine record as quarantine.get() shows it (null: none; for
     //   the re-land decision).
     async function readConsistent() {

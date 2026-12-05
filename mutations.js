@@ -1,17 +1,17 @@
-// Lithium app-domain mutators (spec §4.7, D13).
+// Lithium app-domain mutators.
 //
 // Every builder returns a mutator(draft, ctx) for LithiumStore.commit: it locates its target by id
 // inside the draft (a deep copy of the fields read under the data lock), changes only the fields it
 // names, and answers { abort: reason } when the target is gone, so edits made by another page to
 // other items or fields survive. Pure: no storage, no DOM, no UI state.
 //
-// Idempotent mutators (ruling R-T11h) carry `idempotent: true`: re-running one on a fresh snapshot
+// Idempotent mutators carry `idempotent: true`: re-running one on a fresh snapshot
 // re-asserts only this page's own value and can neither duplicate nor resurrect anything, so the page
 // may offer "save again" after a write of unknown outcome. Marked: the user's own scalar choices
 // (setGridColumns, selectEngine) and setClocks (guarded by its precondition). Not marked: item edits
 // (setItemFields, setItemSize, moves), whose re-run could revert a later edit of the same field made
 // elsewhere; deletes, whose re-run reports target-missing for the delete that landed; and the adds
-// addItem / addEngine (rulings R-T12a, R-FIN1), whose re-run would bring back an item or engine
+// addItem / addEngine, whose re-run would bring back an item or engine
 // another page deleted meanwhile.
 //
 // Also home of the tree helpers findItem / removeItem / insertOrCombineItem (moved from app.js,
@@ -117,7 +117,7 @@
   // parent folder (or the top level); with targetId it is placed relative to that item.
   // An item with this id already stored (a first run that landed) leaves the draft as it is, so a
   // re-run never adds a duplicate (normalize would silently re-id one instead of refusing it). Not
-  // marked idempotent all the same (ruling R-T12a): see the header.
+  // marked idempotent all the same: see the header.
   function addItem(item, { parentId = null, targetId = null, action = 'append' } = {}) {
     if (action !== 'append' && !PLACEMENTS.includes(action)) throw new TypeError(`LithiumMutations.addItem: unknown action ${action}`);
     const added = N.deepClone(item);
@@ -176,7 +176,7 @@
     });
   }
 
-  // Not idempotent (ruling R-FIN1): a re-run would bring back an engine another page deleted. The id
+  // Not idempotent: a re-run would bring back an engine another page deleted. The id
   // guard stays as defence in depth: an engine with this id already stored is left as it is.
   function addEngine(engine) {
     const added = N.deepClone(engine);
@@ -203,7 +203,7 @@
   // ---- whole-list and scalar fields -----------------------------------------------------------
 
   // The clocks editor opens on `expectedPrev`; if the stored clocks differ the edit is not
-  // applied and the page asks the user (Q5).
+  // applied and the page asks the user whether to overwrite.
   function setClocks(expectedPrev, next) {
     const expected = N.canonicalJson(expectedPrev);
     const clocks = N.deepClone(next);

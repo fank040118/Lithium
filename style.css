@@ -384,7 +384,7 @@ body {
 
 .left-sidebar-content {
   height: 100%;
-  /* Figma v1.1: 24px top/bottom · 20px left · 34px right (extra room for the
+  /* 24px top/bottom · 20px left · 34px right (extra room for the
      handle dragger on the right edge) */
   padding: var(--space-6) var(--space-8) var(--space-6) var(--space-5);
   display: flex;
@@ -539,7 +539,7 @@ body {
   font: var(--type-label-md);
   color: var(--color-text-muted);
 }
-/* Figma v1.1: both the main chip and the effect chips are the same size.
+/* Both the main chip and the effect chips are the same size.
    .sidebar-value-sm is kept as an alias for HTML compatibility but inherits
    the default values now. */
 .sidebar-value-sm {
@@ -601,7 +601,7 @@ body {
   opacity: 1;
 }
 
-/* Figma v1.1: label is plain text (no pill background) — readable on top of
+/* The label is plain text (no pill background) — readable on top of
    the gradient blobs in the empty state. When a wallpaper is set we keep
    the dim chip background for legibility. */
 .sidebar-wallpaper-preview-label {
@@ -1429,7 +1429,7 @@ body {
   justify-content: center;
 }
 
-/* Dialog card (delete/edit/login/clock) — Figma v1.1 */
+/* Dialog card (delete/edit/login/clock) */
 .dialog-card {
   background: var(--color-surface-dialog);
   border-radius: var(--radius-lg);
@@ -1469,7 +1469,7 @@ body {
   gap: var(--space-3);
 }
 
-/* Delete-account dialog — Figma node 160:392.
+/* Delete-account dialog.
    Title is danger-red, body uses text-secondary at 22px line-height with
    stacked lines, and the buttons row gets an extra 12px spacer before it. */
 .dialog-title-danger { color: var(--color-text-danger); }
@@ -1485,7 +1485,7 @@ body {
 .dialog-text-danger p + p { margin-top: 0; }
 .delete-account-card .dialog-actions { gap: var(--space-2); }
 
-/* Login-consent dialog — Figma node 191:447.
+/* Login-consent dialog.
    400px wide, vertical flex with 14px gap, body 13/20, footnote 12/18.
    The card itself supplies the gap so individual elements don't need margins. */
 .dialog-card.login-consent-card {
@@ -1617,7 +1617,7 @@ body {
 /* Footer row under the buttons. Same account: "Decide later" alone, centred;
    the first sign-in's import ask: "Decide later" alone, as the import button
    fills the row above. Account switch: "Decide later" on the left, "Wrong account? Sign
-   out" on the right (Penpot 04 Dialogs). The links are underlined, disabled
+   out" on the right. The links are underlined, disabled
    or not. */
 .sync-conflict-footer {
   display: flex;
@@ -2304,7 +2304,7 @@ body {
   border-color: var(--color-danger-border);
 }
 
-/* Sign-in notice — Figma node 285:487.
+/* Sign-in notice.
    Top-right card that flies in horizontally on first new-tab when unsigned,
    stays ~5s, then flies out. No interaction. */
 .signin-notice {
@@ -2535,9 +2535,8 @@ body {
   z-index: var(--z-floating);
 }
 
-/* Penpot `control / lang-toggle`. `.sync-pending-pill` is its own component in
-   Penpot (`control / sync-pending-pill`) whose look is taken from the language
-   toggle, so the two share these declarations. */
+/* Language toggle. `.sync-pending-pill` is its own component whose look is taken
+   from the language toggle, so the two share these declarations. */
 .lang-toggle,
 .sync-pending-pill {
   display: inline-flex;
