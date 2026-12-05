@@ -9,6 +9,8 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-05
+
 ### Added
 - The conflict dialog can now be put off with "Decide later" (or Esc). It only closes the dialog: the conflict stays unresolved and automatic sync stays paused in every tab; click the "Sync conflict pending" notice at the bottom right or "Upload" in the sidebar to reopen it. When reopened, the local side shows your latest data
 - Several tabs can now be used at once. Saves are coordinated through the extension's background script, so edits in different tabs no longer overwrite each other, and open tabs update live. An open edit dialog only saves the fields you changed; if the item was changed or removed in another tab you get a notice and the edit is not saved, and a folder deleted in another tab sends you back to the main page
@@ -158,6 +160,10 @@ Initial public release.
 - Email verification required before any cloud read/write
 - Client-side guards in `syncToCloud` / `syncFromCloud` block sync attempts for unverified accounts (defense in depth on top of Firestore Rules)
 
-[Unreleased]: https://github.com/fank040118/Lithium/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/fank040118/Lithium/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/fank040118/Lithium/compare/v1.0.4...v1.1.0
+[1.0.4]: https://github.com/fank040118/Lithium/compare/v1.0.3...v1.0.4
+[1.0.3]: https://github.com/fank040118/Lithium/compare/v1.0.2...v1.0.3
+[1.0.2]: https://github.com/fank040118/Lithium/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/fank040118/Lithium/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/fank040118/Lithium/releases/tag/v1.0.0
