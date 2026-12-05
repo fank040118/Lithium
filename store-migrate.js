@@ -293,7 +293,8 @@
       ? { kind: 'unknown' } : rec.baseline;
     let pending = R().isValidPending(rec.pending) ? rec.pending : null;
     if (pending && 'declined' in pending.info) {
-      const { declined, ...info } = pending.info;
+      const info = { ...pending.info };
+      delete info.declined;
       pending = { ...pending, info };
     }
     return R().cloneSyncFields({ ...rec, baseline, pending });

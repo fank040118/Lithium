@@ -386,6 +386,9 @@ describe('the first sign-in import ask across pages (A2-4, A2-7, A2-8)', () => {
 
     badge(b).click();
     expect(dialogOpen(b)).toBe(true);
+    // A's dialog is still open from the sign-in: put it off first, so Upload's reopening is seen.
+    a.document.getElementById('sync-conflict-defer').click();
+    expect(dialogOpen(a)).toBe(false);
     a.document.getElementById('sync-upload-btn').click();
     await world.clock.advance(200);
     expect(dialogOpen(a)).toBe(true);
