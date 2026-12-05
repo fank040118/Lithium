@@ -1249,13 +1249,13 @@ describe('defer i18n', () => {
     const en = loadDict(fs, 'i18n.en.js');
     expect(zh.dialog.syncConflict.defer).toBe('稍后处理');
     expect(en.dialog.syncConflict.defer).toBe('Decide later');
-    expect(zh.sidebar.sync.conflictHint).toBe('本地与云端不一致，自动同步已暂停。点「上传」重新打开选择窗口。');
-    expect(en.sidebar.sync.conflictHint).toBe('Local and cloud data differ, so auto-sync is paused. Click Upload to choose again.');
+    expect(zh.sidebar.sync.conflictHint).toBe('本地与云端不一致，自动同步已暂停。点右下角的提示或「上传」重新打开选择窗口。');
+    expect(en.sidebar.sync.conflictHint).toBe('Local and cloud data differ, so auto-sync is paused. Click the notice at the bottom right or Upload to choose again.');
     const html = fs.readFileSync(`${process.cwd()}/newtab.html`, 'utf8');
     expect(html).toContain(
       '<button type="button" id="sync-conflict-defer" class="forgot-password-btn sync-conflict-defer" data-i18n="dialog.syncConflict.defer">稍后处理</button>');
     expect(html).toContain(
-      'data-i18n="sidebar.sync.conflictHint">本地与云端不一致，自动同步已暂停。点「上传」重新打开选择窗口。</p>');
+      'data-i18n="sidebar.sync.conflictHint">本地与云端不一致，自动同步已暂停。点右下角的提示或「上传」重新打开选择窗口。</p>');
   });
 
   it('(I-1) footer order: "Decide later" comes before the sign-out row in the page and both fixtures', async () => {

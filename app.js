@@ -2820,8 +2820,8 @@ function setupEventListeners() {
   window.addEventListener('resize', updateGridItemSizes);
 }
 
-// Persistent read-failed notice at the sync hint's position (stage-1 temporary
-// UI, overview P9). Not a toast: a toast fades while the page stays empty and
+// Persistent read-failed notice at the sync hint's position (the status hint
+// row of `layout / sidebar`). Not a toast: a toast fades while the page stays empty and
 // read-only (review m11).
 // Only for a failed read of the data (read-failed) or a page that could not
 // adopt it (page-failed); a pending initialization, lock-unavailable and

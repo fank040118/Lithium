@@ -70,8 +70,8 @@
           importPending: 'Nothing in the cloud: waiting for you to choose whether to import',
           syncBusy: 'Waiting for another tab to finish syncing…',
         },
-        conflictHint: 'Local and cloud data differ, so auto-sync is paused. Click Upload to choose again.',
-        importHint: 'This account has nothing in the cloud yet, so auto-sync is paused. Click Upload to choose whether to import this device\'s shortcuts.',
+        conflictHint: 'Local and cloud data differ, so auto-sync is paused. Click the notice at the bottom right or Upload to choose again.',
+        importHint: 'This account has nothing in the cloud yet, so auto-sync is paused. Click the notice at the bottom right or Upload to choose whether to import this device\'s shortcuts.',
         pill: {
           conflict: 'Sync conflict pending',
           import: 'Import pending',
