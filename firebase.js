@@ -5507,7 +5507,16 @@ async function _handleConflictChoice(choice, options = {}) {
     _updateSyncUI();
     _applyConflictControls();
     _refocusConflictDialogIfLost();
+    _clearConflictFocusFlagIfOpen();
   }
+}
+
+// The flag only bridges a choice that is still running (the buttons disabled
+// under the focus) to the close it ends with. A failure that keeps the dialog
+// open must not leave it behind: a later passive close would otherwise pull
+// back a focus the user has since put elsewhere (focus rule F).
+function _clearConflictFocusFlagIfOpen() {
+  if (_conflictDialogOpen()) _conflictFocusWasInDialog = false;
 }
 
 // After a failed choice the dialog stays open, but the focused control may
@@ -5545,6 +5554,7 @@ function _bindSyncConflictButtons() {
     } finally {
       _conflictSigningOut = false;
       _applyConflictControls();
+      _clearConflictFocusFlagIfOpen();
     }
   });
   bind('sync-conflict-defer', () => _deferSyncConflictDialog());

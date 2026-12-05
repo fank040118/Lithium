@@ -6,7 +6,7 @@ import { installAppDomFixture } from './helpers/appDomFixture.js';
 import { seedStoreRecords } from './helpers/seedStoreRecords.js';
 
 // Stage 1 Task 3: resolve('continue' | 'not-now'), backupCloudRaw (spec §6.7, D12; overview
-// P9, P11) and the temporary prompt UI in app.js. Quarantine creation by the load is covered by
+// P9, P11) and the quarantine prompt UI in app.js. Quarantine creation by the load is covered by
 // store.load-v2.test.js; the cloud lossy landing (now part of replace) by
 // store.replace.test.js (stage 2 Task 11 retired both stage-1 groups here).
 
@@ -180,7 +180,7 @@ describe('quarantine.backupCloudRaw', () => {
 
 });
 
-describe('quarantine prompt (app.js, temporary UI)', () => {
+describe('quarantine prompt (app.js)', () => {
   let app;
   const body = () => document.getElementById('store-quarantine-body').textContent;
   const overlay = () => document.getElementById('store-quarantine-overlay');

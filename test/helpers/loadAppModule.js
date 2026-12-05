@@ -87,7 +87,7 @@ const EXPORTED_NAMES = [
   // Batch 6: data-hardening layer. The drag-selector escaper (the item-shape
   // sanitizer was removed in stage 2 Task 11; normalization is the store's).
   'escapeSelectorValue',
-  // Stage 1 Task 3: temporary quarantine prompt (store.quarantine.* events).
+  // Quarantine prompt (store.quarantine.* events).
   'showQuarantinePrompt', 'hideQuarantinePrompt', 'syncQuarantineUi', 'setupQuarantineUi',
   'handleQuarantineChoice',
   // Stage 1 Task 4: read-failed notice.

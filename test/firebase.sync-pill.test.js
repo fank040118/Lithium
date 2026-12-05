@@ -134,10 +134,10 @@ describe('the pending pill', () => {
     expect(fb._getSyncDebugState().syncBusy).toBe(false);
   });
 
-  it('a pill click does not collapse an open sidebar', () => {
+  // app.js (the real outside-click handler) is not loaded here: the click must simply not reach
+  // `document`. The real sidebar behaviour is covered by multipage.pending.test.js.
+  it('a pill click does not bubble to the document', () => {
     start();
-    $('left-sidebar').classList.add('is-open');
-    handle().setAttribute('aria-expanded', 'true');
     const outside = vi.fn();
     document.addEventListener('click', outside);
 
@@ -145,8 +145,6 @@ describe('the pending pill', () => {
 
     document.removeEventListener('click', outside);
     expect(outside).not.toHaveBeenCalled();
-    expect($('left-sidebar').classList.contains('is-open')).toBe(true);
-    expect(handle().getAttribute('aria-expanded')).toBe('true');
   });
 
   it('the pill label follows a language change', () => {
@@ -346,6 +344,46 @@ describe('focus rule F', () => {
 
     expect(dialogOpen()).toBe(false);
     expect(document.activeElement).toBe(probe);
+  });
+
+  it('a failed choice that keeps the dialog open does not leave a flag that steals focus later', async () => {
+    const { probe, passiveClear } = start();
+    probe.focus();
+    globalThis.onSyncConflict({ ...INFO });
+    globalThis.fbResolveSyncConflict = vi.fn(async () => {
+      dropDisabledFocus();
+      return { ok: false, code: 'sync-busy' };
+    });
+    $('sync-conflict-use-local').click();
+    await vi.waitFor(() => expect($('sync-conflict-use-local').disabled).toBe(false));
+    expect(dialogOpen()).toBe(true);
+
+    // The user moves on to another element; then another page resolves and the dialog closes.
+    $('lang-toggle').focus();
+    passiveClear();
+
+    expect(dialogOpen()).toBe(false);
+    expect(document.activeElement).toBe($('lang-toggle'));
+  });
+
+  it('a failed sign-out from the dialog does not leave a flag that steals focus later', async () => {
+    const { probe, passiveClear } = start();
+    probe.focus();
+    globalThis.onSyncConflict({ ...INFO });
+    globalThis.fbSignOut = vi.fn(async () => {
+      dropDisabledFocus();
+      throw new Error('sign-out failed');
+    });
+    $('sync-conflict-signout').click();
+    await vi.waitFor(() => expect(globalThis.fbSignOut).toHaveBeenCalled());
+    await vi.waitFor(() => expect($('sync-conflict-signout').disabled).toBe(false));
+    expect(dialogOpen()).toBe(true);
+
+    $('lang-toggle').focus();
+    passiveClear();
+
+    expect(dialogOpen()).toBe(false);
+    expect(document.activeElement).toBe($('lang-toggle'));
   });
 
   it('a passive close does not steal focus from another element', () => {
