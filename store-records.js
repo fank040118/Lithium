@@ -134,7 +134,7 @@
 
     const chained = hasValidCid(prev);
     if (chained && revOverride !== undefined) {
-      throw new RangeError('rev override is not allowed over a record with a valid cid (n5: rev = read rev + 1)');
+      throw new RangeError('rev override is not allowed over a record with a valid cid (rev = read rev + 1)');
     }
     const prevRev = chained && isNonNegativeInteger(prev.rev) ? prev.rev : null;
     const cid = newId();
