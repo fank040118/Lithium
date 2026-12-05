@@ -5,8 +5,7 @@ import { bootV2, NOW, link, defaults, record, atLevel } from './helpers/storeV2.
 import { authRecord } from './helpers/seedStoreRecords.js';
 import { granted } from './helpers/syncLockWrites.js';
 
-// Stage 2 Task 8: replace (landing), updateSync and readSyncView (spec §4.3, §4.6 落地行, §17 rows 10,
-// 23, 24, 31; D5a, D10; review I7, m6; addendum A rows 1–2, M-2 row, m6 row; rulings F9, F21).
+// replace (landing), updateSync and readSyncView.
 
 const RAW = '2024-06-01T00:00:00.123456Z';
 const RAW_MS = Date.parse('2024-06-01T00:00:00Z') + 123;
@@ -39,7 +38,7 @@ async function loaded(initial, options) {
 
 const cloudFields = () => ({ ...defaults(), items: [link({ id: 'k1', name: 'Cloud' })], grid_columns: 7 });
 const known = (raw = RAW) => ({ kind: 'known', raw });
-// The sync record lithium_sync (stage 3b Task 1) and a full SyncView over the stage-2 fields.
+// The sync record lithium_sync and a full SyncView over the legacy fields.
 const syncRec = (over = {}) => ({
   schema: 1, inc: 'si', seq: 1, baseUid: null, baseline: { kind: 'unknown' }, syncedCid: null,
   pending: null, hold: null, inflight: null, writer: 'p', ...over,
@@ -50,7 +49,7 @@ const adopt = (raw, uid = 'u1') => (view) => ({ ...view, baseline: known(raw), b
 const stored = () => h.cs._data.lithium_data;
 
 describe('replace (landing)', () => {
-  it('replace with a moved cid is local-changed with zero writes (D10)', async () => {
+  it('replace with a moved cid is local-changed with zero writes', async () => {
     const store = await loaded();
     const sync = vi.fn((v) => v);
     expect(await granted(store).replace(cloudFields(), { sessionId: null, expectedCid: 'c2', sync })).toEqual({ status: 'local-changed', cid: 'c3' });
@@ -94,7 +93,7 @@ describe('replace (landing)', () => {
     expect((await store.readSyncView()).view.syncedCid).toBe(synthetic);
   });
 
-  it('snapshot reflects a cloud landing (addendum m6 row)', async () => {
+  it('snapshot reflects a cloud landing', async () => {
     const store = await loaded();
     const result = await granted(store).replace(cloudFields(), { sessionId: null, expectedCid: 'c3', sync: adopt(RAW) });
     expect(store.snapshot()).toMatchObject({ cid: result.cid, rev: 4, fields: cloudFields() });
@@ -135,7 +134,7 @@ describe('replace (landing)', () => {
   });
 });
 
-describe('cloud lossy landing (addendum A rows 1–2; spec §17 rows 23, 24, 31; ruling F21)', () => {
+describe('cloud lossy landing', () => {
   const cloudRaw = { items: [link({ id: 'k1' }), { id: 'x', type: 'mystery' }], format_version: 1 };
 
   it('cloud lossy landing writes backup, quarantine and data in one set', async () => {
@@ -218,7 +217,7 @@ describe('cloud lossy landing (addendum A rows 1–2; spec §17 rows 23, 24, 31;
   });
 });
 
-describe('updateSync and readSyncView (spec §17 row 10; ruling F9)', () => {
+describe('updateSync and readSyncView', () => {
   it('updateSync writes lithium_sync in one set on the read inc and seq', async () => {
     const store = await loaded(syncKeys({ syncedCid: 'c2', seq: 6 }));
     const result = await granted(store).updateSync((view) => ({ ...view, baseline: known(RAW), baseUid: 'u1', syncedCid: 'c3' }), { sessionId: null });
@@ -231,7 +230,7 @@ describe('updateSync and readSyncView (spec §17 row 10; ruling F9)', () => {
     expect(stored().cid).toBe('c3'); // the data record is untouched
   });
 
-  it('an Unknown or Absent baseline is stored as such; no stage-2 key is written', async () => {
+  it('an Unknown or Absent baseline is stored as such; no legacy key is written', async () => {
     const store = await loaded(syncKeys({ baseline: known(RAW) }));
     await granted(store).updateSync((view) => ({ ...view, baseline: { kind: 'unknown' } }), { sessionId: null });
     expect(h.cs._data.lithium_sync.baseline).toEqual({ kind: 'unknown' });
@@ -262,7 +261,7 @@ describe('updateSync and readSyncView (spec §17 row 10; ruling F9)', () => {
     expect(await granted(store).updateSync((v) => v, { sessionId: null })).toEqual({ status: 'write-failed' });
   });
 
-  it('readSyncView reads once, with the I1 check and authPresent', async () => {
+  it('readSyncView reads once, with the baseline validity check and authPresent', async () => {
     const store = await loaded({ ...syncKeys({ baseline: known('2024-06-01T00:00:00'), baseUid: 'u1' }), lithium_auth: authRecord({ sessionId: 's1' }) });
     const getSpy = vi.spyOn(h.cs.storage.local, 'get');
     expect(await store.readSyncView()).toEqual({
@@ -275,7 +274,7 @@ describe('updateSync and readSyncView (spec §17 row 10; ruling F9)', () => {
     expect((await store.readSyncView()).view.baseline).toEqual(known(RAW)); // never from a cache
   });
 
-  it('below level 3 readSyncView reads the stage-2 keys with the I1 check (A1-1b)', async () => {
+  it('below level 3 readSyncView reads the legacy keys with the baseline validity check (the stored ms must match the raw)', async () => {
     const store = await loaded({ lithium_auth: authRecord({ sessionId: 's1' }) });
     Object.assign(h.cs._data, {
       lithium_migration: { from: 'v1', to: 2, at: 1 }, _fb_cloud_update_time: RAW, _fb_cloud_sync_ts: RAW_MS + 1, _fb_sync_baseline_uid: 'u1',
@@ -285,7 +284,7 @@ describe('updateSync and readSyncView (spec §17 row 10; ruling F9)', () => {
     expect((await store.readSyncView()).view.baseline).toEqual(known(RAW));
   });
 
-  // Stage 3a Task 2 (A1-7): authPresent is a signed-in lithium_auth; the legacy keys are not read.
+  // authPresent is a signed-in lithium_auth; the legacy keys are not read.
   it.each([
     ['legacy auth keys only', { _fb_refresh: 'r', _fb_uid: 'u1' }, false, null],
     ['a signed-out lithium_auth', { lithium_auth: authRecord({ signedOut: true, sessionId: 's2' }) }, false, 's2'],
@@ -296,12 +295,12 @@ describe('updateSync and readSyncView (spec §17 row 10; ruling F9)', () => {
   });
 });
 
-// Addendum B 0.9 ("start blank" on a switch to an empty cloud; R3-1 .. R3-10, R4-5, R4-6): the
+// "Start blank" on a switch to an empty cloud: the
 // local record is backed up whole and replaced by a pristine default record that chains on it,
 // the sync view becomes the new account's empty-cloud baseline with no synced cid, and a pending
 // quarantine is cleared — all in ONE set, after the session, record, cid and view checks in the
-// lock. Since stage 3a Task 2 the session is the locked lithium_auth (R4-1).
-describe('resetToDefaults (addendum B 0.9)', () => {
+// lock. The session is the locked lithium_auth.
+describe('resetToDefaults', () => {
   const VIEW = fullView({ baseline: known(RAW), baseUid: 'old-uid', syncedCid: 'c2' });
   const signedIn = (uid = 'new-uid') => ({ lithium_auth: authRecord({ uid }) });
   const viewKeys = syncKeys({ baseline: known(RAW), baseUid: 'old-uid', syncedCid: 'c2' });
@@ -331,8 +330,8 @@ describe('resetToDefaults (addendum B 0.9)', () => {
     expect(h.events[0]).toMatchObject({ kind: 'reset' });
   });
 
-  // R4-1: the legacy keys no longer count, signed in as new-uid or not.
-  it('start blank works after Task 2 without legacy auth keys', async () => {
+  // The legacy keys no longer count, signed in as new-uid or not.
+  it('start blank works without legacy auth keys', async () => {
     const store = await loaded({ ...viewKeys, ...signedIn() });
     expect(h.cs._data).not.toHaveProperty('_fb_uid');
     expect(await reset(store)).toMatchObject({ status: 'ok' });
@@ -377,7 +376,7 @@ describe('resetToDefaults (addendum B 0.9)', () => {
     const added = backupKeys().filter((k) => !backupsBefore.includes(k));
     expect(added).toHaveLength(1);
     expect(h.cs._data[added[0]]).toEqual(before);
-    expect(h.cs._data.lithium_backup_1).toEqual({ old: true }); // Q13: an earlier backup stays
+    expect(h.cs._data.lithium_backup_1).toEqual({ old: true }); // an earlier backup stays
     expect(h.cs._data.lithium_quarantine).toBeNull();
     expect(store.status().quarantined).toBe(false);
     expect(h.eventNames()).toEqual(['data:self', 'quarantine']);

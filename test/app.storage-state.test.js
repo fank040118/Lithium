@@ -5,7 +5,7 @@ import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { seedStoreRecords } from './helpers/seedStoreRecords.js';
 import { installAppDomFixture } from './helpers/appDomFixture.js';
 
-// Batch 2, Task 1: storage/state — loadAll, save*. (Stage 2 Task 13: markSyncedDataChanged is gone;
+// Storage/state — loadAll, save*. (markSyncedDataChanged is gone;
 // firebase.js schedules uploads from the store's own data event, test/firebase.cid-dirty.test.js.)
 //
 // Closure-private `let` state (items/customEngines/...) cannot be set
@@ -13,13 +13,13 @@ import { installAppDomFixture } from './helpers/appDomFixture.js';
 // chrome.storage.local BEFORE loadAppModule() (which also re-evaluates the
 // real store.js, so every call starts with a fresh LithiumStore; the store
 // reads chrome.storage lazily), then `await app.loadAll()` to drive state, and
-// observe via save* probes or the batch-1 no-arg probe getMainGridMaxWidth().
-// Stage 1 Task 4: app.js persists through LithiumStore only (spec §9 stage 1).
-// Stage 2 Task 11: the store loads lithium_data (seeded with seedStoreRecords; legacy startpage_*
-// keys are migrated once and then only read, D20), the data globals are a read-only mirror of the
+// observe via save* probes or the no-arg probe getMainGridMaxWidth().
+// app.js persists through LithiumStore only.
+// The store loads lithium_data (seeded with seedStoreRecords; legacy startpage_*
+// keys are migrated once and then only read), the data globals are a read-only mirror of the
 // snapshot, and the write entries commit LithiumMutations mutators (runCommit).
 
-describe('app.js storage/state (batch 2, task 1)', () => {
+describe('app.js storage/state', () => {
   let app;
   let cs;
 
@@ -42,9 +42,9 @@ describe('app.js storage/state (batch 2, task 1)', () => {
     vi.restoreAllMocks();
   });
 
-  // migrateLegacyLocalStorage moved into LithiumStore.load() (stage 1 Task 4, spec §8.1); its cases (migrate
+  // migrateLegacyLocalStorage moved into LithiumStore.load(); its cases (migrate
   // when absent, never overwrite, weather-cities key, removal after a successful write, no-op without extension
-  // storage) are covered in test/store.load.test.js ("sp_ localStorage migration (§8.1)").
+  // storage) are covered in test/store.load.test.js ("sp_ localStorage migration").
 
   const seed = (fields) => Object.assign(cs._data, seedStoreRecords(fields));
   const stored = () => cs._data.lithium_data.fields;
@@ -71,7 +71,7 @@ describe('app.js storage/state (batch 2, task 1)', () => {
 
       // The shape normalization also fills a string `name` (renderIcon reads name.charAt(0)).
       expect(stored().items).toEqual([{ id: '1', type: 'link', name: '', size: '1x1' }]);
-      // The legacy key is only read (D20).
+      // The legacy key is only read.
       expect(cs._data.startpage_items).toEqual([{ id: '1', type: 'link', size: '9x9' }]);
     });
 
@@ -92,7 +92,7 @@ describe('app.js storage/state (batch 2, task 1)', () => {
       expect(app.getSelectedEngine().id).toBe('google');
     });
 
-    // Wallpaper is a preference now (P-L3): loaded by loadPrefs(), not by loadAll(); a stored string only.
+    // Wallpaper is a preference now: loaded by loadPrefs(), not by loadAll(); a stored string only.
     it('loads the wallpaper through loadPrefs and saveWallpaper persists it', async () => {
       cs._data.startpage_wallpaper = 'data:image/png;base64,abc';
 
@@ -116,7 +116,7 @@ describe('app.js storage/state (batch 2, task 1)', () => {
       expect(cs._data.startpage_wallpaper_dim).toBe(0);
     });
 
-    // The store's normalization (overview P1: legacy `{ tz, city }` is a shape-only change, a missing id is
+    // The store's normalization (legacy `{ tz, city }` is a shape-only change, a missing id is
     // generated) produces the migrated shape, so the clock carries an id.
     it('migrates legacy clock entries (strips city, infers key, adds an id)', async () => {
       cs._data.startpage_clocks = [{ tz: 'Asia/Shanghai', city: '上海' }];
@@ -142,7 +142,7 @@ describe('app.js storage/state (batch 2, task 1)', () => {
       expect(app.getMainGridMaxWidth()).toBe(1136);
     });
 
-    it('migrates legacy weather cities into items (the legacy key is left alone, D20)', async () => {
+    it('migrates legacy weather cities into items (the legacy key is left alone)', async () => {
       cs._data.startpage_weather_cities = [
         { name: '北京', lat: 39.9, lon: 116.4, tz: 'Asia/Shanghai', country: 'CN', admin1: 'Beijing' },
       ];
@@ -167,11 +167,11 @@ describe('app.js storage/state (batch 2, task 1)', () => {
     });
   });
 
-  // ---- save* persistence (stage 2 Task 11: commits through runCommit) ----
+  // ---- save* persistence (commits through runCommit) ----
   // Closure state is populated via loadAll() (see file header note).
 
   describe('item commits', () => {
-    it('an item edit that changes nothing commits nothing (D3)', async () => {
+    it('an item edit that changes nothing commits nothing', async () => {
       seed({ items: [{ id: '1', type: 'link', name: '', size: '1x1' }] });
       await app.loadAll();
       const setSpy = vi.spyOn(cs.storage.local, 'set');
@@ -205,7 +205,7 @@ describe('app.js storage/state (batch 2, task 1)', () => {
     });
   });
 
-  describe('reportCommitResult (ruling F22)', () => {
+  describe('reportCommitResult', () => {
     let toastSpy;
     beforeEach(async () => {
       seed({});
@@ -233,7 +233,7 @@ describe('app.js storage/state (batch 2, task 1)', () => {
       expect(toastSpy).toHaveBeenCalledWith(key, 'error');
     });
 
-    it('write-unknown asks in the store dialog instead of a toast (Task 11b)', () => {
+    it('write-unknown asks in the store dialog instead of a toast', () => {
       app.reportCommitResult({ status: 'write-unknown', cid: 'c-unknown' });
       expect(toastSpy).not.toHaveBeenCalled();
       expect(document.getElementById('store-dialog-overlay').classList.contains('hidden')).toBe(false);
@@ -328,7 +328,7 @@ describe('app.js storage/state (batch 2, task 1)', () => {
     });
   });
 
-  // ---- Batch 2, Task 3: weather cross-module + grid-columns coordinator ----
+  // ---- Weather cross-module + grid-columns coordinator ----
   // pruneWeatherCache / fetchWeatherForAllCities reach out to a free var
   // `LithiumWeather` (resolved against globalThis). updateGridColumnsControls
   // touches light-DOM controls. setMainGridColumns previews through
@@ -455,8 +455,8 @@ describe('app.js storage/state (batch 2, task 1)', () => {
   });
 
   describe('setMainGridColumns', () => {
-    // Stage 2 Task 11: persist=false only previews (the mirror keeps the stored value, spec §4.4
-    // "continuous controls commit when the operation ends"); persist=true commits the value and the
+    // persist=false only previews (the mirror keeps the stored value;
+    // a continuous control commits when the operation ends); persist=true commits the value and the
     // page follows the store's data event.
     let applyMainGridColumns, updateGridItemSizes;
 
@@ -512,15 +512,15 @@ describe('app.js storage/state (batch 2, task 1)', () => {
     });
   });
 
-  // ---- Storage failure firewall, rewritten for stage 1 (spec §9 stage 1, §10.4, D11) ----
-  // P2 Task 3 used to raise `storageLoadFailed` in loadAll(), rethrow the error and let init() fall back
-  // to in-memory defaults. Stage 1 removes both the flag and the fallback: LithiumStore.load() never
-  // rejects, a failed read leaves the store read-only (§4.3 read-failed), loadAll() resolves with the
+  // ---- Storage failure firewall ----
+  // An older design raised `storageLoadFailed` in loadAll(), rethrew the error and let init() fall back
+  // to in-memory defaults. The store now has neither the flag nor the fallback: LithiumStore.load() never
+  // rejects, a failed read leaves the store read-only (read-failed), loadAll() resolves with the
   // globals left empty (no default shortcuts), and every save is refused with a once-per-page toast.
-  // A read-only page is never lifted by firebase.js (D11); stage 1 Task 5 removed the
-  // isStorageLoadFailed / markStorageLoadRecovered hooks, firebase.js reads LithiumStore.status().
+  // A read-only page is never lifted by firebase.js; the
+  // isStorageLoadFailed / markStorageLoadRecovered hooks are gone, firebase.js reads LithiumStore.status().
 
-  describe('storage failure firewall (stage 1: read-failed)', () => {
+  describe('storage failure firewall (read-failed)', () => {
     it('loadAll resolves with empty globals and no defaults after a failed read', async () => {
       vi.spyOn(cs.storage.local, 'get').mockRejectedValue(new Error('read failed'));
       vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -530,7 +530,7 @@ describe('app.js storage/state (batch 2, task 1)', () => {
       expect(globalThis.LithiumStore.status()).toMatchObject({ load: 'read-failed', readOnly: true });
       expect(app.getAllEngines()).toHaveLength(3); // only the built-in engines
       expect(app.getMainGridMaxWidth()).toBe(752); // default column count, nothing taken from storage
-      expect(app.getDisplayClocks()).toHaveLength(1); // Q14: display-time default only; the page tests cover items
+      expect(app.getDisplayClocks()).toHaveLength(1); // display-time default only; the page tests cover items
     });
 
     it('blocks storage writes after a failed loadAll()', async () => {
@@ -576,7 +576,7 @@ describe('app.js storage/state (batch 2, task 1)', () => {
 
       await app.loadAll();
 
-      // The state firebase.js reads to gate every sync task (stage 1 Task 5: status().readOnly).
+      // The state firebase.js reads to gate every sync task (status().readOnly).
       expect(globalThis.LithiumStore.status().readOnly).toBe(true);
 
       await app.runCommit(globalThis.LithiumMutations.setItemFields('1', { name: 'x' }));
@@ -591,8 +591,8 @@ describe('app.js storage/state (batch 2, task 1)', () => {
       expect(toastSpy).toHaveBeenCalledWith('toast.syncStorageReadOnly', 'error');
     });
 
-    // D11: the old hook lifted the firewall after a cloud landing. A read-only page never lands, and
-    // stage 1 Task 5 removed both hooks: nothing outside a reload lifts read-only.
+    // The old hook lifted the firewall after a cloud landing. A read-only page never lands, and
+    // both hooks are gone: nothing outside a reload lifts read-only.
     it('the firewall hooks are gone and nothing lifts read-only', async () => {
       vi.spyOn(cs.storage.local, 'get').mockRejectedValue(new Error('read failed'));
       vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -630,7 +630,7 @@ describe('app.js storage/state (batch 2, task 1)', () => {
         appNoChrome = loadAppModule();
       });
 
-      // Original P2 Task 3 safety test, adapted to the store: an unreadable localStorage is read-failed (§4.3)
+      // Safety test, adapted to the store: an unreadable localStorage is read-failed
       // and later edits never reach setItem.
       it('blocks localStorage writes after a failed loadAll()', async () => {
         // jsdom's localStorage is a Proxy: spying on the instance does not
@@ -650,7 +650,7 @@ describe('app.js storage/state (batch 2, task 1)', () => {
         expect(setItemSpy).not.toHaveBeenCalled();
       });
 
-      // Stage 2 (Task 7 hand-off): a page outside the extension (e.g. opened as file://) has no
+      // A page outside the extension (e.g. opened as file://) has no
       // lock broker, so the store is lock-unavailable: data is shown, nothing is ever written.
       it('without the extension the page is read-only (lock-unavailable) and writes nothing', async () => {
         // The production lock client (no test double): without a runtime there is no broker.
@@ -669,7 +669,7 @@ describe('app.js storage/state (batch 2, task 1)', () => {
         await appNoChrome.setMainGridColumns(10, true);
 
         expect(setItemSpy).not.toHaveBeenCalled();
-        // The read-only reason table (Task 11b): lock-unavailable has its own copy.
+        // The read-only reason table: lock-unavailable has its own copy.
         expect(toastSpy).toHaveBeenCalledWith(globalThis.t('store.toast.lockUnavailable'), 'error');
       });
     });

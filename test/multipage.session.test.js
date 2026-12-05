@@ -4,9 +4,9 @@ import { seedStoreRecords } from './helpers/seedStoreRecords.js';
 import { STORE_SCRIPTS } from './helpers/loadStoreModule.js';
 import * as S from './characterization/support.js';
 
-// Stage 3a: the auth record across pages, against the real lock broker (stage-0 world, store
-// scripts only). Task 1 (addendum A1 tests, review m6): two pages completing the auth level at
-// once converge on one sessionId. Stage 3b Task 1 (A1 tests): two pages completing level 3 at once
+// The auth record across pages, against the real lock broker (shared test world, store
+// scripts only): two pages completing the auth level at
+// once converge on one sessionId, and two pages completing level 3 at once
 // converge on one lithium_sync.
 
 vi.setConfig({ testTimeout: 30000 });
@@ -25,7 +25,7 @@ async function storePage(world) {
 
 const json = (page, code) => JSON.parse(page.run(`JSON.stringify(${code})`));
 
-describe('the auth level completion on two pages (A1-2, m6)', () => {
+describe('the auth level completion on two pages', () => {
   it('two pages completing the auth level at once converge on one sessionId', async () => {
     const world = createWorld({ seed: 'two-page-auth-level' });
     worlds.push(world);
@@ -53,7 +53,7 @@ describe('the auth level completion on two pages (A1-2, m6)', () => {
   });
 });
 
-describe('the level-3 completion on two pages (stage 3b A0-2, A1-1b)', () => {
+describe('the level-3 completion on two pages', () => {
   it('two pages completing level 3 at once converge on one lithium_sync', async () => {
     const world = createWorld({ seed: 'two-page-sync-level' });
     worlds.push(world);
@@ -88,7 +88,7 @@ describe('the level-3 completion on two pages (stage 3b A0-2, A1-1b)', () => {
   });
 });
 
-// Stage 3a Task 3 (spec §10.3 "等锁期间切号", D8; addendum A3-1): a page's sync task waits for the
+// A page's sync task waits for the
 // data lock while another page signs out or switches the account. The other page's auth write is
 // queued ahead of the task's write; once the task gets the lock, replace's sessionId CAS fails and
 // it writes nothing. A commit takes no session and lands as usual. Full newtab pages (firebase.js on
@@ -120,12 +120,12 @@ async function holdDataLock(world, page) {
   return () => page.run('__busy.release()');
 }
 
-// lithium_sync (stage 3b) and the frozen stage-2 keys, which nothing writes past level 3.
+// lithium_sync and the frozen legacy keys, which nothing writes past level 3.
 const SYNC_KEYS = ['lithium_data', 'lithium_sync', 'lithium_sync_transit', '_fb_cloud_update_time', '_fb_cloud_sync_ts', '_fb_sync_baseline_uid'];
 const syncWritesBy = (world, page, from) => world.storage.writes.slice(from)
   .filter((w) => w.area === 'local' && w.ctxId === page.id && w.keys.some((k) => SYNC_KEYS.includes(k)));
 
-describe('waiting for the data lock while the session changes (Task 3, §10.3)', () => {
+describe('waiting for the data lock while the session changes', () => {
   afterEach(() => S.assertWorldsClean());
 
   it.each([

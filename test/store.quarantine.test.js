@@ -5,10 +5,10 @@ import { loadAppModule } from './helpers/loadAppModule.js';
 import { installAppDomFixture } from './helpers/appDomFixture.js';
 import { seedStoreRecords } from './helpers/seedStoreRecords.js';
 
-// Stage 1 Task 3: resolve('continue' | 'not-now'), backupCloudRaw (spec §6.7, D12; overview
-// P9, P11) and the quarantine prompt UI in app.js. Quarantine creation by the load is covered by
+// resolve('continue' | 'not-now'), backupCloudRaw
+// and the quarantine prompt UI in app.js. Quarantine creation by the load is covered by
 // store.load-v2.test.js; the cloud lossy landing (now part of replace) by
-// store.replace.test.js (stage 2 Task 11 retired both stage-1 groups here).
+// store.replace.test.js.
 
 const NOW = 1_800_000_000_000;
 const BACKUP_KEY = `lithium_backup_${NOW}`;
@@ -126,7 +126,7 @@ describe('quarantine.resolve', () => {
     expect(calls).toHaveLength(1);
   });
 
-  // Review m3: a lossy write that fails turns the store read-only; a pending record already on
+  // A lossy write that fails turns the store read-only; a pending record already on
   // disk must not leave a quarantine view behind (its prompt would only have dead buttons).
   it('a failed lossy write over a pending record leaves no quarantine view', async () => {
     const pending = { origin: 'local', droppedCount: 1, backupKey: 'lithium_backup_1', consent: null, at: 1 };
@@ -158,7 +158,7 @@ describe('quarantine.resolve', () => {
 });
 
 describe('quarantine.backupCloudRaw', () => {
-  // Review I-1: the conflict path backs up a lossy cloud's raw without quarantining anything.
+  // The conflict path backs up a lossy cloud's raw without quarantining anything.
   it('backupCloudRaw writes only a backup and returns its key', async () => {
     boot({ startpage_items: [link()] });
     await store.load();
@@ -267,7 +267,7 @@ describe('quarantine prompt (app.js)', () => {
     expect(cs._data.lithium_quarantine.consent).not.toBeNull();
   });
 
-  // §6.7: consent lifts the sync pause. Stage 2 Task 13 (review I9): firebase.js schedules the upload
+  // Consent lifts the sync pause: firebase.js schedules the upload
   // it was holding back from the store's quarantine event (test/firebase.cid-dirty.test.js), so the
   // page only has to see that event with the quarantine lifted.
   it('continue lifts the quarantine with a quarantine event', async () => {
@@ -301,7 +301,7 @@ describe('quarantine prompt (app.js)', () => {
     expect(visible(hint())).toBe(true);
   });
 
-  // Review m3: the store went read-only during the lossy load, so no prompt or hint appears.
+  // The store went read-only during the lossy load, so no prompt or hint appears.
   it('a lossy load whose writes fail shows no quarantine prompt or hint', async () => {
     const pending = { origin: 'local', droppedCount: 1, backupKey: 'lithium_backup_1', consent: null, at: 1 };
     bootApp({ ...lossyData(), lithium_backup_1: {}, lithium_quarantine: pending }, { failSet: () => true });
@@ -312,7 +312,7 @@ describe('quarantine prompt (app.js)', () => {
     expect(visible(hint())).toBe(false);
   });
 
-  // Ledger T3: 'not-now' saves nothing, so it never reports a failed save, even on a read-only store.
+  // 'not-now' saves nothing, so it never reports a failed save, even on a read-only store.
   it('not now on a store that turned read-only shows no save-failed toast', async () => {
     bootApp(lossyData());
     app.setupQuarantineUi();
@@ -338,8 +338,8 @@ describe('quarantine prompt (app.js)', () => {
     expect(visible(hint())).toBe(true);
   });
 
-  // ---- Stage 4 Task 3: Penpot 04 Dialogs `Quarantine` (no icon; 「暂不同步」 secondary +
-  // 「继续同步」 primary) and focus rule F. ----
+  // ---- The quarantine dialog (no icon; 「暂不同步」 secondary +
+  // 「继续同步」 primary) and focus returns to where it was before the dialog opened. ----
 
   const handle = () => document.getElementById('left-sidebar-handle');
   function addProbe() {

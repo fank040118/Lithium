@@ -5,13 +5,14 @@ import * as S from './support.js';
 // World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
 vi.setConfig({ testTimeout: 30000 });
 
-// Characterization of the sync main chain as of stage 0 (spec §10.2). Later stages change some of these
-// on purpose; every such test carries the comment naming the stage and the spec section.
+// Characterization of the sync main chain: edit then upload, landing, fast path, conflict and first
+// sign-in. Some of these tests carry a comment saying how the current behavior differs from the
+// original v1 data layout.
 
 describe('sync main chain (current behavior)', () => {
   afterEach(() => S.assertWorldsClean());
 
-  // 阶段 2 起按规格 §4.6 改变：_editRev / _syncedRev 退役（D7），按 cid 判脏；startpage_* 与两个 rev 键并入数据记录（§8.2）。基线键 _fb_cloud_update_time 在阶段 3b 并入同步记录（§4.6）
+  // 脏判定按 cid（不再靠 _editRev / _syncedRev）；startpage_* 与两个 rev 键并入数据记录，基线键 _fb_cloud_update_time 并入同步记录。
   it('edit then upload: a debounced PATCH carries the baseline precondition and marks the rev synced', async () => {
     const world = S.newWorld();
     const doc = world.cloud.setDoc(S.UID, S.docFields(S.LOCAL_ITEMS));
@@ -32,7 +33,7 @@ describe('sync main chain (current behavior)', () => {
     expect(preconditionOf(patches[0].url)).toEqual({ updateTime: doc.updateTime });
     expect(world.cloud.getDoc(S.UID).fields.grid_columns).toBe(10);
     const stored = world.storage.dump();
-    // Stage 2 Task 13: synced is the uploaded record's cid (rev keys are migration-only, D20).
+    // Synced is the uploaded record's cid (rev keys are migration-only).
     expect(stored.lithium_sync.syncedCid).toBe(stored.lithium_data.cid);
     expect(S.syncBaselineRaw(stored)).toBe(world.cloud.getDoc(S.UID).updateTime);
     expect(S.syncBaselineRaw(stored)).not.toBe(doc.updateTime);
@@ -40,7 +41,7 @@ describe('sync main chain (current behavior)', () => {
     expect(world.storage.listenerErrors).toEqual([]);
   });
 
-  // 阶段 2 起按规格 §4.6 改变：落地改为 store 的 replace，render() 改由事件驱动；startpage_* 键并入数据记录（§8.2）。基线键在阶段 3b 并入同步记录（§4.6）
+  // 落地由 store 的 replace 完成，render() 由事件驱动；startpage_* 键并入数据记录，基线键并入同步记录。
   it('landing renders cloud items: a clean device with an older baseline adopts the cloud document', async () => {
     const world = S.newWorld();
     const doc = world.cloud.setDoc(S.UID, S.docFields(S.CLOUD_ITEMS));
@@ -57,7 +58,7 @@ describe('sync main chain (current behavior)', () => {
     expect(page.errors).toEqual([]);
   });
 
-  // 阶段 2 起按规格 §8.2 改变：startpage_* 键并入数据记录；阶段 3b 起按规格 §9 可能改变：基线并入同步记录，「迁移后只对不受信任的设备做比对」，本例本地与云端内容不同，若本机被判为不受信任则不再走快路径（D7 / K3 一并核对）
+  // startpage_* 键并入数据记录，基线并入同步记录；迁移后只对不受信任的设备做比对，本例本地与云端内容不同，若本机被判为不受信任则不再走快路径。
   it('fast path skips landing when the cloud is unchanged since the baseline', async () => {
     const world = S.newWorld();
     // The cloud content differs from local on purpose: only the updateTime match may keep local as it is.
@@ -73,7 +74,7 @@ describe('sync main chain (current behavior)', () => {
     expect(page.run('fbGetSyncConflict()')).toBeNull();
   });
 
-  // 阶段 2 起按规格 §4.6 改变：脏判定由 _editRev !== _syncedRev 改为 cid（D7，非后代先比对）；rev 键并入数据记录（§8.2）。冲突弹窗 UI 在阶段 5 拆分（§2.2）
+  // 脏判定按 cid（非后代先比对）；rev 键并入数据记录。
   it('dirty local with a different cloud raises a conflict and overwrites nothing', async () => {
     const world = S.newWorld();
     world.cloud.setDoc(S.UID, S.docFields(S.CLOUD_ITEMS));
@@ -94,7 +95,7 @@ describe('sync main chain (current behavior)', () => {
     expect(world.storage.listenerErrors).toEqual([]);
   });
 
-  // 阶段 3a 起按规格 §8.2 改变：行为（静默采纳云端）不变，但 _fb_* 认证键并入 lithium_auth；阶段 3b 起 _fb_sync_baseline_uid 与基线键并入同步记录（baseUid、baseline，§4.6）
+  // 行为：静默采纳云端；_fb_* 认证键并入 lithium_auth，_fb_sync_baseline_uid 与基线键并入同步记录（baseUid、baseline）。
   it('new device first sign-in adopts the cloud silently', async () => {
     const world = S.newWorld();
     const doc = world.cloud.setDoc(S.UID, S.docFields(S.CLOUD_ITEMS));

@@ -4,9 +4,9 @@ import { loadStoreModule, unloadStoreModule } from './helpers/loadStoreModule.js
 import { bootV2, NOW, link, record } from './helpers/storeV2.js';
 import { granted } from './helpers/syncLockWrites.js';
 
-// Stage 3b Task 1: the sync record lithium_sync (spec §4.2 lithium_sync row, §4.3 readConsistent,
-// updateSync and the invalid-sync-record row, §4.5), migration level 3 and readConsistent;
-// addendum A0-2, A0-3, A1-1 .. A1-6. Token values here are fakes.
+// The sync record lithium_sync (the record itself, readConsistent,
+// updateSync and the invalid-sync-record case), migration level 3 and readConsistent.
+// Token values here are fakes.
 
 let h; // bootV2 handle
 
@@ -40,7 +40,7 @@ const syncRecord = (over = {}) => ({
   schema: 1, inc: 'si', seq: 4, baseUid: 'u1', baseline: { kind: 'known', raw: RAW }, syncedCid: 'c2',
   pending: null, hold: null, inflight: null, writer: 'p', ...over,
 });
-// A pending of the stage 4 shape of the stored session (u1, s1).
+// A pending of the stored session (u1, s1).
 const PENDING = Object.freeze({ id: 'p1', kind: 'conflict', uid: 'u1', sessionId: 's1', initiator: 'pg', at: 1, info: {} });
 const VIEW = Object.freeze({
   baseline: { kind: 'known', raw: RAW }, baseUid: 'u1', syncedCid: 'c2', pending: null, hold: null, inflight: null,
@@ -48,7 +48,7 @@ const VIEW = Object.freeze({
 const DEFAULT_VIEW = Object.freeze({
   baseline: { kind: 'unknown' }, baseUid: null, syncedCid: null, pending: null, hold: null, inflight: null,
 });
-// The stage-2 sync representation of VIEW: the v1 baseline keys, the baseline uid and the transit.
+// The legacy (pre-lithium_sync) representation of VIEW: the v1 baseline keys, the baseline uid and the transit.
 const transitKeys = (transit = {}) => ({
   _fb_cloud_update_time: RAW, _fb_cloud_sync_ts: RAW_MS, _fb_sync_baseline_uid: 'u1',
   lithium_sync_transit: { schema: 1, syncedCid: 'c2', baselineInvalid: false, ...transit },
@@ -72,9 +72,9 @@ async function loaded(initial = {}, options = {}) {
 
 const syncEvents = () => h.events.filter((e) => e.type === 'sync');
 
-describe('migration level 3: lithium_sync from the transit keys (A0-2, A1-1b)', () => {
+describe('migration level 3: lithium_sync from the transit keys', () => {
   it('transit and legacy baseline keys migrate into lithium_sync (level 3) taking transit as authoritative', async () => {
-    // The v1 rev keys would say "dirty, untrusted"; the transit's syncedCid wins (§8.1).
+    // The v1 rev keys would say "dirty, untrusted"; the transit's syncedCid wins.
     h = bootV2({
       lithium_migration: LEVEL2, lithium_data: record(), lithium_auth: auth(), ...transitKeys(),
       _fb_edit_rev: 7, _fb_synced_rev: 2,
@@ -85,7 +85,7 @@ describe('migration level 3: lithium_sync from the transit keys (A0-2, A1-1b)', 
     expect(stored.inc).toEqual(expect.any(String));
     expect(stored.writer).toEqual(expect.any(String));
     expect(h.cs._data.lithium_migration).toMatchObject({ from: 'v1', to: 3 });
-    // The transit keys are frozen: read, never written (§8.2).
+    // The transit keys are frozen: read, never written.
     for (const key of TRANSIT_KEYS) expect(h.cs._data[key]).toEqual(transitKeys()[key]);
   });
 
@@ -134,7 +134,7 @@ describe('migration level 3: lithium_sync from the transit keys (A0-2, A1-1b)', 
   });
 });
 
-describe('the v1 migration writes lithium_sync at level 3 (A0-2, D20)', () => {
+describe('the v1 migration writes lithium_sync at level 3', () => {
   const v1Data = () => ({
     startpage_items: [link()], startpage_engines: [], startpage_selected_engine: 'google',
     startpage_clocks: [], startpage_grid_columns: 8,
@@ -160,7 +160,7 @@ describe('the v1 migration writes lithium_sync at level 3 (A0-2, D20)', () => {
     const set = h.setSpy.mock.calls[0][0];
     expect(Object.keys(set).sort()).toEqual(['lithium_auth', 'lithium_data', 'lithium_migration', 'lithium_sync']);
     expect(set.lithium_migration.to).toBe(3);
-    // Trusted v1 (spec §8.2): the synced cid is the migrated record's own (clean).
+    // Trusted v1: the synced cid is the migrated record's own (clean).
     expect(set.lithium_sync).toMatchObject({
       baseline: { kind: 'known', raw: RAW }, baseUid: 'u1', syncedCid: set.lithium_data.cid, pending: null, hold: null, inflight: null,
     });
@@ -175,12 +175,12 @@ describe('the v1 migration writes lithium_sync at level 3 (A0-2, D20)', () => {
   });
 });
 
-describe('a load pending below level 3 reads the transit keys (A1-1b)', () => {
+describe('a load pending below level 3 reads the transit keys', () => {
   const WAIT = 100;
 
   it.each([
     ['a level-2 store (pendingInit complete)', 'complete', () => ({ lithium_migration: LEVEL2, lithium_data: record(), lithium_auth: auth(), ...transitKeys() }), VIEW],
-    // v1: the migration adds the trusted syncedCid (spec §8.2); baseline and baseUid stay.
+    // v1: the migration adds the trusted syncedCid; baseline and baseUid stay.
     ['a v1 store (pendingInit migration)', 'migration', () => ({
       startpage_items: [link()], _fb_uid: 'u1', _fb_refresh: 'fake-refresh-1', _fb_sync_baseline_uid: 'u1',
       _fb_cloud_update_time: RAW, _fb_cloud_sync_ts: RAW_MS,
@@ -206,7 +206,7 @@ describe('a load pending below level 3 reads the transit keys (A1-1b)', () => {
   });
 });
 
-describe('readConsistent (A1-3)', () => {
+describe('readConsistent', () => {
   it('readConsistent reads all records in one get and derives clean, descends, sessionOk, baselineValid', async () => {
     const gets = [];
     const store = await loaded({}, { failures: { get: (keys, real) => { gets.push(keys); return real(keys); } } });
@@ -271,8 +271,8 @@ describe('readConsistent (A1-3)', () => {
   });
 });
 
-describe('the sync view over lithium_sync (A1-1b, m5)', () => {
-  it('SyncView exposes pending, hold and inflight from 3b on', async () => {
+describe('the sync view over lithium_sync', () => {
+  it('SyncView exposes pending, hold and inflight', async () => {
     const store = await loaded({ lithium_sync: syncRecord({ inflight: [ENTRY] }) });
     expect((await store.readSyncView()).view).toEqual({ ...VIEW, inflight: [ENTRY] });
     let seen = null;
@@ -364,7 +364,7 @@ describe('the sync view over lithium_sync (A1-1b, m5)', () => {
   });
 });
 
-describe('updateAuth writes lithium_sync in the same set (A0-3, A1-4)', () => {
+describe('updateAuth writes lithium_sync in the same set', () => {
   it('sign-out clears pending, hold and inflight in the same set and keeps baseUid and syncedCid', async () => {
     const store = await loaded({ lithium_sync: syncRecord({ pending: PENDING, hold: {}, inflight: [ENTRY] }) });
     expect((await store.updateAuth({ signedOut: true }, { expectSessionId: 's1', newSession: true })).status).toBe('ok');
@@ -395,7 +395,7 @@ describe('updateAuth writes lithium_sync in the same set (A0-3, A1-4)', () => {
   });
 
   it('an inflight of another uid never matches', async () => {
-    // A3-4 matches only entries with entry.uid === the signed-in uid: after a switch the kept entries
+    // An inflight entry matches only entries with entry.uid === the signed-in uid: after a switch the kept entries
     // still name the account they were sent for, so the in-lock read never pairs them with the new one.
     const store = await loaded({ lithium_sync: syncRecord({ inflight: [ENTRY] }) });
     await store.updateAuth(
@@ -424,7 +424,7 @@ describe('updateAuth writes lithium_sync in the same set (A0-3, A1-4)', () => {
   });
 });
 
-describe('sync events and refresh (A1-5)', () => {
+describe('sync events and refresh', () => {
   it('a sync write is reported self by (inc, seq) and a failed one is not', async () => {
     let failNext = false;
     const store = await loaded({}, {
@@ -476,7 +476,6 @@ describe('sync events and refresh (A1-5)', () => {
   });
 });
 
-// Task 1 review 1 (I1, m1, m3, m4).
 // A later integer schema, or one that is not an integer at all (a value this build cannot have
 // written), is not this build's to rewrite.
 describe.each([2, 1.5, '1', '2'])('a lithium_sync of schema %j fails closed', (schema) => {
@@ -539,7 +538,7 @@ describe('a lithium_sync without a schema is invalid, not unsupported', () => {
   });
 });
 
-describe('a pending completion wakes on another page\'s sync write (review 1 m1)', () => {
+describe('a pending completion wakes on another page\'s sync write', () => {
   it('another page completing level 3 (lithium_sync and lithium_migration only) retries the pending init', async () => {
     const WAIT = 100;
     vi.useFakeTimers({ now: NOW });
@@ -564,7 +563,7 @@ describe('a pending completion wakes on another page\'s sync write (review 1 m1)
   });
 });
 
-describe('mutators merge over the read view (review 1 m3)', () => {
+describe('mutators merge over the read view', () => {
   it('an updateSync mutator that omits inflight keeps it; an explicit null clears it', async () => {
     const store = await loaded({ lithium_sync: syncRecord({ inflight: [ENTRY], pending: PENDING }) });
     expect((await granted(store).updateSync(() => ({ baseline: { kind: 'absent' } }), { sessionId: 's1' })).status).toBe('ok');
@@ -603,7 +602,7 @@ describe('mutators merge over the read view (review 1 m3)', () => {
   });
 });
 
-describe('a stored lithium_sync: null below level 3 reads as absent (review 1 m4)', () => {
+describe('a stored lithium_sync: null below level 3 reads as absent', () => {
   it('the view falls back to the transit keys and the completion writes lithium_sync from them', async () => {
     const read = { lithium_migration: LEVEL2, lithium_sync: null, ...transitKeys() };
     expect(globalThis.LithiumMigrate.syncViewFromRead(read)).toEqual(VIEW);
@@ -614,8 +613,8 @@ describe('a stored lithium_sync: null below level 3 reads as absent (review 1 m4
   });
 });
 
-// store-s3b-minors.md item 1 (stage 4 Task 0, plan addendum B-6): updateSync's uncertain-sync path,
-// a write that was issued and resolved after the sync grant was lost. The re-read decides.
+// updateSync's uncertain-sync path: a write that was issued and resolved after the sync grant was
+// lost. The re-read decides.
 describe('updateSync settles a write issued before the sync grant was lost (uncertain-sync)', () => {
   // The lithium_sync set lands without a storage event (fired by hand below), `meanwhile` then
   // runs (another page's write), and the sync grant is invalidated before the set resolves.

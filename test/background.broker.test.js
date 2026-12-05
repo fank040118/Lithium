@@ -4,8 +4,8 @@ import { fileURLToPath } from 'node:url';
 import { describe, it, expect, afterEach } from 'vitest';
 import { createWorld } from './helpers/world.js';
 
-// Lock broker protocol, FIFO queues and lock order (spec §4.4, plan stage 2 Task 2), exercised
-// through the real background.js in the stage-0 world with bare page ports.
+// Lock broker protocol, FIFO queues and lock order, exercised
+// through the real background.js in the shared test world with bare page ports.
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BACKGROUND_FILE = path.join(ROOT, 'background.js');
@@ -199,7 +199,7 @@ describe('background lock broker: protocol, FIFO and lock order', () => {
     expect(a.grantFor('a3')).not.toBeNull();
   });
 
-  // Ruling R-T2a: one outstanding request per (port, holderId) besides "data while holding sync".
+  // One outstanding request per (port, holderId) besides "data while holding sync".
   it('same holderId with queued data requesting sync is denied with order', async () => {
     startWorld();
     const w = await hello('page-w');
@@ -297,7 +297,7 @@ describe('background lock broker: protocol, FIFO and lock order', () => {
     expect(debugState().queues.data).toEqual(['r2']);
     expect(fresh.grantFor('r3')).not.toBeNull();
 
-    // The old grant was never released: it passes on at max(expiry, disconnect) + Q (Task 3 rule 5).
+    // The old grant was never released: it passes on at max(expiry, disconnect) + Q.
     const { L_MS, Q_MS } = world.backgroundContext.LITHIUM_LOCK_PARAMS;
     await world.clock.advance(grantedAt + L_MS + Q_MS - world.clock.now());
     expect(fresh.grantFor('r2')).not.toBeNull();
@@ -382,7 +382,7 @@ describe('background lock broker: protocol, FIFO and lock order', () => {
     expect(g1.grantId.startsWith(`${first}:`)).toBe(true);
     expect(g2.grantId.startsWith(`${first}:`)).toBe(true);
     expect(g1.grantId).not.toBe(g2.grantId);
-    // Released first: an unreleased data lease would hold the next instance off until it ends (Task 4).
+    // Released first: an unreleased data lease would hold the next instance off until it ends.
     a.send('release', { grantId: g1.grantId });
     await world.clock.flush();
 
@@ -397,7 +397,7 @@ describe('background lock broker: protocol, FIFO and lock order', () => {
     expect(b.grantFor('r1').grantId.startsWith(`${second}:`)).toBe(true);
   });
 
-  // F18: MV3 only wakes a service worker for events whose listeners were registered synchronously in
+  // MV3 only wakes a service worker for events whose listeners were registered synchronously in
   // the first run of the script; requests arriving before lithium_lock_state is read only queue.
   it('onConnect is registered synchronously before the session read resolves', async () => {
     world = createWorld({ seed: 'broker' });

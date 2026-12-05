@@ -3,7 +3,7 @@ import { loadAppModule } from './helpers/loadAppModule.js';
 import { installAppDomFixture } from './helpers/appDomFixture.js';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 
-// Batch 4: drag/dom-heavy layer — dragState is a closure-private `let` with
+// Drag/dom-heavy layer — dragState is a closure-private `let` with
 // handleDragStart(e, id) as its only public entry point. Tests that need
 // non-default overId/action drive it through updateDragStateForTarget
 // (which reads/writes dragState then calls applyDragVisuals). The sloppy
@@ -12,8 +12,8 @@ import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 // app.js function (e.g. updateDragStateForTarget calling applyDragVisuals)
 // resolves to globalThis.applyDragVisuals at call time — overwriting that
 // binding with a vi.fn() intercepts the internal call without affecting
-// app.applyDragVisuals captured on the module object (same trick batch 3
-// used for closeFolderWithAnimation intercepting render()).
+// app.applyDragVisuals captured on the module object (the same trick the
+// closeFolderWithAnimation tests use to intercept render()).
 
 describe('app.js drag/dom-heavy layer', () => {
   let app;
@@ -269,7 +269,7 @@ describe('app.js drag/dom-heavy layer', () => {
   });
 
   describe('updateDragStateForTarget', () => {
-    // Per Global Constraint 5: intercept the internal applyDragVisuals call
+    // Intercept the internal applyDragVisuals call
     // via globalThis binding so we can assert call counts precisely, without
     // relying on DOM side effects. RAF is stubbed to drop handleDragStart's
     // queued callback so it never reaches applyDragVisuals, keeping counts
@@ -331,9 +331,9 @@ describe('app.js drag/dom-heavy layer', () => {
     });
 
     it('case 8: activeItem.type==="folder" forces preventCombine even with allowCombine=true (default), clientX=50 → action="after"', async () => {
-      // Known limitation (Global Constraint 11): the third preventCombine
-      // source — isInsideFolder = !!currentFolderId — is not drivable this
-      // batch (currentFolderId has no public setter and stays null). The
+      // Known limitation: the third preventCombine
+      // source — isInsideFolder = !!currentFolderId — is not drivable in
+      // these tests (currentFolderId has no public setter and stays null). The
       // folder-type source is equivalent for coverage of the
       // preventCombine=true branch; this test proves that source alone.
       const cs = createMockChromeStorage({
@@ -412,7 +412,7 @@ describe('app.js drag/dom-heavy layer', () => {
     });
   });
 
-  // ── Task 2: getGridDropTargetAtPoint ────────────────────────────────────
+  // ── getGridDropTargetAtPoint ────────────────────────────────────
   // dragState is closure-private; cases 2-6 drive it via handleDragStart
   // (RAF stubbed to drop the applyDragVisuals callback — we only need
   // dragState.activeId set). getBoundingClientRect is stubbed per-candidate
@@ -509,7 +509,7 @@ describe('app.js drag/dom-heavy layer', () => {
     });
   });
 
-  // ── Task 2: handleDrop ──────────────────────────────────────────────────
+  // ── handleDrop ──────────────────────────────────────────────────
   // handleDrop commits a per-id move (moveItem with expectRev) → storage.set, which requires
   // createMockChromeStorage attached to globalThis.chrome BEFORE loadAppModule
   // (the closure `storage` const captures extensionStorageArea at eval time).
@@ -534,7 +534,7 @@ describe('app.js drag/dom-heavy layer', () => {
     });
 
     // Drain the async commit chain (the tests do not await handleDrop's promise): a commit under
-    // the data lock takes several macrotasks with the in-process lock double (stage 2 Task 11).
+    // the data lock takes several macrotasks with the in-process lock double.
     const flushAsync = async () => { for (let i = 0; i < 20; i += 1) await new Promise((r) => setTimeout(r, 0)); };
     let dataWrites;
 
@@ -632,14 +632,14 @@ describe('app.js drag/dom-heavy layer', () => {
     });
   });
 
-  // ── Task 2: handleDragEnd ───────────────────────────────────────────────
+  // ── handleDragEnd ───────────────────────────────────────────────
   // handleDragEnd resets dragState to null, clears all drag visuals, and
   // strips the folder-overlay's drag-over class plus .move-to-main-hint
   // children. The dragState reset is verified indirectly: calling
   // applyDragVisuals() afterwards must hit the `!dragState` early return
   // (clearDragVisuals + return) and NOT re-add .grid-item-dragging.
   //
-  // Per Global Constraint 10: the `.grid-item-wrap[data-id]` DOM is built
+  // The `.grid-item-wrap[data-id]` DOM is built
   // by `app.render()` + `await app.loadAll()` from real storage items —
   // not handcrafted innerHTML. This mirrors the handleDrop describe's
   // `bootstrap()` pattern: install chrome storage BEFORE loadAppModule
@@ -716,18 +716,18 @@ describe('app.js drag/dom-heavy layer', () => {
     });
   });
 
-  // ── Task 3: handleDragOverFolderBg ──────────────────────────────────────
-  // Known limitation (Global Constraint 11): `currentFolderId` is a
-  // closure-private `let` with no public setter, and the batch-4 test
-  // harness never drives the folder-open flow, so it stays `null` for
-  // every test in this batch. The `if (dragState && currentFolderId)`
+  // ── handleDragOverFolderBg ──────────────────────────────────────
+  // Known limitation: `currentFolderId` is a
+  // closure-private `let` with no public setter, and these tests
+  // never drive the folder-open flow, so it stays `null` for
+  // every test in this file. The `if (dragState && currentFolderId)`
   // branch inside handleDragOverFolderBg is therefore unreachable —
   // `dragState` can be set (via handleDragStart) but the AND condition
   // still fails on the `currentFolderId` operand. The "move-to-main"
   // visual feedback (setting `drag-over-folder-bg` on #folder-overlay
   // + flipping dragState.action to 'move-to-main' + applyDragVisuals)
-  // is left for batch 6 to cover, where setupEventListeners drives the
-  // real folder-open flow. This batch only asserts the always-taken
+  // is left to the setupEventListeners tests, where the
+  // real folder-open flow is driven. These tests only assert the always-taken
   // early path: `e.preventDefault()` runs unconditionally, and the
   // overlay never receives the `drag-over-folder-bg` class regardless
   // of whether dragState is null or set.
@@ -749,7 +749,7 @@ describe('app.js drag/dom-heavy layer', () => {
     it('case 2: dragState set via handleDragStart → still calls e.preventDefault once, #folder-overlay stays clean (currentFolderId===null blocks the visual branch)', () => {
       // Seed a grid item so handleDragStart has a target id; the DOM is
       // not strictly required (handleDragStart only writes dragState +
-      // dataTransfer + queues RAF), but kept consistent with Task 1 style.
+      // dataTransfer + queues RAF), but kept consistent with the other cases.
       const container = document.getElementById('grid-container');
       container.innerHTML = `<div>
         <div class="grid-item-wrap" data-id="a1"><div class="grid-item-action-area"></div></div>
@@ -766,18 +766,18 @@ describe('app.js drag/dom-heavy layer', () => {
     });
   });
 
-  // ── Task 3: handleDropFolderBg ──────────────────────────────────────────
-  // Known limitation (Global Constraint 11): the only way dragState.action
+  // ── handleDropFolderBg ──────────────────────────────────────────
+  // Known limitation: the only way dragState.action
   // becomes 'move-to-main' is via handleDragOverFolderBg's reachable-only-
   // when-currentFolderId-is-truthy branch (see previous describe). Since
-  // currentFolderId stays null this batch, dragState.action can only ever
+  // currentFolderId stays null in these tests, dragState.action can only ever
   // be null (fresh from handleDragStart) or one of 'combine'/'before'/
   // 'after' (set by updateDragStateForTarget) — never 'move-to-main'.
   // Therefore `if (!dragState || dragState.action !== 'move-to-main') return;`
   // always early-returns, and the "move item out of folder to main grid"
   // body (moveItemToMain commit with expectRev + captureGridPositions
   // + render + animateGridFlip) is unreachable. Full move-out-to-main
-  // coverage is left for batch 6. This batch asserts the three early-return
+  // coverage is left to the setupEventListeners tests. These tests assert the three early-return
   // shapes: all call e.preventDefault() once, none throw, none touch
   // storage or trigger render() side effects.
   describe('handleDropFolderBg', () => {
@@ -819,15 +819,15 @@ describe('app.js drag/dom-heavy layer', () => {
     });
   });
 
-  // ── Task 3: enterFolderRenameMode ───────────────────────────────────────
-  // Known limitation (Global Constraint 11): `if (!currentFolderId) return;`
+  // ── enterFolderRenameMode ───────────────────────────────────────
+  // Known limitation: `if (!currentFolderId) return;`
   // is the first statement and currentFolderId has no public setter, so
-  // the entire rename interaction body is unreachable this batch. The
+  // the entire rename interaction body is unreachable here. The
   // full rename flow (input replace + FOLDER_NAME_MAX_LEN truncation +
   // commit/cancel/restoreFocus + keydown(Enter/Escape)/blur handlers +
-  // isConnected double-fire guard) is left for batch 6's
+  // isConnected double-fire guard) is left to the
   // setupEventListeners tests, where the real folder-open click drives
-  // currentFolderId to a non-null value. This batch only asserts the
+  // currentFolderId to a non-null value. These tests only assert the
   // early-return: calling enterFolderRenameMode() does not throw, the
   // .folder-name-display span present in #folder-title is NOT replaced
   // with an <input>, and no .folder-name-input element appears anywhere.

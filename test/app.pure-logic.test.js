@@ -1,10 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { loadAppModule } from './helpers/loadAppModule.js';
 
-// Task 1 of app.js pure-logic test batch 1: data/i18n/escape helpers.
+// app.js pure-logic tests: data/i18n/escape helpers.
 // Each test gets a fresh closure via loadAppModule() in beforeEach; the
 // loader strips the trailing `init();` so no startup chain runs.
-describe('app.js pure-logic helpers (batch 1, task 1)', () => {
+describe('app.js pure-logic helpers', () => {
   let app;
   let mathRandomSpy;
 
@@ -244,7 +244,7 @@ describe('app.js pure-logic helpers (batch 1, task 1)', () => {
     });
   });
 
-  // ---- Task 2: grid math + item tree + legacy storage ----
+  // ---- grid math + item tree + legacy storage ----
 
   describe('clampMainGridColumns', () => {
     it('clamps below the minimum to 6', () => {
@@ -409,11 +409,11 @@ describe('app.js pure-logic helpers (batch 1, task 1)', () => {
   describe('insertOrCombineItem', () => {
     // The combine-wrap branch calls generateId() (Math.random based) and t().
     // t() is mocked per-test via globalThis.t; Math.random is spied here for
-    // deterministic id generation. NOTE: the brief suggested mocking
-    // Math.random to 0.5, but (0.5).toString(36).substring(2,11) is only one
-    // char long ("i"), contradicting the brief's own "id length 9" assertion.
-    // We mock to 0.123456789 instead, which yields a 9-char id — preserving
-    // the brief's determinism intent AND the length-9 expectation.
+    // deterministic id generation. NOTE: mocking Math.random to 0.5 would not
+    // do, because (0.5).toString(36).substring(2,11) is only one char long
+    // ("i"), contradicting the expected id length of 9. We mock to
+    // 0.123456789 instead, which yields a 9-char id — deterministic and
+    // length 9.
     const MOCK_RANDOM = 0.123456789;
 
     beforeEach(() => {
@@ -477,8 +477,8 @@ describe('app.js pure-logic helpers (batch 1, task 1)', () => {
     });
   });
 
-  // readLegacyLocalStorage / removeLegacyLocalStorage moved into store.js (stage 1 Task 4, spec §8.1) and
+  // readLegacyLocalStorage / removeLegacyLocalStorage moved into store.js and
   // are private to it now. Their cases (sp_ prefix, raw-string fallback, absent localStorage, removal after a
   // successful migration) are covered through the migration in test/store.load.test.js
-  // ("sp_ localStorage migration (§8.1)").
+  // ("sp_ localStorage migration").
 });

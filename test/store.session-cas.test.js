@@ -9,7 +9,7 @@ import { setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute } from '.
 import { bootRealStore } from './helpers/firebaseRealStore.js';
 import { granted } from './helpers/syncLockWrites.js';
 
-// Stage 3a Task 3 (D8, spec §10.3; addendum A3-1, A3-1b, D row 13): replace, updateSync and
+// replace, updateSync and
 // resetToDefaults compare the caller's sessionId with the lithium_auth read in the data lock; a
 // mismatch is session-changed with zero writes. A missing or unusable lithium_auth reads as null.
 // commit takes no sessionId (data writes do not depend on the session).
@@ -47,7 +47,7 @@ const adopt = (view) => ({ ...view, baseline: { kind: 'known', raw: RAW }, baseU
 const VIEW = { baseline: { kind: 'known', raw: RAW }, baseUid: 'u0', syncedCid: 'c2', pending: null, hold: null, inflight: null };
 const viewKeys = { lithium_sync: { schema: 1, inc: 'si', seq: 1, ...VIEW, writer: 'p' } };
 
-describe('replace: sessionId CAS (A3-1)', () => {
+describe('replace: sessionId CAS', () => {
   it('replace with a stale sessionId is session-changed with zero writes', async () => {
     const store = await loaded(signedIn('s2'));
     const sync = vi.fn(adopt);
@@ -67,7 +67,7 @@ describe('replace: sessionId CAS (A3-1)', () => {
   it('the session is judged after the record and before the cid', async () => {
     let store = await loaded({ ...signedIn('s2'), lithium_data: record({ schema: 2 }) });
     // A read-only page refuses before the lock; an invalid record read in the lock is aborted
-    // before the session (A3-1 order: recordProblem, session, expectedCid).
+    // before the session (order: recordProblem, session, expectedCid).
     expect((await granted(store).replace(cloudFields(), { expectedCid: 'c3', sync: adopt, sessionId: 's1' })).status).toBe('read-only');
     unloadStoreModule();
     loadStoreModule({ storage: createMockChromeStorage().storage });
@@ -108,7 +108,7 @@ describe('replace: sessionId CAS (A3-1)', () => {
   });
 });
 
-describe('updateSync: sessionId CAS (A3-1)', () => {
+describe('updateSync: sessionId CAS', () => {
   it('updateSync with a stale sessionId writes nothing', async () => {
     const store = await loaded({ ...viewKeys, ...signedIn('s2') });
     const mutator = vi.fn((v) => ({ ...v, syncedCid: null }));
@@ -118,7 +118,7 @@ describe('updateSync: sessionId CAS (A3-1)', () => {
     expect(h.cs._data.lithium_sync.syncedCid).toBe('c2');
   });
 
-  it('the in-lock record check comes before the session (A0-6 item 2, A1-6)', async () => {
+  it('the in-lock record check comes before the session', async () => {
     const store = await loaded({ ...viewKeys, ...signedIn('s1') });
     // Both changed under the store: an unusable record and another session.
     h.cs._data.lithium_data = { schema: 1, junk: true };
@@ -147,7 +147,7 @@ describe('updateSync: sessionId CAS (A3-1)', () => {
   });
 });
 
-describe('resetToDefaults: sessionId CAS (A3-1b)', () => {
+describe('resetToDefaults: sessionId CAS', () => {
   const reset = (store, sessionId) => granted(store).resetToDefaults({
     expectedCid: 'c3', expectedView: VIEW, sessionId, uid: 'u1', baseline: { kind: 'absent' },
   });
@@ -175,7 +175,7 @@ describe('sessionId is required (D row 13)', () => {
   });
 });
 
-describe('commit takes no session (spec §10.3)', () => {
+describe('commit takes no session', () => {
   it('a commit waiting for the data lock lands after another page signed out', async () => {
     const store = await loaded(signedIn('s1'));
     const held = await h.client.acquire('data', { holderId: 'other-page' });
@@ -188,10 +188,10 @@ describe('commit takes no session (spec §10.3)', () => {
   });
 });
 
-// Addendum A3-3 (stage 2 plan addendum D row 1, M-1): an account switch while a lossy cloud is
+// An account switch while a lossy cloud is
 // backed up before a conflict. The backup was written in the old session; nothing after it is: no
 // conflict, no landing, no sync view, no quarantine record. The backup stays, unreferenced.
-describe('an account switch during the lossy cloud backup (A3-3)', () => {
+describe('an account switch during the lossy cloud backup', () => {
   afterEach(() => {
     if (typeof globalThis._resetSession === 'function') globalThis._resetSession();
     for (const name of ['LithiumStore', 'chrome', 'fetch', 'items', 'customEngines', 'selectedEngineId', 'clocks',
@@ -248,10 +248,10 @@ describe('an account switch during the lossy cloud backup (A3-3)', () => {
   });
 });
 
-// Addendum A3-2: firebase.js passes the task's sessionId (ctx.sessionId) to every landing and sync
+// firebase.js passes the task's sessionId (ctx.sessionId) to every landing and sync
 // view write; _afterQuarantineLifted, not a task, passes the page's session when called and stops
 // silently on session-changed. Run on the globals store double, which keeps the same CAS.
-describe('firebase.js callers pass the session (A3-2)', () => {
+describe('firebase.js callers pass the session', () => {
   afterEach(() => {
     if (typeof globalThis._resetSession === 'function') globalThis._resetSession();
     for (const name of ['LithiumStore', 'chrome', 'fetch', 'items', 'customEngines', 'selectedEngineId', 'clocks',
@@ -275,7 +275,7 @@ describe('firebase.js callers pass the session (A3-2)', () => {
     expect(store.calls.replace.map((c) => c.sessionId)).toEqual([sessionId]);
   });
 
-  it('an upload\'s sync view write carries the task session (A1-6)', async () => {
+  it('an upload\'s sync view write carries the task session', async () => {
     const fb = loadFirebaseModule();
     await setupSignedInFirebase(fb, {
       extraRoutes: [firestorePatchRoute(() => jsonResponse(200, { updateTime: '2024-06-03T00:00:00.000000000Z' }))],
@@ -286,7 +286,7 @@ describe('firebase.js callers pass the session (A3-2)', () => {
     globalThis.items = [{ id: 'local-edit' }];
 
     expect(await fb.syncToCloud({ force: true })).toMatchObject({ ok: true });
-    // The write before the PATCH (stage 3b A2-8) and the adoption.
+    // The write before the PATCH and the adoption.
     expect(store.calls.updateSync.slice(before).map((c) => c.sessionId)).toEqual([sessionId, sessionId]);
   });
 
@@ -296,7 +296,7 @@ describe('firebase.js callers pass the session (A3-2)', () => {
     const store = globalThis.LithiumStore;
     const record = { origin: 'cloud', consent: { at: 1, rawHash: null } };
     store.quarantine = { get: () => record };
-    store.quarantineRecord = record; // the in-lock read of the 'reland' task (stage 3b A2-5)
+    store.quarantineRecord = record; // the in-lock read of the 'reland' task
     store.nextReplaceResult = { status: 'session-changed' };
     const warn = vi.mocked(console.warn);
     warn.mockClear();

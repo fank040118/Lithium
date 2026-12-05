@@ -5,7 +5,7 @@ import { bootV2, link, record } from './helpers/storeV2.js';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
-// Stage 2 Task 10: LithiumMutations, the app-domain mutators (spec §4.7, D13). Each builder returns
+// LithiumMutations, the app-domain mutators. Each builder returns
 // mutator(draft, ctx): it finds its target by id, changes only the named fields, and answers
 // { abort } when the target is gone. These tests exercise the pure functions on a plain draft
 // ("preserves a concurrent change" simulates the other page's edit by editing the draft first,
@@ -163,7 +163,7 @@ describe('addItem', () => {
     expect(d.grid_columns).toBe(4);
   });
 
-  // Defence in depth (rulings R-T11h, R-T12a): a re-run after a landed first add must not add a second copy.
+  // Defence in depth: a re-run after a landed first add must not add a second copy.
   it('is a no-op when an item with that id is already stored, at any depth and whatever its content', () => {
     for (const [id, opts] of [['b', {}], ['c', {}], ['c', { parentId: 'f' }], ['b', { targetId: 'a', action: 'after' }]]) {
       const d = draftOf();
@@ -439,10 +439,10 @@ describe('through LithiumStore.commit', () => {
   });
 });
 
-// Ruling R-T11h: only mutators whose re-run on a fresh snapshot is harmless are marked idempotent
+// Only mutators whose re-run on a fresh snapshot is harmless are marked idempotent
 // (the page offers "save again" after a write of unknown outcome only for those).
 describe('idempotent marks', () => {
-  it('marks setGridColumns, selectEngine and setClocks; never addItem (R-T12a) or addEngine (R-FIN1), the last-writer-wins item edits, moves or deletes', () => {
+  it('marks setGridColumns, selectEngine and setClocks; never addItem or addEngine, the last-writer-wins item edits, moves or deletes', () => {
     expect(M().setGridColumns(9).idempotent).toBe(true);
     expect(M().selectEngine('bing').idempotent).toBe(true);
     expect(M().addEngine({ id: 'e9', name: 'E', url: 'u' }).idempotent).toBeUndefined();

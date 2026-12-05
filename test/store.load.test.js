@@ -4,9 +4,9 @@ import { loadStoreModule, unloadStoreModule } from './helpers/loadStoreModule.js
 import { seedStoreRecords } from './helpers/seedStoreRecords.js';
 
 // LithiumStore basics that do not depend on the load matrix: status shape, subscribe, the frozen
-// snapshot, prefs (P-L3) and the load's fail-closed backstops. The lithium_data state matrix, the v1
-// / sp_ migration and quarantine creation are in store.load-v2.test.js (stage 2 Task 7); the stage-1
-// v1-loader and stage-1 field-save tests were retired with that loader in stage 2 Task 11.
+// snapshot, prefs and the load's fail-closed backstops. The lithium_data state matrix, the v1
+// / sp_ migration and quarantine creation are in store.load-v2.test.js; the tests of the old v1 loader and
+// its per-field saves were retired with that loader.
 
 const link = (over = {}) => ({ id: 'l1', type: 'link', name: 'L', url: 'https://a.test', icon: '', size: '1x1', ...over });
 const weatherCity = (over = {}) => ({ name: 'Paris', lat: 48.85, lon: 2.35, tz: 'Europe/Paris', country: 'FR', admin1: 'IDF', ...over });
@@ -171,7 +171,7 @@ describe('prefs', () => {
   });
 });
 
-describe('load fails closed (review I1)', () => {
+describe('load fails closed', () => {
   beforeEach(() => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
   });
@@ -184,7 +184,7 @@ describe('load fails closed (review I1)', () => {
     expect(store.snapshot().fields).toBeNull();
   });
 
-  it('failClosed() turns a loaded store read-failed with reason page-failed (page-side backstop, spec §17 row 28)', async () => {
+  it('failClosed() turns a loaded store read-failed with reason page-failed (page-side backstop)', async () => {
     boot(seedStoreRecords({ items: [link()] }));
     expect((await store.load()).load).toBe('ok');
     expect(store.failClosed()).toEqual({ load: 'read-failed', readOnly: true, readOnlyReason: 'page-failed', quarantined: false, pendingInit: null, canWrite: false });
@@ -194,8 +194,8 @@ describe('load fails closed (review I1)', () => {
   });
 });
 
-// Stage-1 load cases whose behaviour lives on in the v2 loader (Task 11a review, test Important 2 /
-// Minor 1), restated against lithium_data. The legacy keys are only read (D20).
+// Load cases of the old v1 loader whose behaviour lives on in the v2 loader, restated against
+// lithium_data. The legacy keys are only read.
 describe('legacy data through the v2 loader', () => {
   const stored = () => cs._data.lithium_data.fields;
 
@@ -266,7 +266,7 @@ describe('legacy data through the v2 loader', () => {
   });
 });
 
-// The localStorage adapter (store.js getArea fallback) outside the extension (Task 11a review).
+// The localStorage adapter (store.js getArea fallback) outside the extension.
 describe('without extension storage', () => {
   it('an unavailable localStorage is a no-op for the sp_ read and never throws out of load()', async () => {
     const saved = globalThis.localStorage;

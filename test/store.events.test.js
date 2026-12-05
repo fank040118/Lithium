@@ -8,10 +8,8 @@ import { granted } from './helpers/syncLockWrites.js';
 // World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
 vi.setConfig({ testTimeout: 30000 });
 
-// Stage 2 Task 9: the store's change events (spec §4.4 "通知", §6.2; D9, D17, D21, D29; R5-I2, R5-m5,
-// T8), refresh(), read-only recovery (spec §17 rows 7, 26, 28; addendum A "store fail-closed",
-// "page-side fail-closed", "unified predicate"; m7 row) and the visibility refresh. Rulings F5, F6,
-// R-T5a; Task 8 hand-off (one coherent event after a lost grant).
+// The store's change events, refresh(), read-only recovery and the visibility refresh; the one
+// coherent event after a lost grant.
 
 let h; // bootV2 handle
 let domListeners; // [target, type, fn] the store registered on document / window
@@ -70,7 +68,7 @@ function otherPageWrites(value) {
   h.hub.fire({ lithium_data: { oldValue, newValue: value } });
 }
 
-describe('one storage listener (R5-m5)', () => {
+describe('one storage listener', () => {
   it('registers exactly one onChanged listener and only handles the local area', async () => {
     const store = await loaded();
     expect(h.hub.listenerCount()).toBe(1);
@@ -105,11 +103,11 @@ describe('one storage listener (R5-m5)', () => {
   });
 });
 
-describe('own writes and D17', () => {
+describe('own writes (events after the release)', () => {
   it('events are dispatched after the lock is released, once each', async () => {
     const store = await loaded();
     const seen = [];
-    // The data lock (the sync lock the landing's caller holds is its own, stage 3b A2-4).
+    // The data lock (the sync lock the landing's caller holds is its own).
     const dataHeld = () => h.client.grants().filter((g) => g.lock === 'data').length;
     store.subscribe((e) => seen.push({ name: e.source ? `${e.type}:${e.source}` : e.type, held: dataHeld() }));
 
@@ -150,7 +148,7 @@ describe('own writes and D17', () => {
   });
 });
 
-describe('fork detection (D29)', () => {
+describe('fork detection (a write that does not chain on the one it replaced)', () => {
   it('fork event marks mine when the overwritten writer is this page', async () => {
     const store = await loaded();
     const mine = await store.commit(addItem('l2'));
@@ -241,7 +239,7 @@ describe('fork detection (D29)', () => {
     expect(store.snapshot().cid).toBe('x4');
   });
 
-  it('a lost grant judged ok dispatches one data event whose cid matches the snapshot (Task 8 hand-off)', async () => {
+  it('a lost grant judged ok dispatches one data event whose cid matches the snapshot', async () => {
     const store = await loaded(undefined, {
       failures: {
         set: async (obj, real) => {
@@ -259,7 +257,7 @@ describe('fork detection (D29)', () => {
     expect(store.snapshot().cid).toBe(result.cid);
   });
 
-  it('firefox same-value event is dropped before the fork check (E16)', async () => {
+  it('firefox same-value event is dropped before the fork check', async () => {
     world = createWorld({ storageMode: 'firefox', seed: 'firefox-same-value' });
     world.startBackground();
     const a = await openStorePage();
@@ -276,7 +274,7 @@ describe('fork detection (D29)', () => {
   });
 });
 
-describe('ordering (spec §4.4 step 3; D21)', () => {
+describe('ordering', () => {
   it('a newer record of the same incarnation is accepted without a read', async () => {
     const store = await loaded();
     const getSpy = vi.spyOn(h.cs.storage.local, 'get');
@@ -424,7 +422,7 @@ describe('sync and prefs events', () => {
   });
 });
 
-describe('quarantine events (addendum m7 row)', () => {
+describe('quarantine events', () => {
   const pending = { origin: 'local', droppedCount: 2, backupKey: 'lithium_backup_1', consent: null, at: 1 };
 
   it('another page\'s quarantine record is absorbed before the event', async () => {
@@ -477,7 +475,7 @@ describe('quarantine events (addendum m7 row)', () => {
   });
 });
 
-describe('read-only recovery (spec §17 rows 7, 26, 28)', () => {
+describe('read-only recovery', () => {
   // The first read fails; later reads work unless `state.fail` is set again.
   async function readFailed(initial = { lithium_data: record() }, extra = {}) {
     const state = { fail: true };
@@ -538,7 +536,7 @@ describe('read-only recovery (spec §17 rows 7, 26, 28)', () => {
     expect(store.status().canWrite).toBe(true);
   });
 
-  it('a recovery load whose processing throws stays read-only with zero writes (addendum A "store fail-closed")', async () => {
+  it('a recovery load whose processing throws stays read-only with zero writes', async () => {
     const { store } = await readFailed({ lithium_data: record() }, {
       get: async (keys, real) => {
         const out = await real(keys);
@@ -601,7 +599,7 @@ describe('read-only recovery (spec §17 rows 7, 26, 28)', () => {
   });
 });
 
-describe('pending initialization (ruling F5)', () => {
+describe('pending initialization', () => {
   const WAIT = 3000;
 
   it('another page\'s lithium_data event retries a pending initialization', async () => {
@@ -629,7 +627,7 @@ describe('pending initialization (ruling F5)', () => {
   });
 });
 
-describe('auth events in a batch (stage 3a A1-8, review 2 N12)', () => {
+describe('auth events in a batch', () => {
   it('an auth change and a sync change in one onChanged batch dispatch auth first', async () => {
     const authRecord = { schema: 1, inc: 'ai', seq: 1, sessionId: 's1', signedOut: true };
     await loaded({ lithium_data: record(), lithium_auth: authRecord });
@@ -650,7 +648,7 @@ describe('auth events in a batch (stage 3a A1-8, review 2 N12)', () => {
   });
 });
 
-describe('visibility (spec §4.4 末条, T8)', () => {
+describe('visibility', () => {
   function setVisibility(state) {
     Object.defineProperty(document, 'visibilityState', { get: () => state, configurable: true });
     document.dispatchEvent(new Event('visibilitychange'));
@@ -676,9 +674,9 @@ describe('visibility (spec §4.4 末条, T8)', () => {
 
     pageshow(true);
     await flush();
-    expect(order).toEqual(['checkAll', 'get', 'get']); // lithium_auth first (A1-8), then the records
+    expect(order).toEqual(['checkAll', 'get', 'get']); // lithium_auth first, then the records
     expect(store.snapshot().cid).toBe('c3+');
-    // Stage 3b A4-1: 'shown' follows the refresh's own events.
+    // 'shown' follows the refresh's own events.
     expect(h.eventNames()).toEqual(['data:refresh', 'shown']);
   });
 
@@ -694,9 +692,9 @@ describe('visibility (spec §4.4 末条, T8)', () => {
     expect(order).toEqual([]);
     setVisibility('visible');
     await flush();
-    expect(order).toEqual(['checkAll', 'get', 'get']); // lithium_auth first (A1-8), then the records
+    expect(order).toEqual(['checkAll', 'get', 'get']); // lithium_auth first, then the records
     expect(store.status().load).toBe('ok');
-    expect(h.eventNames()).toEqual(['shown']); // only on becoming visible (A4-1)
+    expect(h.eventNames()).toEqual(['shown']); // only on becoming visible
   });
 
   it("'shown' is dispatched even when refresh fails", async () => {

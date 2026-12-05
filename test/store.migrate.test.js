@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { loadStoreModule, unloadStoreModule } from './helpers/loadStoreModule.js';
 
-// Stage 2 Task 7: LithiumMigrate.planFromLegacy (spec 8.2, "trust v1"; review I7, m3; Review Focus 1).
+// LithiumMigrate.planFromLegacy (how a v1 device's keys become records, and when v1 state is trusted).
 
 const link = (over = {}) => ({ id: 'l1', type: 'link', name: 'L', url: 'https://a.test', icon: '', size: '1x1', ...over });
 const city = (over = {}) => ({ name: 'Paris', lat: 48.85, lon: 2.35, tz: 'Europe/Paris', country: 'FR', admin1: 'IDF', ...over });
@@ -36,7 +36,7 @@ const signedIn = (over = {}) => ({
   ...over,
 });
 
-describe('planFromLegacy: record shape (spec 8.2, F1)', () => {
+describe('planFromLegacy: record shape', () => {
   it('takes rev from _fb_edit_rev + 1 and editTs from _fb_local_edit_ts, new inc and anc = [cid]', () => {
     const p = plan(signedIn({ _fb_synced_rev: 1 }));
     const rec = p.set.lithium_data;
@@ -54,7 +54,7 @@ describe('planFromLegacy: record shape (spec 8.2, F1)', () => {
       .toMatchObject({ rev: 1, editTs: 0 });
   });
 
-  it('over a broken lithium_data that still has a cid, chains by n5 and backs the old value up', () => {
+  it('over a broken lithium_data that still has a cid, chains on it and backs the old value up', () => {
     const broken = { cid: 'old', rev: 7, inc: 'i0', anc: 'nope' };
     const p = plan({ ...signedIn(), lithium_data: broken });
     expect(p.set.lithium_data).toMatchObject({ rev: 8, base: 'old', inc: 'i0' });
@@ -64,12 +64,12 @@ describe('planFromLegacy: record shape (spec 8.2, F1)', () => {
   });
 });
 
-describe('planFromLegacy: trust v1 (spec 8.2)', () => {
+describe('planFromLegacy: trust v1', () => {
   it('clean v1 whose content the migration did not change: syncedCid is the new cid', () => {
     const p = plan(signedIn());
     expect(p.syncedCid).toBe(p.set.lithium_data.cid);
     expect(p.set.lithium_data.anc).toEqual([p.syncedCid]);
-    // Stage 3b (A0-2): the sync record at level 3 in the same set, not the transit record.
+    // The sync record at level 3 in the same set, not the transit record.
     expect(p.set.lithium_sync).toEqual({
       schema: 1, inc: expect.any(String), seq: 1, baseUid: 'u1', baseline: { kind: 'known', raw: RAW_TIME }, syncedCid: p.syncedCid,
       pending: null, hold: null, inflight: null, writer: 'page',
@@ -90,7 +90,7 @@ describe('planFromLegacy: trust v1 (spec 8.2)', () => {
     ['baseline uid of another account', { _fb_sync_baseline_uid: 'u2' }],
     ['no baseline uid', { _fb_sync_baseline_uid: undefined }],
     ['unknown baseline (no keys)', { _fb_cloud_update_time: undefined, _fb_cloud_sync_ts: undefined }],
-    ['baseline failing the I1 check', { _fb_cloud_sync_ts: RAW_MS + 1 }],
+    ['baseline whose sync ts does not match its raw', { _fb_cloud_sync_ts: RAW_MS + 1 }],
   ])('premise broken (%s): syncedCid is null', (_name, over) => {
     const p = plan(signedIn(over));
     expect(p.syncedCid).toBeNull();
@@ -131,7 +131,7 @@ describe('planFromLegacy: trust v1 (spec 8.2)', () => {
   });
 });
 
-describe('planFromLegacy: pristine (overview P3)', () => {
+describe('planFromLegacy: pristine', () => {
   const defaults = () => globalThis.LithiumNormalize.normalize({}, 'local').fields;
 
   it('pristine requires zero edit rev and default content', () => {
@@ -168,13 +168,13 @@ describe('planFromLegacy: what it writes', () => {
     expect(p.fields.items).toEqual([link()]);
   });
 
-  it('baseline uid seed is planned into lithium_sync.baseUid when _fb_uid exists without a baseline uid (review I7, A0-2)', () => {
+  it('baseline uid seed is planned into lithium_sync.baseUid when _fb_uid exists without a baseline uid', () => {
     const p = plan(signedIn({ _fb_sync_baseline_uid: undefined }));
     expect(p.set.lithium_sync.baseUid).toBe('u1');
     expect(p.set).not.toHaveProperty('_fb_sync_baseline_uid');
     expect(plan(signedIn()).set.lithium_sync.baseUid).toBe('u1');
     expect(plan({ startpage_items: [link()] }).set.lithium_sync.baseUid).toBeNull();
-    // An existing lithium_auth: no seed (the stored auth decides, as in stage 2).
+    // An existing lithium_auth: no seed (the stored auth decides).
     expect(plan({ ...signedIn({ _fb_sync_baseline_uid: undefined }), lithium_auth: { schema: 1 } }).set.lithium_sync.baseUid).toBeNull();
   });
 
@@ -187,7 +187,7 @@ describe('planFromLegacy: what it writes', () => {
     expect(p.set.lithium_data.fields.items).toEqual([link()]);
   });
 
-  it('a transit record (stage 2) is the sync record\'s source, as in the level-3 completion', () => {
+  it('a transit record is the sync record\'s source, as in the level-3 completion', () => {
     const transit = { schema: 1, syncedCid: 'x', baselineInvalid: true };
     const p = plan({ ...signedIn(), lithium_sync_transit: transit });
     expect(p.set).not.toHaveProperty('lithium_sync_transit');
@@ -216,7 +216,7 @@ describe('planFromLegacy: what it writes', () => {
   });
 });
 
-describe('Review Focus 1: half-present v1 keys', () => {
+describe('half-present v1 keys', () => {
   it('migrates half-present v1 keys without loss', () => {
     // startpage_items without _fb_edit_rev: items kept, rev 1, trust decided on the baseline.
     const a = plan({ startpage_items: [link()], _fb_uid: 'u1', _fb_sync_baseline_uid: 'u1', _fb_cloud_update_time: RAW_TIME, _fb_cloud_sync_ts: RAW_MS });

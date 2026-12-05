@@ -3,8 +3,7 @@ import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { loadStoreModule, unloadStoreModule } from './helpers/loadStoreModule.js';
 import { bootV2, NOW, link, defaults, record, atLevel, LEVEL } from './helpers/storeV2.js';
 
-// Stage 3a Task 1: the auth record lithium_auth (spec §4.2, §4.3 updateAuth and the auth rows of
-// the load matrix, §4.5; D8, D9, D17, D20, D21, D22), addendum A0-1, A0-2, A1-2 .. A1-9.
+// The auth record lithium_auth: updateAuth, the auth rows of the load matrix, and the auth events.
 // Token values here are fakes; tests check them only where the record must carry them through.
 
 let h; // bootV2 handle
@@ -50,13 +49,13 @@ const legacyAuth = (over = {}) => ({
 const LEGACY_KEYS = ['_fb_refresh', '_fb_uid', '_fb_email', '_fb_email_verified'];
 const RAW = '2024-05-01T10:00:00.123456Z';
 const baselineKeys = () => ({ _fb_cloud_update_time: RAW, _fb_cloud_sync_ts: Date.parse('2024-05-01T10:00:00.123Z') });
-// The sync record of a level-3 store (stage 3b): a Known baseline of u1, synced at c3.
+// The sync record of a level-3 store: a Known baseline of u1, synced at c3.
 const SYNC = Object.freeze({
   schema: 1, inc: 'si', seq: 1, baseUid: 'u1', baseline: { kind: 'known', raw: RAW }, syncedCid: 'c3',
   pending: null, hold: null, inflight: null, writer: 'p',
 });
 const syncKeys = () => ({ lithium_sync: { ...SYNC, baseline: { ...SYNC.baseline } } });
-// The same view in the stage-2 representation (the v1 keys a v1 migration reads).
+// The same view in the legacy representation (the v1 keys a v1 migration reads).
 const legacySyncKeys = () => ({ ...baselineKeys(), _fb_sync_baseline_uid: 'u1' });
 
 // A loaded store (at the current migration level unless `initial` says otherwise), with a storage
@@ -104,7 +103,7 @@ describe('the auth record (LithiumRecords)', () => {
     expect(() => R().nextAuthRecord(prev, ACCOUNT, {})).toThrow(TypeError);
   });
 
-  it('nextAuthRecord: a same-session write without emailVerified keeps the stored flag (final review m5)', () => {
+  it('nextAuthRecord: a same-session write without emailVerified keeps the stored flag', () => {
     const verified = signedInRecord({ emailVerified: true });
     const { emailVerified: _omit, ...rotated } = { ...ACCOUNT, refresh: 'fake-refresh-1b' };
     expect(R().nextAuthRecord(verified, rotated, { newSession: false, pageId: 'pg' })).toMatchObject({ emailVerified: true, refresh: 'fake-refresh-1b' });
@@ -131,7 +130,7 @@ describe('the auth record (LithiumRecords)', () => {
   });
 });
 
-describe('planAuthFromLegacy (A1-3)', () => {
+describe('planAuthFromLegacy', () => {
   it('signed-in legacy keys plan a signed-in record with a new sessionId; missing ones a signed-out shell', () => {
     const p = M().planAuthFromLegacy(legacyAuth(), { pageId: 'pg' });
     expect(p.record).toMatchObject({ schema: 1, seq: 1, ...ACCOUNT, writer: 'pg' });
@@ -158,7 +157,7 @@ describe('planAuthFromLegacy (A1-3)', () => {
   });
 });
 
-describe('load: the auth completion (A1-2, A0-1, D20)', () => {
+describe('load: the auth completion', () => {
   it('legacy auth keys migrate once into a signed-in record with a fresh sessionId', async () => {
     h = bootV2({ startpage_items: [link()], ...legacyAuth() }, { onChanged: 'chrome' });
     await h.store.load();
@@ -168,7 +167,7 @@ describe('load: the auth completion (A1-2, A0-1, D20)', () => {
     expect(auth).toMatchObject({ schema: 1, seq: 1, ...ACCOUNT });
     expect(auth.sessionId).toEqual(expect.any(String));
     expect(h.store.readAuth()).toEqual({ state: 'signed-in', sessionId: auth.sessionId, ...ACCOUNT, unsupported: false });
-    // D20: the legacy keys stay (deleted only by a sign-out).
+    // The legacy keys stay (deleted only by a sign-out).
     expect(h.cs._data).toMatchObject(legacyAuth());
     expect(h.removeSpy).not.toHaveBeenCalled();
 
@@ -200,12 +199,12 @@ describe('load: the auth completion (A1-2, A0-1, D20)', () => {
     expect(h.setSpy).toHaveBeenCalledTimes(1);
     set = h.setSpy.mock.calls[0][0];
     expect(set).toHaveProperty('lithium_auth');
-    expect(set.lithium_sync.baseUid).toBe('u1'); // stage 3b: the seed goes into lithium_sync (A0-2)
+    expect(set.lithium_sync.baseUid).toBe('u1'); // the seed goes into lithium_sync
     expect(set).not.toHaveProperty('_fb_sync_baseline_uid');
   });
 
   it('migration level is MIGRATION_LEVEL while the data schema stays 1', async () => {
-    expect(R().MIGRATION_LEVEL).toBe(3); // stage 3b: lithium_sync (A0-2)
+    expect(R().MIGRATION_LEVEL).toBe(3); // includes lithium_sync
     expect(R().SCHEMA).toBe(1);
     h = bootV2({ startpage_items: [link()] });
     await h.store.load();
@@ -215,7 +214,7 @@ describe('load: the auth completion (A1-2, A0-1, D20)', () => {
     h = bootV2({});
     await h.store.load();
     expect(h.cs._data.lithium_migration).toMatchObject({ from: 'fresh', to: R().MIGRATION_LEVEL });
-    expect(h.cs._data).not.toHaveProperty('lithium_auth'); // fresh writes no signed-out shell (A1-5)
+    expect(h.cs._data).not.toHaveProperty('lithium_auth'); // fresh writes no signed-out shell
     expect(h.store.readAuth()).toEqual({ state: 'signed-out', sessionId: null, unsupported: false });
   });
 
@@ -223,14 +222,14 @@ describe('load: the auth completion (A1-2, A0-1, D20)', () => {
     h = bootV2({ lithium_data: record(), lithium_migration: { from: 'v1', to: 1, at: 1 }, ...legacyAuth() }, { onChanged: 'chrome' });
     expect(await h.store.load()).toMatchObject({ load: 'ok', canWrite: true, pendingInit: null });
     expect(h.setSpy).toHaveBeenCalledTimes(1);
-    // The data record is not rewritten; lithium_sync is completed in the same set (stage 3b A0-2).
+    // The data record is not rewritten; lithium_sync is completed in the same set.
     expect(h.setKeys()).toEqual(['lithium_auth', 'lithium_migration', 'lithium_sync']);
     expect(h.cs._data.lithium_migration).toEqual({ from: 'v1', to: 3, at: expect.any(Number) });
     expect(h.cs._data.lithium_data).toEqual(record());
     expect(h.store.snapshot().cid).toBe('c3');
     expect(h.store.readAuth()).toMatchObject({ state: 'signed-in', uid: 'u1', sessionId: h.cs._data.lithium_auth.sessionId });
     await flush();
-    // The own write's storage event is not reported again (D17); the load reported the view once.
+    // The own write's storage event is not reported again; the load reported the view once.
     expect(h.events.map((e) => `${e.type}:${e.source}`).filter((n) => n.startsWith('auth'))).toEqual(['auth:load']);
   });
 
@@ -301,14 +300,14 @@ describe('load: the auth completion (A1-2, A0-1, D20)', () => {
     const store = await loaded({ lithium_auth: { schema: 1, uid: 'u1' } });
     expect(store.readAuth()).toEqual({ state: 'signed-out', sessionId: null, unsupported: false });
     expect(h.cs._data.lithium_auth).toEqual({ schema: 1, uid: 'u1' });
-    // updateAuth compares null with null (A1-5) and writes a valid record over it.
+    // updateAuth compares null with null and writes a valid record over it.
     expect(await store.updateAuth(ACCOUNT, { expectSessionId: null, newSession: true })).toMatchObject({ status: 'ok' });
     expect(R().isValidAuthRecord(h.cs._data.lithium_auth)).toBe(true);
     expect(h.cs._data.lithium_auth.seq).toBe(1);
   });
 });
 
-describe('load: lock outcomes of the auth completion (A1-4, A1-9)', () => {
+describe('load: lock outcomes of the auth completion', () => {
   const WAIT = 100;
   let other;
 
@@ -342,7 +341,7 @@ describe('load: lock outcomes of the auth completion (A1-4, A1-9)', () => {
     expect(h.store.readAuth().sessionId).toBe(planned.sessionId);
   });
 
-  it('readSyncView does not report the planned session while the completion is pending (N9)', async () => {
+  it('readSyncView does not report the planned session while the completion is pending', async () => {
     await bootBusy({ lithium_data: record(), lithium_migration: { from: 'v1', to: 1, at: 1 }, ...legacyAuth() });
     expect(h.store.readAuth().sessionId).toEqual(expect.any(String));
     expect((await h.store.readSyncView()).authSessionId).toBeNull();
@@ -364,7 +363,7 @@ describe('load: lock outcomes of the auth completion (A1-4, A1-9)', () => {
   it('pending initialization writes nothing once the page failed closed during its lock wait', async () => {
     await bootBusy({ startpage_items: [link()], ...legacyAuth() });
     expect(h.store.status().pendingInit).toBe('migration');
-    // The page fails closed while the retry's write waits for its lease check (A1-9).
+    // The page fails closed while the retry's write waits for its lease check.
     const realGuarded = h.client.guardedWrite;
     h.client.guardedWrite = (grants, fn) => {
       h.store.failClosed();
@@ -378,7 +377,7 @@ describe('load: lock outcomes of the auth completion (A1-4, A1-9)', () => {
   });
 });
 
-describe('updateAuth (A1-6; D8, D22, §4.5)', () => {
+describe('updateAuth', () => {
   it('updateAuth with a stale expectSessionId is session-changed with zero writes', async () => {
     const store = await loaded({ lithium_auth: signedInRecord(), ...syncKeys() });
     expect(await store.updateAuth({ ...ACCOUNT, refresh: 'fake-refresh-1b' }, { expectSessionId: 'stale', newSession: false }))
@@ -397,7 +396,7 @@ describe('updateAuth (A1-6; D8, D22, §4.5)', () => {
     expect(h.cs._data.lithium_auth).toMatchObject({ inc: 'ai', seq: 4, sessionId: 's1', refresh: 'fake-refresh-1b' });
     expect(store.readAuth()).toMatchObject({ state: 'signed-in', sessionId: 's1', refresh: 'fake-refresh-1b' });
     await flush();
-    expect(authEvents()).toEqual([{ type: 'auth', source: 'self', sessionId: 's1', state: 'signed-in' }]); // D17: once
+    expect(authEvents()).toEqual([{ type: 'auth', source: 'self', sessionId: 's1', state: 'signed-in' }]); // once
   });
 
   it('an equal auth write is unchanged with zero writes', async () => {
@@ -589,7 +588,7 @@ describe('updateAuth (A1-6; D8, D22, §4.5)', () => {
     const out = await store.updateAuth({ ...ACCOUNT, refresh: 'fake-refresh-1b' }, { expectSessionId: 's1', newSession: false });
     expect(out).toEqual({ status: 'write-unknown' });
     // The registration was revoked, so the write's own storage event (held until the frame ended)
-    // is followed like another page's (A1-8, review I3); no self event.
+    // is followed like another page's; no self event.
     failReads = false;
     await flush();
     expect(store.readAuth().refresh).toBe('fake-refresh-1b');
@@ -632,7 +631,7 @@ describe('updateAuth (A1-6; D8, D22, §4.5)', () => {
     expect(h.writes()).toBe(0);
   });
 
-  // Stage 3a Task 2 (Task 1 carry): never alongside a load in flight, whose migration reads the
+  // Never alongside a load in flight, whose migration reads the
   // legacy auth keys for its trust seed (syncedCid / baseUid) and writes the auth record.
   it('updateAuth waits for a load in flight before taking the lock', async () => {
     let release;
@@ -667,7 +666,7 @@ describe('updateAuth (A1-6; D8, D22, §4.5)', () => {
   });
 });
 
-describe('readSyncView (A1-7)', () => {
+describe('readSyncView', () => {
   it('readSyncView reports authSessionId from the same read', async () => {
     const store = await loaded({ lithium_auth: signedInRecord(), ...syncKeys() });
     const getSpy = vi.spyOn(h.cs.storage.local, 'get');
@@ -681,7 +680,7 @@ describe('readSyncView (A1-7)', () => {
   });
 });
 
-describe('auth events and refresh (A1-8; D9, D17, D21)', () => {
+describe('auth events and refresh', () => {
   const otherPageWrites = (value) => {
     const oldValue = h.cs._data.lithium_auth;
     h.cs._data.lithium_auth = value;

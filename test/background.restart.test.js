@@ -2,8 +2,8 @@ import { describe, it, expect, afterEach } from 'vitest';
 import { createWorld } from './helpers/world.js';
 import { lockPortKit } from './helpers/lockPorts.js';
 
-// Lock broker persistence and background restart (spec §4.4 "后台重启", D28, n1; plan stage 2
-// Task 4; rulings F13, R-T3a, R-T4a). The real background.js runs in the stage-0 world: its
+// Lock broker persistence and background restart.
+// The real background.js runs in the shared test world: its
 // storage.session survives killBackground(), and each startBackground() is a new instance.
 
 let world;
@@ -230,7 +230,7 @@ describe('background lock broker: dataLease persistence', () => {
     expect((await heartbeat(a, 2, [grantId])).validGrantIds).toEqual([grantId]);
   });
 
-  it('session writes never reach page storage.local listeners (R5-m5)', async () => {
+  it('session writes never reach page storage.local listeners', async () => {
     startWorld();
     const localEvents = [];
     const areas = [];
@@ -300,12 +300,12 @@ describe('background lock broker: dataLease persistence', () => {
 });
 
 describe('background lock broker: restart', () => {
-  it('B1 persistence order: new instance first grant >= old page\'s last validity + Q', async () => {
+  it('persistence order: new instance first grant >= old page\'s last validity + Q', async () => {
     startWorld();
     const { H_MS, L_MS, Q_MS } = params();
     const a = await hello('page-a');
     // Page-side log: the page's lease runs L from the send time of the request, then of every
-    // heartbeat whose ack lists the grant (rule 1; the page's own δ only shortens it).
+    // heartbeat whose ack lists the grant (the page's own δ only shortens it).
     const reqSentAt = world.clock.now();
     await request(a, 'a1', 'data', 'ha');
     const { grantId } = a.grantFor('a1');
@@ -358,7 +358,7 @@ describe('background lock broker: restart', () => {
     expect(b.grantFor('b1').at).toBe(at);
   });
 
-  it('restart wait is capped at L + Q when the wall clock was set back (R-T4b)', async () => {
+  it('restart wait is capped at L + Q when the wall clock was set back', async () => {
     let startAt = 0;
     startWorld({ before: (w) => { startAt = w.clock.now(); seedLease(w, 10 * 20000); } });
     const { L_MS, Q_MS } = params();
@@ -430,7 +430,7 @@ describe('background lock broker: restart', () => {
     expect(c.grantFor('c1').at).toBe(startAt + 1000);
   });
 
-  it('a rejected read of lithium_lock_state waits L + Q before granting either lock (R-T4a)', async () => {
+  it('a rejected read of lithium_lock_state waits L + Q before granting either lock', async () => {
     let startAt = 0;
     startWorld({ before: (w) => { startAt = w.clock.now(); w.session.failNext('get'); } });
     const { L_MS, Q_MS } = params();
@@ -447,7 +447,7 @@ describe('background lock broker: restart', () => {
     expect(c.grantFor('c1').at).toBe(startAt + L_MS + Q_MS);
   });
 
-  // Ruling R-FIN3 (final review lock m5): a session call that never settles is a failure after W.
+  // A session call that never settles is a failure after W.
   it('a start read that never settles counts as failed after W, then waits L + Q', async () => {
     let startAt = 0;
     startWorld({ before: (w) => { startAt = w.clock.now(); w.session.delayNext('get', { commitMs: Infinity }); } });
@@ -569,7 +569,7 @@ describe('background lock broker: unsettled reports across a restart', () => {
   });
 
   it('the U cap of a report received before the start read counts from the hello', async () => {
-    // A slow read, still under W (ruling R-FIN3: a read that takes W counts as failed).
+    // A slow read, still under W (a read that takes W counts as failed).
     const { b, t0, helloAt } = await restartScenario((g) => g.grantId, { readMs: 4000 });
     const { L_MS, Q_MS, U_MS } = params();
     expect(helloAt + U_MS).toBeGreaterThan(t0 + L_MS + Q_MS);
@@ -636,7 +636,7 @@ describe('background lock broker: unsettled reports across a restart', () => {
     expect(logged('unsettled report for a grant the previous instance had already handed on')).toBe(true);
   });
 
-  it('unsettled hello without unsettledGrant waits up to U (R-T3a)', async () => {
+  it('unsettled hello without unsettledGrant waits up to U', async () => {
     startWorld();
     const { U_MS } = params();
     const helloAt = world.clock.now();
