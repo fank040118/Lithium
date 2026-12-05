@@ -299,7 +299,8 @@ describe('the pending is shared by every page (S6, stage 4 A1)', () => {
     expect(pending).toMatchObject({ trigger: 'upload-precondition' });
     for (const page of [b, c]) expect(conflictOf(page)).toEqual(pending);
     const opened = [a, b, c].filter((page) => !page.document.getElementById('sync-conflict-overlay').classList.contains('hidden'));
-    expect(opened.map((page) => page.id)).toEqual([ops[0].page]);
+    // On the editing page, whichever page's upload met the 412.
+    expect(opened.map((page) => page.id)).toEqual([a.id]);
     expect(net.maxConcurrentPatches).toBe(1);
 
     c.show();

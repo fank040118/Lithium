@@ -1715,8 +1715,9 @@ function _compareSnapshots(local, cloud) {
 //     account is not this one (an account switch, the switch-empty dialog, or a first sign-in, the
 //     import ask: local data enters an account only by the user's choice), else 'conflict'. One
 //     slot: a conflict whose cloud empties becomes the import ask.
-//   initiator: the writing page's LithiumStore.pageId(): only that page opens the dialog by itself
-//     (one dialog for the profile); every page shows the sidebar's state and the badge.
+//   initiator: the LithiumStore.pageId() of the page that opens the dialog by itself (one dialog
+//     for the profile; _pendingInitiator): the writing page, or for an automatic upload's rejected
+//     PATCH the page that made the edit; every page shows the sidebar's state and the badge.
 //   info: { isAccountSwitch, localShortcutCount, localFolderCount, cloudShortcutCount,
 //     cloudFolderCount, localEditTime (ms, 0 = unknown), cloudUpdateTime (ms, 0 = none), cloudRaw,
 //     cloudState, cloudLossy, cloudBackupKey, trigger, declined? } (_conflictInfoFor). The local
@@ -1807,6 +1808,19 @@ function _reopensKeptPending(ctx, info) {
   return ctx.manual === true || info.trigger === 'sign-in' || info.trigger === 'consent';
 }
 
+// The page that opens a new pending's dialog by itself. Every page schedules the upload of any
+// edit (so an edit is still uploaded when its page closes within the debounce), so an automatic
+// upload often runs on another page than the one the user edits on, whichever page the sync lock
+// was granted to first. The pending its rejected PATCH records belongs to the user's edit: its
+// initiator is the page that wrote the local record (ctx.localWriter, the recovery pull's in-lock
+// read), which opens it when it follows the stored pending. Gone by then (closed, reloaded): no
+// page opens it by itself, and every page shows the badge. Every other pending (a pull's, or of
+// the user's own action on this page) is this page's.
+function _pendingInitiator(ctx, info) {
+  const fromEdit = ctx.kind === 'upload' && !ctx.manual && info.trigger === 'upload-precondition';
+  return fromEdit && typeof ctx.localWriter === 'string' ? ctx.localWriter : LithiumStore.pageId();
+}
+
 // Records the pending for a cloud version a pull did not land (its markCloudAbsent and
 // recordDifferent; inside a task, under the sync lock, the mirror refreshed by the pull's in-lock
 // read). Automatic uploads stop at once (the timer is cleared). Resolves:
@@ -1816,13 +1830,14 @@ function _reopensKeptPending(ctx, info) {
 //    pending without a backup key gets this pull's key (so choose-local can upload over the lossy
 //    cloud), its id and initiator kept. The counts are not merged (the mirror only follows
 //    storage). A declined flag stays (the user's answer to the same question).
-//  - 'written': a new pending, this page its initiator, in one updateSync of the task's session
-//    and grant.
-// The executor opens the dialog (ctx.notifyConflict) after 'written', and after 'kept' only when
-// _reopensKeptPending. A write not made records nothing, opens nothing and lands nothing:
-// session-changed resolves null (the caller stops), anything else throws storage-unavailable (an
-// automatic task backs off and the next pull detects it again; never 'conflict', which a choice's
-// retry would take for the stale mirror's cloud version).
+//  - 'written': a new pending, its initiator per _pendingInitiator, in one updateSync of the
+//    task's session and grant.
+// The executor opens the dialog (ctx.notifyConflict) after 'written' when this page is the
+// initiator (another initiator opens it as it follows the stored pending, _openAsInitiator), and
+// after 'kept' only when _reopensKeptPending. A write not made records nothing, opens nothing and
+// lands nothing: session-changed resolves null (the caller stops), anything else throws
+// storage-unavailable (an automatic task backs off and the next pull detects it again; never
+// 'conflict', which a choice's retry would take for the stale mirror's cloud version).
 async function _writePending(ctx, info) {
   clearTimeout(_syncTimer);
   _syncTimer = null;
@@ -1833,7 +1848,7 @@ async function _writePending(ctx, info) {
   let next = null;
   if (!sameVersion) {
     next = {
-      id: LithiumRecords.newId(), kind, uid: _uid, sessionId: ctx.sessionId, initiator: LithiumStore.pageId(),
+      id: LithiumRecords.newId(), kind, uid: _uid, sessionId: ctx.sessionId, initiator: _pendingInitiator(ctx, info),
       at: Date.now(), info,
     };
   } else if (!stored.info.cloudBackupKey && info.cloudBackupKey) {
@@ -1853,7 +1868,10 @@ async function _writePending(ctx, info) {
   }
   const outcome = sameVersion ? 'kept' : 'written';
   if (outcome === 'written') {
-    ctx.notifyConflict = true;
+    if (next.initiator === LithiumStore.pageId()) {
+      ctx.notifyConflict = true;
+      _initiatorOpenedId = next.id; // this task's notice opens it, the follow does not again
+    }
   } else if (_reopensKeptPending(ctx, info)) {
     ctx.notifyConflict = true;
     ctx.notifyTrigger = info.trigger;
@@ -2314,6 +2332,7 @@ async function _drainSyncQueue() {
       continue;
     }
     const ctx = {
+      kind: task.kind,
       epoch: task.epoch,
       // The CAS value of the task's store writes and §8 re-reads (A2-2, A2-6).
       sessionId: task.sessionId,
@@ -2333,6 +2352,8 @@ async function _drainSyncQueue() {
       switching: undefined,
       // The stored baseline account of that same read (_ctxBaselineNotOwn).
       baseUid: undefined,
+      // The page that wrote the local record, per the latest pull's in-lock read (_pendingInitiator).
+      localWriter: null,
     };
     let settle;
     try {
@@ -2358,7 +2379,7 @@ async function _drainSyncQueue() {
     if (ctx.notifyConflict && ctx.alive() && _conflictPending) {
       const info = _pendingInfo(_conflictPending);
       const notice = { ...info, trigger: ctx.notifyTrigger || info.trigger };
-      if (_pageVisible()) _notifySyncConflict(notice);
+      if (_pageVisible()) _openPendingNotice(notice);
       else _deferConflictNotice(notice, ctx);
     }
     settle();
@@ -2386,7 +2407,16 @@ function _maybeDeferredConflictNotice() {
   _deferredConflictNotice = null;
   if (deferred.epoch !== _authEpoch || deferred.sessionId !== _sessionId) return;
   if (!_conflictPending || _conflictPending.id !== deferred.notice.id) return;
-  _notifySyncConflict(deferred.notice);
+  _openPendingNotice(deferred.notice);
+}
+
+// A task's or the initiator's notice opens the dialog (the conflict hook), unless it already
+// shows that very pending: a second notice (a 'kept' re-open on top of the initiator's open)
+// would only re-render it and take the focus back.
+function _openPendingNotice(notice) {
+  const shown = _conflictDialogOpen() && _conflictInfo;
+  if (shown && shown.id === notice.id && (shown.declined === true) === (notice.declined === true)) return;
+  _notifySyncConflict(notice);
 }
 
 // Whether network sync may start on this page: it is visible.
@@ -3194,6 +3224,7 @@ async function _pullCore(ctx, {
   // than this one), from this read; and whether the baseline account is not
   // this one at all (none included): see importEmpty below.
   _noteSwitching(ctx, read.consistent);
+  ctx.localWriter = read.consistent.writer;
   const switching = _ctxSwitching(ctx);
   const baselineNotOwn = _ctxBaselineNotOwn(ctx);
   // The mirror follows this in-lock read: every decision below on the
@@ -3910,10 +3941,11 @@ async function _afterSyncEvent() {
 //    pending dropped here resumes the dirty record's upload;
 //  - another pending (a new id), or the same one turned declined, while this
 //    page's dialog is open: it is re-rendered (declined: closed, unless a
-//    choice of this page is in flight: its result closes it). Never opened
-//    by this: only the initiator page's task opens it, every other page
-//    shows the badge. A choice in flight keeps its result line and focus
-//    (_openSyncConflictDialog).
+//    choice of this page is in flight: its result closes it). A choice in
+//    flight keeps its result line and focus (_openSyncConflictDialog);
+//  - a new pending whose initiator is this page while another page's task
+//    recorded it: opened here (_openAsInitiator). Every other page shows
+//    the badge.
 function _followStoredPending(view, authSessionId, epoch) {
   if (epoch !== _authEpoch) return;
   const prev = _conflictPending;
@@ -3929,6 +3961,29 @@ function _followStoredPending(view, authSessionId, epoch) {
     else if (!_conflictResolving) _closeSyncConflictDialog();
   }
   _updateSyncUI();
+  _openAsInitiator(next, epoch);
+}
+
+// The id of the last pending this page opened by itself as its initiator (or was told to by its
+// own task, _writePending): each one opens at most once, whichever of the follows that read it
+// comes first.
+let _initiatorOpenedId = null;
+
+// A pending another page's task recorded for this page (_pendingInitiator: the upload of this
+// page's edit ran there) opens here as the task's own notice would: once per id, not over a dialog
+// already showing it (_openPendingNotice; an open one of another id the follow has just
+// re-rendered) or a choice in flight, and only where the sidebar shows the pending
+// (_shownPendingKind: not signing out, unverified or paused by a newer cloud format) and the
+// store is not quarantined (the quarantine is asked first; the badge re-asks it). A hidden
+// page opens it on 'shown', while that pending is still the stored one.
+function _openAsInitiator(p, epoch) {
+  if (p.initiator !== globalThis.LithiumStore?.pageId?.() || p.id === _initiatorOpenedId) return;
+  _initiatorOpenedId = p.id;
+  if (p.info.declined === true || _conflictResolving) return;
+  if (!_shownPendingKind() || _storeQuarantined()) return;
+  const notice = _pendingInfo(p);
+  if (_pageVisible()) _openPendingNotice(notice);
+  else _deferConflictNotice(notice, { epoch, sessionId: _sessionId });
 }
 
 // The re-check of a mirrored pending after a failed view read (a read that

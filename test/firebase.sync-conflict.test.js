@@ -1258,8 +1258,10 @@ describe('startup re-popup', () => {
       const stored = fb.fbGetSyncConflict();
       conflictHook.mockClear();
 
-      // "reload": re-eval the module against the same storage, then re-init.
+      // "reload": re-eval the module against the same storage, then re-init. A reloaded page is a
+      // new page (a new pageId): it is not the pending's initiator.
       const fb2 = loadFirebaseModule();
+      globalThis.LithiumStore.pageId = () => 'reloaded-page';
       globalThis.onSyncConflict = conflictHook;
       await fb2.fbInit();
 

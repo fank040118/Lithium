@@ -60,7 +60,8 @@ async function signedInPages(n) {
 }
 
 // Another device wrote the cloud, then pages[0] edits: whichever page's upload runs first records
-// the pending. Returns the initiator (`opener`) and the other pages.
+// the pending, and its initiator (`opener`) is the editing page, pages[0], either way. Returns it and
+// the other pages.
 async function sharedConflict(n) {
   const { world, pages } = await signedInPages(n);
   world.cloud.setDoc(S.UID, S.docFields([L1, L2, L3]));
@@ -70,8 +71,8 @@ async function sharedConflict(n) {
   await idle(world, pages);
   const pending = storedSync(world).pending;
   expect(pending).not.toBeNull();
-  const opener = pages.find((p) => pageIdOf(p) === pending.initiator);
-  expect(opener).toBeDefined();
+  expect(pending.initiator).toBe(pageIdOf(pages[0]));
+  const opener = pages[0];
   return { world, pages, opener, others: pages.filter((p) => p !== opener), pending, req0 };
 }
 
@@ -592,5 +593,210 @@ describe('the real sync lock across pages', () => {
       expect(dialogOpen(page)).toBe(false);
       expect(badgeShown(page)).toBe(false);
     }
+  });
+});
+
+// The real-browser case (Brave): every page schedules the upload of an edit (so one closed within
+// the debounce is still uploaded), and the page that wins the sync lock is often not the one that
+// edited. A pending recorded by an automatic upload's rejected PATCH goes to the page that wrote
+// the local record (lithium_data.writer): that page opens the dialog when it follows the stored
+// pending, the winner shows only the badge. Pull and manual tasks keep their own page.
+describe('the dialog opens on the editing page whichever page uploads', () => {
+  const badgeShown = (page) => !page.document.getElementById('sync-alert-badge').classList.contains('hidden');
+  // Counts the conflict hook's calls (each one is a dialog opened, or re-rendered, on its own).
+  const countOpens = (page) => page.run(`globalThis.__opens = [];
+    (() => { const open = onSyncConflict; onSyncConflict = (info) => { __opens.push(info.id); return open(info); }; })();`);
+  const opens = (page) => json(page, '__opens');
+
+  // Another device wrote the cloud; A edits and its own debounced upload is cancelled, so B's upload
+  // of A's edit (scheduled by B's data event) is the one that meets the 412 and records the pending.
+  async function editOnAUploadOnB(n, { hideA = false, closeA = false, prepareA = null } = {}) {
+    const { world, pages } = await signedInPages(n);
+    for (const page of pages) countOpens(page);
+    world.cloud.setDoc(S.UID, S.docFields([L1, L2, L3]));
+    const [a, b] = pages;
+    const w0 = world.storage.writes.length;
+    await S.runSettled(world, a, editItem('l1', { name: 'Local' }));
+    a.run('clearTimeout(_syncTimer); _syncTimer = null;');
+    if (prepareA) a.run(prepareA);
+    if (hideA) a.hide();
+    if (closeA) a.close();
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    await idle(world, closeA ? pages.slice(1) : pages);
+    const pending = storedSync(world).pending;
+    expect(pending).toMatchObject({ kind: 'conflict', info: { trigger: 'upload-precondition' } });
+    // B wrote it.
+    expect(syncWritesBy(world, b, w0).some((w) => w.keys.includes('lithium_sync'))).toBe(true);
+    return { world, pages, a, b, pending };
+  }
+
+  it('B wins the upload race: the dialog opens on A, the editing page; B shows only the badge', async () => {
+    const { a, b, pending } = await editOnAUploadOnB(2);
+
+    expect(pending.initiator).toBe(pageIdOf(a));
+    expect(dialogOpen(a)).toBe(true);
+    expect(opens(a)).toEqual([pending.id]);
+    expect(dialogOpen(b)).toBe(false);
+    expect(opens(b)).toEqual([]);
+    expect(badgeShown(b)).toBe(true);
+  });
+
+  it('A hidden when the pending is recorded: A opens it once shown, B never', async () => {
+    const { world, a, b, pending } = await editOnAUploadOnB(2, { hideA: true });
+
+    expect(pending.initiator).toBe(pageIdOf(a));
+    expect(dialogOpen(a)).toBe(false);
+    expect(opens(a)).toEqual([]);
+    a.show();
+    await world.clock.advance(200);
+    await idle(world, [a, b]);
+
+    expect(dialogOpen(a)).toBe(true);
+    expect(opens(a)).toEqual([pending.id]);
+    expect(dialogOpen(b)).toBe(false);
+    expect(opens(b)).toEqual([]);
+  });
+
+  it('A hidden, and the pending replaced before A is shown: the deferred open is dropped', async () => {
+    const { world, a, b, pending } = await editOnAUploadOnB(2, { hideA: true });
+    // A newer cloud version, recorded by B's manual pull (B's own: it opens there).
+    world.cloud.setDoc(S.UID, S.docFields([L1, L2, L3, { ...L3, id: 'l4', name: 'Four' }]));
+    await S.runSettled(world, b, "syncFromCloud({ mode: 'forced', trigger: 'manual-pull', manual: true })");
+    await world.clock.advance(200);
+    const next = storedSync(world).pending;
+    expect(next.id).not.toBe(pending.id);
+    expect(next.initiator).toBe(pageIdOf(b));
+
+    a.show();
+    await world.clock.advance(200);
+    await idle(world, [a, b]);
+
+    expect(opens(a)).toEqual([]);
+    expect(dialogOpen(a)).toBe(false);
+    expect(opens(b)).toEqual([next.id]);
+  });
+
+  it('A wins the race itself: its task opens the dialog once, and no later follow opens it again', async () => {
+    const { world, pages } = await signedInPages(2);
+    for (const page of pages) countOpens(page);
+    const [a, b] = pages;
+    world.cloud.setDoc(S.UID, S.docFields([L1, L2, L3]));
+    await S.runSettled(world, a, editItem('l1', { name: 'Local' }));
+    b.run('clearTimeout(_syncTimer); _syncTimer = null;'); // only A's upload runs
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    await idle(world, pages);
+    const pending = storedSync(world).pending;
+    expect(pending).toMatchObject({ initiator: pageIdOf(a), info: { trigger: 'upload-precondition' } });
+    expect(opens(a)).toEqual([pending.id]);
+
+    a.document.getElementById('sync-conflict-defer').click();
+    await S.runSettled(world, b, editItem('l2', { name: 'FromB' }));
+    await world.clock.advance(200);
+    await idle(world, pages);
+
+    expect(opens(a)).toEqual([pending.id]);
+    expect(dialogOpen(a)).toBe(false);
+    expect(opens(b)).toEqual([]);
+  });
+
+  // A's own state only (the stand-ins are set on A alone, so B's upload still runs): the same
+  // gates as a task's own notice and the badge.
+  it.each([
+    ['A is paused by a newer cloud format (the sidebar shows no pending)', '_cloudFormatTooNew = true;'],
+    ['A reads its store as quarantined (the quarantine is asked first)', '_storeQuarantined = () => true;'],
+    ['a choice is in flight on A', '_conflictResolving = true;'],
+  ])('no open on A while %s', async (_name, prepareA) => {
+    const { a, b, pending } = await editOnAUploadOnB(2, { prepareA });
+
+    expect(pending.initiator).toBe(pageIdOf(a));
+    expect(opens(a)).toEqual([]);
+    expect(dialogOpen(a)).toBe(false);
+    expect(opens(b)).toEqual([]);
+  });
+
+  it('the editing page closed before the upload: no page opens the dialog, every page shows the badge, a click opens it', async () => {
+    const { a, pages: [, b, c], pending } = await editOnAUploadOnB(3, { closeA: true });
+
+    expect(pending.initiator).toBe(pageIdOf(a));
+    for (const page of [b, c]) {
+      expect(opens(page)).toEqual([]);
+      expect(dialogOpen(page)).toBe(false);
+      expect(badgeShown(page)).toBe(true);
+    }
+    b.document.getElementById('sync-alert-badge').click();
+    expect(dialogOpen(b)).toBe(true);
+    expect(json(b, '_conflictInfo.id')).toBe(pending.id);
+  });
+
+  it.each([
+    ['manual pull', "syncFromCloud({ mode: 'forced', trigger: 'manual-pull', manual: true })", 'manual-pull'],
+    ['manual upload', 'syncToCloud({ force: true })', 'upload-precondition'],
+  ])('a %s on B over A\'s edit records the pending as B\'s, and opens it on B', async (_name, code, trigger) => {
+    const { world, pages } = await signedInPages(2);
+    for (const page of pages) countOpens(page);
+    const [a, b] = pages;
+    world.cloud.setDoc(S.UID, S.docFields([L1, L2, L3]));
+    await S.runSettled(world, a, editItem('l1', { name: 'Local' }));
+    a.run('clearTimeout(_syncTimer); _syncTimer = null;');
+
+    await S.runSettled(world, b, code);
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    await idle(world, pages);
+
+    const pending = storedSync(world).pending;
+    expect(pending).toMatchObject({ kind: 'conflict', initiator: pageIdOf(b), info: { trigger } });
+    expect(opens(b)).toEqual([pending.id]);
+    expect(opens(a)).toEqual([]);
+    expect(dialogOpen(a)).toBe(false);
+  });
+
+  it('an automatic pull on B records its pending as B\'s', async () => {
+    const { world, pages } = await signedInPages(2);
+    for (const page of pages) countOpens(page);
+    const [a, b] = pages;
+    world.cloud.setDoc(S.UID, S.docFields([L1, L2, L3]));
+    await S.runSettled(world, a, editItem('l1', { name: 'Local' }));
+    a.run('clearTimeout(_syncTimer); _syncTimer = null;');
+
+    await S.runSettled(world, b, "syncFromCloud({ mode: 'forced', trigger: 'shown' })");
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    await idle(world, pages);
+
+    const pending = storedSync(world).pending;
+    expect(pending).toMatchObject({ kind: 'conflict', initiator: pageIdOf(b), info: { trigger: 'shown' } });
+    expect(opens(b)).toEqual([pending.id]);
+    expect(opens(a)).toEqual([]);
+  });
+
+  it('no second open on A: its own upload, a manual pull and a sign-in pull find the pending A already shows', async () => {
+    const { world, a, b, pending } = await editOnAUploadOnB(2);
+    expect(opens(a)).toEqual([pending.id]);
+    const req0 = world.cloud.requests.length;
+
+    // A's own automatic upload stops at its guard (the pending is stored).
+    expect(await S.runSettled(world, a, 'syncToCloud()')).toMatchObject({ skipped: true, reason: 'conflict-pending' });
+    // A manual and a sign-in pull find the same version ('kept') while A's dialog shows it.
+    await S.runSettled(world, a, "syncFromCloud({ mode: 'forced', trigger: 'manual-pull', manual: true })");
+    await S.runSettled(world, a, "syncFromCloud({ mode: 'forced', trigger: 'sign-in' })");
+    // Another follow of the same stored pending (a data event re-reads the view).
+    await S.runSettled(world, b, editItem('l2', { name: 'FromB' }));
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    await idle(world, [a, b]);
+
+    expect(cloudOps(world, req0)).toEqual(['GET', 'GET']);
+    expect(storedSync(world).pending).toMatchObject({ id: pending.id });
+    expect(opens(a)).toEqual([pending.id]);
+    expect(opens(b)).toEqual([]);
+
+    // After 「稍后处理」 a later follow of the same pending does not open it again (once per id)…
+    a.document.getElementById('sync-conflict-defer').click();
+    expect(dialogOpen(a)).toBe(false);
+    await S.runSettled(world, b, editItem('l2', { name: 'FromB again' }));
+    await world.clock.advance(200);
+    expect(opens(a)).toEqual([pending.id]);
+    // …but the user's own manual pull does.
+    await S.runSettled(world, a, "syncFromCloud({ mode: 'forced', trigger: 'manual-pull', manual: true })");
+    expect(opens(a)).toEqual([pending.id, pending.id]);
+    expect(dialogOpen(a)).toBe(true);
   });
 });
