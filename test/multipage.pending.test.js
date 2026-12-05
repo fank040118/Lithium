@@ -741,18 +741,134 @@ describe('the dialog opens on the editing page whichever page uploads', () => {
     expect(opens(b)).toEqual([]);
   });
 
-  it('the editing page closed before the upload: no page opens the dialog, every page shows the badge, a click opens it', async () => {
+  it('the editing page closed before the upload: the uploading page takes the pending and opens it, the others show the badge', async () => {
     const { a, pages: [, b, c], pending } = await editOnAUploadOnB(3, { closeA: true });
 
-    expect(pending.initiator).toBe(pageIdOf(a));
-    for (const page of [b, c]) {
-      expect(opens(page)).toEqual([]);
-      expect(dialogOpen(page)).toBe(false);
-      expect(badgeShown(page)).toBe(true);
-    }
-    b.document.getElementById('sync-alert-badge').click();
+    // The broker has no port of A any more: the writer is not live, so B is the initiator.
+    expect(pending.initiator).not.toBe(pageIdOf(a));
+    expect(pending.initiator).toBe(pageIdOf(b));
+    expect(opens(b)).toEqual([pending.id]);
     expect(dialogOpen(b)).toBe(true);
-    expect(json(b, '_conflictInfo.id')).toBe(pending.id);
+    expect(opens(c)).toEqual([]);
+    expect(dialogOpen(c)).toBe(false);
+    expect(badgeShown(c)).toBe(true);
+  });
+
+  it('a single tab reloaded within the debounce: the reloaded page meets the 412 and opens the dialog', async () => {
+    const { world, pages: [old] } = await signedInPages(1);
+    const oldId = pageIdOf(old);
+    await S.runSettled(world, old, editItem('l1', { name: 'Local' }));
+    old.close(); // reloaded before its debounced upload ran
+    const page = await world.openPage();
+    countOpens(page);
+    // The new page's startup pull found the cloud unchanged; another device writes before its PATCH.
+    world.cloud.setDoc(S.UID, S.docFields([L1, L2, L3]));
+    const req0 = world.cloud.requests.length;
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    await idle(world, [page]);
+
+    expect(cloudOps(world, req0)).toEqual(['PATCH', 'GET']);
+    const pending = storedSync(world).pending;
+    expect(stored(world).lithium_data.writer).toBe(oldId); // the record is still the old page's write
+    expect(pending).toMatchObject({ initiator: pageIdOf(page), info: { trigger: 'upload-precondition' } });
+    expect(opens(page)).toEqual([pending.id]);
+    expect(dialogOpen(page)).toBe(true);
+  });
+
+  it('the writer is the page that wrote the record at the 412, not at the task\'s first pull', async () => {
+    const { world, pages } = await signedInPages(3);
+    for (const page of pages) countOpens(page);
+    const [a, b, c] = pages;
+    // B's memory stands in for an Unknown baseline, so its upload pulls first (the cloud is still
+    // the synced version: nothing to record). Between that pull and the PATCH, C edits and another
+    // device writes: the PATCH carries C's record and meets the 412.
+    b.run("_cloudBaseline = { kind: 'unknown' };");
+    b.window.__beforePatch = () => {
+      world.cloud.setDoc(S.UID, S.docFields([L1, L2, L3]));
+      c.run(editItem('l2', { name: 'FromC' }));
+      c.run('clearTimeout(_syncTimer); _syncTimer = null;');
+    };
+    b.run(`(() => { const push = _pushCore; let once = false;
+      _pushCore = async (...args) => {
+        if (!once) { once = true; __beforePatch(); await new Promise((r) => setTimeout(r, 500)); }
+        return push(...args);
+      }; })();`);
+    const req0 = world.cloud.requests.length;
+    await S.runSettled(world, a, editItem('l1', { name: 'Local' }));
+    a.run('clearTimeout(_syncTimer); _syncTimer = null;');
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    c.run('clearTimeout(_syncTimer); _syncTimer = null;');
+    await idle(world, pages);
+
+    expect(cloudOps(world, req0)).toEqual(['GET', 'PATCH', 'GET']);
+    expect(stored(world).lithium_data.writer).toBe(pageIdOf(c));
+    const pending = storedSync(world).pending;
+    expect(pending).toMatchObject({ initiator: pageIdOf(c), info: { trigger: 'upload-precondition' } });
+    expect(opens(c)).toEqual([pending.id]);
+    expect(opens(a)).toEqual([]);
+    expect(opens(b)).toEqual([]);
+  });
+
+  it('A\'s own task mirrors the pending before A\'s follow reads it: the follow still opens it', async () => {
+    const { world, pages } = await signedInPages(2);
+    for (const page of pages) countOpens(page);
+    const [a, b] = pages;
+    world.cloud.setDoc(S.UID, S.docFields([L1, L2, L3]));
+    // A's event-driven view reads wait until released (a slow read); its upload task's in-lock
+    // read is not one of them and mirrors the pending first.
+    a.run(`globalThis.__holdView = false; (() => { const read = _readSyncViewResult;
+      _readSyncViewResult = async (...args) => {
+        while (__holdView) await new Promise((r) => setTimeout(r, 50));
+        return read(...args);
+      }; })();`);
+    await S.runSettled(world, a, editItem('l1', { name: 'Local' }));
+    a.run('clearTimeout(_syncTimer); _syncTimer = null; __holdView = true;');
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    await idle(world, [b]);
+    const pending = storedSync(world).pending;
+    expect(pending).toMatchObject({ initiator: pageIdOf(a) });
+    expect(opens(a)).toEqual([]);
+
+    expect(await S.runSettled(world, a, 'syncToCloud()')).toMatchObject({ skipped: true, reason: 'conflict-pending' });
+    expect(conflictOf(a)).toMatchObject({ id: pending.id }); // mirrored by the task's read
+    expect(opens(a)).toEqual([]);
+    a.run('__holdView = false;');
+    await world.clock.advance(500);
+
+    expect(opens(a)).toEqual([pending.id]);
+    expect(dialogOpen(a)).toBe(true);
+  });
+
+  it.each([
+    ['A\'s own follow', false],
+    ['A\'s own task', true],
+  ])('a deferred open (%s) checks the gates again at \'shown\'', async (_name, ownTask) => {
+    const { world, pages } = await signedInPages(2);
+    for (const page of pages) countOpens(page);
+    const [a, b] = pages;
+    world.cloud.setDoc(S.UID, S.docFields([L1, L2, L3]));
+    await S.runSettled(world, a, editItem('l1', { name: 'Local' }));
+    (ownTask ? b : a).run('clearTimeout(_syncTimer); _syncTimer = null;');
+    if (ownTask) {
+      // A's task is past its hidden check when A turns hidden: its notice waits for 'shown'.
+      a.run(`(() => { const push = _pushCore; let once = false;
+        _pushCore = async (...args) => { if (!once) { once = true; document.__hide(); } return push(...args); }; })();`);
+      a.document.__hide = () => a.hide();
+    } else {
+      a.hide();
+    }
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    await idle(world, [b]);
+    const pending = storedSync(world).pending;
+    expect(pending).toMatchObject({ initiator: pageIdOf(a) });
+    expect(opens(a)).toEqual([]);
+
+    a.run('_cloudFormatTooNew = true;'); // a newer cloud format seen while hidden
+    a.show();
+    await world.clock.advance(500);
+
+    expect(opens(a)).toEqual([]);
+    expect(dialogOpen(a)).toBe(false);
   });
 
   it.each([
