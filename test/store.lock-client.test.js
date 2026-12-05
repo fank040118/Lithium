@@ -842,4 +842,26 @@ describe('queryPage', () => {
     expect(result(a, 'none')).toBe(false);
     expect(sent(a, 'page-query').map((m) => m.pageId)).toEqual(['PAGE', 'nobody']);
   });
+
+  it('a query the broker never answers settles null after 1 s, and leaves nothing waiting', async () => {
+    startWorld('query-page-timeout');
+    const a = await openClientPage();
+    expect((await acquire(a, 'g', 'sync', 'ha')).status).toBe('granted');
+    expect(get(a, 'client.state()')).toBe('ready');
+    world.runtime.dropNext('toBackground', 1);
+    a.run('R.q = "pending"; client.queryPage("PAGE").then((v) => { R.q = v; });');
+    await flush();
+    expect(sent(a, 'page-query')).toHaveLength(1);
+
+    await world.clock.advance(999);
+    expect(result(a, 'q')).toBe('pending');
+    await world.clock.advance(1);
+    expect(result(a, 'q')).toBeNull();
+    // Settled once: nothing of it is left to answer later, and the next query is answered as usual.
+    a.run('client.queryPage("PAGE").then((v) => { R.next = v; });');
+    await flush();
+    expect(result(a, 'next')).toBe(true);
+    expect(result(a, 'q')).toBeNull();
+    expect(get(a, 'client.state()')).toBe('ready');
+  });
 });

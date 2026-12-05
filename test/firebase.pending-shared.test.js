@@ -763,3 +763,32 @@ describe('a hidden page neither runs a task nor opens a dialog (A1-7)', () => {
     expect(net.gets).toBe(gets);
   });
 });
+
+// The writer of the local record opens an automatic upload's pending only while the lock broker
+// says its page is open; when it cannot tell (null) or says no, this page keeps it and opens it.
+describe('an automatic upload\'s pending and the writer page\'s liveness', () => {
+  const PRECONDITION = () => jsonResponse(400, { error: { status: 'FAILED_PRECONDITION', message: 'FAILED_PRECONDITION' } });
+
+  it.each([
+    ['cannot tell (null)', null, 'self'],
+    ['is gone (false)', false, 'self'],
+    ['is open (true)', true, 'writer'],
+  ])('when the writer page %s, the 412 recovery\'s pending is %s\'s', async (_name, live, owner) => {
+    vi.useFakeTimers();
+    const fb = loadFirebaseModule();
+    const { storage, store, conflictHook } = await signedIn(fb, { patch: PRECONDITION });
+    const consistent = store.readConsistent;
+    store.readConsistent = async () => ({ ...(await consistent()), writer: 'writer-page' });
+    const asked = [];
+    store.pageLive = async (pageId) => { asked.push(pageId); return live; };
+    dirtyLocal();
+
+    await fb.syncToCloud();
+
+    const pending = storedSync(storage).pending;
+    expect(pending).toMatchObject({ kind: 'conflict', info: { trigger: 'upload-precondition' } });
+    expect(asked).toEqual(['writer-page']);
+    expect(pending.initiator).toBe(owner === 'self' ? store.pageId() : 'writer-page');
+    expect(conflictHook).toHaveBeenCalledTimes(owner === 'self' ? 1 : 0);
+  });
+});

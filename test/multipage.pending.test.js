@@ -754,6 +754,32 @@ describe('the dialog opens on the editing page whichever page uploads', () => {
     expect(badgeShown(c)).toBe(true);
   });
 
+  // The writer is alive but its port is gone, so the broker cannot vouch for it: the uploading page
+  // keeps the pending and opens it (the pre-fix behaviour), rather than nobody opening it.
+  it.each([
+    ['the background was killed (A has not reconnected)', (world) => world.killBackground(), null],
+    ['A was put in the bfcache', (world, a) => a.bfcacheLeave(), (a) => a.bfcacheRestore()],
+  ])('the writer reads as not live when %s: the dialog opens on the uploading page', async (_name, drop, restore) => {
+    const { world, pages } = await signedInPages(2);
+    for (const page of pages) countOpens(page);
+    const [a, b] = pages;
+    world.cloud.setDoc(S.UID, S.docFields([L1, L2, L3]));
+    await S.runSettled(world, a, editItem('l1', { name: 'Local' }));
+    a.run('clearTimeout(_syncTimer); _syncTimer = null;');
+    drop(world, a);
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    await idle(world, [b]);
+
+    const pending = storedSync(world).pending;
+    expect(stored(world).lithium_data.writer).toBe(pageIdOf(a));
+    expect(pending).toMatchObject({ initiator: pageIdOf(b), info: { trigger: 'upload-precondition' } });
+    expect(opens(b)).toEqual([pending.id]);
+    expect(dialogOpen(b)).toBe(true);
+    if (restore) await restore(a);
+    await world.clock.advance(500);
+    expect(opens(a)).toEqual([]);
+  });
+
   it('a single tab reloaded within the debounce: the reloaded page meets the 412 and opens the dialog', async () => {
     const { world, pages: [old] } = await signedInPages(1);
     const oldId = pageIdOf(old);
