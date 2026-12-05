@@ -3,25 +3,25 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import vm from 'node:vm';
 
-// Ruling F11: storage seeds at the current migration level (stage 3b: 3). Returns the keys to
-// spread into a storage seed so the store loads them on its 'ok' row (spec §4.3): a valid
+// Storage seeds at the current migration level (3). Returns the keys to
+// spread into a storage seed so the store loads them on its 'ok' row: a valid
 // lithium_data record over `fields`, a lithium_migration marker and, when any sync option is given,
 // a lithium_sync record. `fields` are merged over the defaults as given, NOT normalized, so a test
 // can seed lossy content on purpose.
 //
 // Options: `record` overrides record fields (cid, rev, anc, ...); `syncedCid` the sync record's
 // syncedCid (true: the record's own cid, i.e. clean; null: none, a record with no synced ancestor).
-// Task 13 (ruling F11):
+// More options:
 //  - `dirty: true`: a dirty descendant of a synced parent (anc [cid, parent], syncedCid = parent),
 //    i.e. an edit made on top of the synced record not uploaded yet; it sets syncedCid and anc
 //    itself, so passing `syncedCid` or `record.anc` too throws;
-//  - `pristine`: the record's pristine flag (D7: defaults never edited);
+//  - `pristine`: the record's pristine flag (defaults never edited);
 //  - `baseline`: the cloud baseline (raw updateTime, 'absent'; omitted: Unknown), plus `baseUid` for
 //    the baseline account;
-//  - `sync`: fields of the lithium_sync record over the ones the options above give (stage 3b
-//    Task 1, A1-6), e.g. { inflight: [...] } or { seq: 7 };
+//  - `sync`: fields of the lithium_sync record over the ones the options above give,
+//    e.g. { inflight: [...] } or { seq: 7 };
 //  - `auth`: a lithium_auth record (authRecord options, or true for the default signed-in one).
-// Stage-2 seeds (the transit and v1 baseline keys at level 2) are what a level-2 device holds; a
+// Seeds of the older level 2 (the transit and v1 baseline keys at level 2) are what a level-2 device holds; a
 // test of the level-3 completion builds those by hand.
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -54,7 +54,7 @@ export function defaultFields() {
 
 let seq = 0;
 
-// A lithium_auth record (spec §4.2; stage 3a Task 2): signed in as `uid` by default, or the
+// A lithium_auth record: signed in as `uid` by default, or the
 // signed-out shape. Fixed inc / seq / sessionId unless given, so a test can name the session.
 export function authRecord({
   uid = 'test-uid', refresh = 'seed-refresh-token', email = 'user@example.com', emailVerified = true,
@@ -65,7 +65,7 @@ export function authRecord({
   return { ...head, uid, refresh, email, emailVerified, writer: 'seed' };
 }
 
-// A lithium_sync record (spec §4.2): Unknown baseline and no syncedCid unless given.
+// A lithium_sync record: Unknown baseline and no syncedCid unless given.
 export function syncRecord({
   baseline = { kind: 'unknown' }, baseUid = null, syncedCid = null, pending = null, hold = null, inflight = null,
   inc = 'seed-sync-inc', seq: syncSeq = 1, ...rest

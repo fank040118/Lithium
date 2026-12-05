@@ -19,8 +19,8 @@ import { canonLink } from './helpers/canonicalItems.js';
 import { installGlobalsStore } from './helpers/globalsStore.js';
 import { authRecord } from './helpers/seedStoreRecords.js';
 
-// Spec §3.1 / §4 / §9: the cloud baseline is the raw updateTime string
-// (Known / Absent / Unknown), persisted in one storage write (stage 3b: lithium_sync; the v1 raw and
+// The cloud baseline is the raw updateTime string
+// (Known / Absent / Unknown), persisted in one storage write (lithium_sync; the v1 raw and
 // millisecond keys are read only below migration level 3), and the "cloud unchanged" fast path
 // compares nanoseconds.
 
@@ -31,7 +31,7 @@ const CLOUD_MS = Date.parse('2024-06-02T00:00:00Z');
 const PATCH_TS = '2024-06-03T00:00:00.000000Z';
 
 // updateTime null omits the field. Canonical fields (canonLink items, grid 8): firebase.js
-// lands through LithiumNormalize since stage 1 Task 5 (spec §4.6), so a reshaped value would
+// lands through LithiumNormalize, so a reshaped value would
 // be re-uploaded.
 function cloudDoc(fb, items, updateTime = CLOUD_TS) {
   const doc = {
@@ -56,8 +56,7 @@ function patchRecorder() {
   return { patches, route };
 }
 
-// Seed the migrated pre-1.0.5 state: a ms-only baseline migrates to an Unknown one (stage 3b,
-// addendum A0-2: lithium_sync holds no ms).
+// Seed the migrated pre-1.0.5 state: a ms-only baseline migrates to an Unknown one (lithium_sync holds no ms).
 async function seedMigrationState(fb, storage) {
   storeBaseline(storage, null);
   await fb._loadCloudBaseline();
@@ -122,9 +121,10 @@ describe('updateTime parsing', () => {
   });
 });
 
-// Stage 2 Task 14: firebase.js reads the baseline only through the store's sync view
-// (LithiumStore.readSyncView); the I1 load check lives in the store's mapping (ruling F9).
-describe('baseline load through the store\'s sync view (I1 load check)', () => {
+// firebase.js reads the baseline only through the store's sync view
+// (LithiumStore.readSyncView); the consistency check of a loaded baseline (raw and ms agree)
+// lives in the store's mapping.
+describe('baseline load through the store\'s sync view (consistency check)', () => {
   const KNOWN_MS = Date.parse('2024-06-02T00:00:00Z');
   const cases = [
     ['absent, ms 0', 'absent', 0, { baseline: { kind: 'absent' }, lastCloudTs: 0 }],
@@ -134,7 +134,7 @@ describe('baseline load through the store\'s sync view (I1 load check)', () => {
     // Raw and ms disagree (downgrade, or an old tab wrote only the ms key): Unknown.
     ['raw and ms disagree', CLOUD_TS, KNOWN_MS + 1, { baseline: { kind: 'unknown' }, lastCloudTs: 0 }],
     ['garbage raw', 'garbage', KNOWN_MS, { baseline: { kind: 'unknown' }, lastCloudTs: 0 }],
-    // The pre-1.0.5 ms-only state is Unknown, its ms not shown (ruling F9).
+    // The pre-1.0.5 ms-only state is Unknown, its ms not shown.
     ['ms only (migration state)', undefined, KNOWN_MS, { baseline: { kind: 'unknown' }, lastCloudTs: 0 }],
     ['neither key', undefined, undefined, { baseline: { kind: 'unknown' }, lastCloudTs: 0 }],
   ];
@@ -153,9 +153,9 @@ describe('baseline load through the store\'s sync view (I1 load check)', () => {
   });
 });
 
-describe('baseline adoption / _clearAuth storage writes (I1)', () => {
-  // Stage 2 ruling F8: an adoption goes through LithiumStore.updateSync, which writes the baseline,
-  // the baseline account and the synced cid in ONE set (stage 3b: the one record lithium_sync).
+describe('baseline adoption / _clearAuth storage writes', () => {
+  // An adoption goes through LithiumStore.updateSync, which writes the baseline,
+  // the baseline account and the synced cid in ONE set (the one record lithium_sync).
   it('an upload adopts its baseline, the account and the synced cid in one set', async () => {
     const fb = loadFirebaseModule();
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: [patchRecorder().route] });
@@ -163,7 +163,7 @@ describe('baseline adoption / _clearAuth storage writes (I1)', () => {
 
     await fb.syncToCloud({ force: true });
 
-    // The write before the PATCH (stage 3b A2-8) leaves the view as it was; the adoption is the second.
+    // The write before the PATCH leaves the view as it was; the adoption is the second.
     const baselineSets = setSpy.mock.calls.map(([v]) => v).filter((v) => 'lithium_sync' in v);
     expect(baselineSets).toHaveLength(2);
     const adoption = baselineSets[1];
@@ -173,8 +173,8 @@ describe('baseline adoption / _clearAuth storage writes (I1)', () => {
     for (const k of [RAW_KEY, MS_KEY, '_fb_sync_baseline_uid', 'lithium_sync_transit']) expect(adoption).not.toHaveProperty(k);
   });
 
-  // Stage 2 Task 14 (spec §17 row 10): sign-out makes the stored baseline Unknown in one write
-  // (stage 3b: lithium_sync's baseline, written with the signed-out auth record).
+  // Sign-out makes the stored baseline Unknown in one write
+  // (lithium_sync's baseline, written with the signed-out auth record).
   it('_clearAuth marks the stored baseline Unknown in one sync view write', async () => {
     const fb = loadFirebaseModule();
     const { storage } = await setupSignedInFirebase(fb);
@@ -193,7 +193,7 @@ describe('baseline adoption / _clearAuth storage writes (I1)', () => {
   });
 });
 
-describe('pull writes the baseline (I2)', () => {
+describe('pull writes the baseline', () => {
   it('404 persists the Absent baseline', async () => {
     const fb = loadFirebaseModule();
     const { storage } = await setupSignedInFirebase(fb, {
@@ -236,7 +236,7 @@ describe('pull writes the baseline (I2)', () => {
   });
 });
 
-describe('§4 fast path', () => {
+describe('fast path', () => {
   it('skips when the GET time equals the Known baseline in nanoseconds (6 vs 9 digits)', async () => {
     const fb = loadFirebaseModule();
     await setupSignedInFirebase(fb, {
@@ -270,9 +270,9 @@ describe('§4 fast path', () => {
   });
 });
 
-// Ruling F9 (stage 2): the store's sync view reads the pre-1.0.5 ms-only state as Unknown, so it
+// The store's sync view reads the pre-1.0.5 ms-only state as Unknown, so it
 // no longer has a fast path of its own: the first pull compares (dirty) or lands (clean).
-describe('§9 migration state (ms key only)', () => {
+describe('migration state (ms key only)', () => {
   it('loads as Unknown: a dirty different local is compared into a conflict, never skipped', async () => {
     const fb = loadFirebaseModule();
     const { storage } = await setupSignedInFirebase(fb, {
@@ -373,7 +373,7 @@ describe('error handling', () => {
       return realSet(values);
     };
 
-    // The landing's one set (data and sync view) failed: nothing written (stage 2 Task 11).
+    // The landing's one set (data and sync view) failed: nothing written.
     await expect(fb.syncFromCloud()).rejects.toMatchObject({ code: 'storage-unavailable' });
 
     expect(storage._data.lithium_sync.syncedCid).toBe(syncedBefore);
@@ -436,7 +436,7 @@ describe('fbInit', () => {
     cleanupFbInitIntercepts();
   });
 
-  // Stage 3b A4-5 O1: the time of this account's baseline only (signed in as its baseline account).
+  // The time of this account's baseline only (signed in as its baseline account).
   it('seeds the displayed sync time from a persisted Known baseline', async () => {
     installUiMocks();
     const fb = loadFirebaseModule();

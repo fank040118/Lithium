@@ -1,5 +1,5 @@
 // An independent record of every lock grant, rebuilt from the port traffic between the pages and
-// the broker (spec §4.4 rules 1-2), for oracles that judge a storage write at the moment it is
+// the broker, for oracles that judge a storage write at the moment it is
 // issued. It never looks inside the lock client: it watches what the page sends (request,
 // heartbeat) and receives (grant, ack, disconnect) on its 'lithium-lock' ports, and keeps for each
 // grant its page, lock, instance, the send time of the message that last proved it (the request,

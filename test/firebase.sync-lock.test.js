@@ -9,8 +9,7 @@ import {
   CLOUD_ITEMS, LOCAL_ITEMS, fields, firestoreDoc, bootLocked as boot, disposeLockedBoot, until, tick,
 } from './helpers/firebaseLockedBoot.js';
 
-// Stage 3b Task 2: sync tasks hold the background sync lock (spec §4.4, §4.6, D5b, D15, D16;
-// addendum A0-5, A0-6, A2-1 .. A2-11). firebase.js runs against the REAL store with the in-process
+// Sync tasks hold the background sync lock. firebase.js runs against the REAL store with the in-process
 // lock double, so the sync and data locks are real queues.
 
 // What the page shows for store.toast.syncBusy (the module loads the real zh strings).
@@ -26,7 +25,7 @@ async function holdSyncLock(b) {
   return b.lockClient.acquire('sync', { holderId: 'other-page-task' });
 }
 
-describe('the executor holds the sync lock (A0-5, A2-1)', () => {
+describe('the executor holds the sync lock', () => {
   it('sync task writes hold both grants and request them in sync-then-data order', async () => {
     const b = await boot();
     const r = await b.fb.syncToCloud({ force: true });
@@ -75,7 +74,7 @@ describe('the executor holds the sync lock (A0-5, A2-1)', () => {
     other.release();
   });
 
-  // Stage 4 Task 2 (A2-7, store-s3b-minors item 10): the lock wait has its own status line, not
+  // The lock wait has its own status line, not
   // the toast's wording.
   it('a task waiting for another page\'s sync lock shows the sync-busy status line', async () => {
     const b = await boot();
@@ -114,7 +113,7 @@ describe('the executor holds the sync lock (A0-5, A2-1)', () => {
     const other = await holdSyncLock(b);
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     await b.fb._pullAfterSignIn({ trigger: 'startup' });
-    // A2-3: not run again at once (no _recordPendingPull), but by the backoff.
+    // Not run again at once (no _recordPendingPull), but by the backoff.
     expect(b.net.log).toEqual([]);
     other.release();
     await tick();
@@ -181,7 +180,7 @@ describe('the executor holds the sync lock (A0-5, A2-1)', () => {
   });
 });
 
-describe('session changes and the sync lock (A2-2, A2-10)', () => {
+describe('session changes and the sync lock', () => {
   it('an aborted wait settles session-changed and the queue moves on', async () => {
     const b = await boot();
     const other = await holdSyncLock(b);
@@ -189,7 +188,7 @@ describe('session changes and the sync lock (A2-2, A2-10)', () => {
     await tick();
     b.fb._resetSession();
     expect(await first).toEqual({ ok: true, skipped: true, reason: 'session-changed' });
-    // The next session's task waits for the lock (the session signal was renewed, m2).
+    // The next session's task waits for the lock (the session signal was renewed).
     const next = b.fb.syncToCloud({ force: true });
     await tick();
     expect(b.fb._getSyncDebugState().syncLockWaiting).toBe(true);
@@ -271,7 +270,7 @@ describe('session changes and the sync lock (A2-2, A2-10)', () => {
   });
 });
 
-describe('the sync grant on every in-task write (A2-4, A2-10)', () => {
+describe('the sync grant on every in-task write', () => {
   it("a task's store write without its sync grant is a TypeError", async () => {
     const b = await boot();
     const store = globalThis.LithiumStore;
@@ -324,8 +323,8 @@ describe('the sync grant on every in-task write (A2-4, A2-10)', () => {
   });
 });
 
-describe('the I4 block reads readConsistent and rechecks the grant (A2-7, A2-8, A2-9)', () => {
-  it('I4 block uses the last readConsistent result and rechecks the grant', async () => {
+describe('the payload re-check reads readConsistent and rechecks the grant', () => {
+  it('the payload re-check uses the last readConsistent result and rechecks the grant', async () => {
     let b;
     const edited = [canonLink('edited-elsewhere')];
     b = await boot({
@@ -358,7 +357,7 @@ describe('the I4 block reads readConsistent and rechecks the grant (A2-7, A2-8, 
     expect(JSON.stringify(b.storage._data.lithium_sync)).toBe(before);
   });
 
-  // Stage 3b A2-9 / A3-2b (W2): the entry appended before the PATCH is the record of its unknown
+  // The entry appended before the PATCH is the record of its unknown
   // outcome; nothing is kept in memory and nothing is written after the PATCH.
   it('sync lease lost after PATCH leaves the persisted in-flight entry, written before the PATCH', async () => {
     const b = await boot();
@@ -378,7 +377,7 @@ describe('the I4 block reads readConsistent and rechecks the grant (A2-7, A2-8, 
     expect(JSON.parse(JSON.stringify(b.storage._data.lithium_sync)).seq).toBe(JSON.parse(before).seq + 1);
   });
 
-  it('a grant lost after the PATCH succeeded keeps the entry for a later pull to recognise (W2)', async () => {
+  it('a grant lost after the PATCH succeeded keeps the entry for a later pull to recognise', async () => {
     const b = await boot();
     b.net.doc = firestoreDoc(b.fb, fields(CLOUD_ITEMS), SEED_UPDATE_TIME);
     const synced0 = b.storage._data.lithium_sync.syncedCid;
@@ -397,8 +396,8 @@ describe('the I4 block reads readConsistent and rechecks the grant (A2-7, A2-8, 
     expect(b.storage._data.lithium_sync.syncedCid).toBe(globalThis.LithiumStore.snapshot().cid);
   });
 
-  // A2-8 / review 2 m-e: the pre-PATCH write may settle 'ok' by its re-read after the grant was lost
-  // (uncertain-sync); segment 2's invalidated check is then the only guard (review 1 I1).
+  // The pre-PATCH write may settle 'ok' by its re-read after the grant was lost
+  // (uncertain-sync); the grant check right before the request is then the only guard.
   it('a pre-PATCH write that settles ok after the grant was lost sends no PATCH', async () => {
     const b = await boot();
     const real = globalThis.LithiumStore;
@@ -419,7 +418,7 @@ describe('the I4 block reads readConsistent and rechecks the grant (A2-7, A2-8, 
     expect(b.net.log).not.toContain('PATCH');
   });
 
-  // A2-7: the payload is the stored record normalized (review 1: a lossless, non-canonical stored
+  // The payload is the stored record normalized (a lossless, non-canonical stored
   // item is sent in its canonical form, not as stored and not refused).
   it('a non-canonical but lossless stored item is uploaded normalized', async () => {
     const b = await boot({ seed: seedStoreRecords(fields([{ id: 'sparse', type: 'link', name: 'Sparse' }]), { dirty: true }) });
@@ -456,7 +455,7 @@ describe('the I4 block reads readConsistent and rechecks the grant (A2-7, A2-8, 
   });
 });
 
-describe('the landing reads one readConsistent (A2-6)', () => {
+describe('the landing reads one readConsistent', () => {
   it('the landing judges dirty, cid and kept fields from one readConsistent', async () => {
     const b = await boot({ seed: seedStoreRecords(fields(LOCAL_ITEMS), { syncedCid: true }) });
     b.net.doc = firestoreDoc(b.fb, fields(CLOUD_ITEMS));
@@ -472,7 +471,7 @@ describe('the landing reads one readConsistent (A2-6)', () => {
     const pull = await b.fb._runPullTask({ mode: 'forced', trigger: 'manual-pull' });
     expect(pull).toEqual({ applied: true, outcome: 'applied' });
     const afterGet = reads.slice(reads.indexOf('GET') + 1);
-    // One storage read for the §8 rows, one for the landing; no refresh, no separate view read
+    // One storage read for the early guard, one for the landing; no refresh, no separate view read
     // before the landing (the one view read left is memory following the landing's own write).
     expect(afterGet.filter((x) => x === 'refresh')).toEqual([]);
     expect(afterGet.filter((x) => x === 'readSyncView')).toEqual(['readSyncView']);
@@ -482,7 +481,7 @@ describe('the landing reads one readConsistent (A2-6)', () => {
   });
 });
 
-describe('A2-11', () => {
+describe('a start-blank reset with an unknown write outcome', () => {
   it('a start-blank reset that landed despite write-unknown is adopted, not asked again', async () => {
     const b = await boot({ seed: seedStoreRecords(fields(LOCAL_ITEMS), { syncedCid: true, baseUid: 'old-uid', baseline: 'absent' }) });
     await b.fb._runPullTask({ mode: 'forced', trigger: 'sign-in' });

@@ -8,27 +8,27 @@ const APP_SRC = readFileSync(path.join(__dirname, '../../app.js'), 'utf8');
 // app.js aliases LithiumNormalize at load, so it must be evaluated first (the
 // page loads store-normalize.js before app.js, see newtab.html).
 const NORMALIZE_SRC = readFileSync(path.join(__dirname, '../../store-normalize.js'), 'utf8');
-// Lock parameters, the record layer, the page lock client and the migration planner load before store.js, like newtab.html (stage 2 F3).
+// Lock parameters, the record layer, the page lock client and the migration planner load before store.js, like newtab.html.
 const LOCK_PARAMS_SRC = readFileSync(path.join(__dirname, '../../lock-params.js'), 'utf8');
 const RECORDS_SRC = readFileSync(path.join(__dirname, '../../store-records.js'), 'utf8');
 const LOCK_CLIENT_SRC = readFileSync(path.join(__dirname, '../../store-lock-client.js'), 'utf8');
 const MIGRATE_SRC = readFileSync(path.join(__dirname, '../../store-migrate.js'), 'utf8');
-// app.js reads and writes through LithiumStore (stage 1 Task 4); store.js loads
+// app.js reads and writes through LithiumStore; store.js loads
 // right after store-normalize.js, like newtab.html.
 const STORE_SRC = readFileSync(path.join(__dirname, '../../store.js'), 'utf8');
-// The store's parts (stage 2 Task 11c) load right before store.js, like newtab.html.
+// The store's parts load right before store.js, like newtab.html.
 const STORE_PART_SRCS = ['store-load.js', 'store-events.js', 'store-writers.js', 'store-sync.js', 'store-cloud-writes.js', 'store-auth.js']
   .map((name) => readFileSync(path.join(__dirname, '../../', name), 'utf8'));
-// The app-domain mutators (and the tree helpers app.js aliases) load right after store.js, like newtab.html (stage 2 Task 10).
+// The app-domain mutators (and the tree helpers app.js aliases) load right after store.js, like newtab.html.
 const MUTATIONS_SRC = readFileSync(path.join(__dirname, '../../mutations.js'), 'utf8');
 
 // Strip the trailing auto-invoked init() so loading in tests does not
 // kick off the startup chain (migrate→loadAll→render→fbInit...).
 const APP_SRC_NO_INIT = APP_SRC.replace(/\ninit\(\);\s*$/, '\n');
 
-// Function names exposed on globalThis after eval, accumulated across test
-// batches (see per-batch section comments below). Each batch's full list is
-// added up front so no task within that batch needs to modify this helper.
+// Function names exposed on globalThis after eval, grouped by area in the
+// comments below. Each group's full list is added up front so adding tests for it does not need to
+// modify this helper.
 const EXPORTED_NAMES = [
   'getDefaultData', 'getClockCityName', 'getCityKeyForTz', 'migrateClocks',
   'generateId', 'deepClone', 'escapeHtml', 'escapeAttr', 'escapeCssUrl',
@@ -38,66 +38,59 @@ const EXPORTED_NAMES = [
   'getWeatherCitiesFromItems', 'bindCityToItem', 'getGridItemMetrics',
   'buildManagedImageTag', 'getWallpaperUploadErrorMessage',
   'getFavicon', 'getFaviconFallback', 'hasFaviconApi',
-  // Batch 2: storage/state functions. (markSyncedDataChanged was removed in
-  // stage 2 Task 13: firebase.js follows the store's data event.)
+  // Storage/state functions. (markSyncedDataChanged was removed:
+  // firebase.js follows the store's data event.)
   'loadAll', 'loadPrefs', 'getDisplayClocks',
   'saveWallpaper', 'saveWallpaperEffect', 'pruneWeatherCache',
   'fetchWeatherForAllCities', 'getAllEngines', 'getSelectedEngine',
   'updateGridColumnsControls', 'setMainGridColumns',
-  // Batch 3: render/dom-light functions (41 total across Tasks 1-5), added
-  // up front so no later task in this batch needs to touch this file.
+  // Render/dom-light functions, listed up front so adding tests for them
+  // does not need to touch this file. Each is exercised by
+  // test/app.render-dom-light.test.js.
   //
-  // Task 1 (12) — confirmed against app.js with full behavior specs in
-  // task-1-brief.md; each is exercised by test/app.render-dom-light.test.js:
+  // Modal, dropdown and wallpaper-preview helpers:
   'isEscapeBlockedByModal', 'getCurrentType', 'hideEngineDropdown', 'hideContextMenu', 'openDeleteConfirm',
   'hideDeleteConfirm', 'hideClockSettings', 'setUrlFieldVisible',
   'applyWallpaperEffects', 'updateSidebarWallpaperPreview',
   'handleManagedImageError', 'updateGridItemSizes', 'applyMainGridColumns',
-  // Tasks 2-5 (29), sourced verbatim from the batch-3 plan's Global
-  // Constraint 4 (docs/superpowers/plans/2026-07-02-app-batch3-render-dom-light.md).
-  // Task 2 (9): engine dropdown + wallpaper apply + toast/signin
+  // Engine dropdown + wallpaper apply + toast/signin
   'renderEngineDropdown', 'toggleEngineDropdown', 'selectEngine', 'deleteEngine',
   'addEngine', 'applyWallpaper', 'removeWallpaperAction', 'showToast',
   'showSigninNotice',
-  // Task 3 (9): clock settings + edit modal type toggle
+  // Clock settings + edit modal type toggle
   'updateClock', 'renderClockSettings', 'showClockSettings', 'saveClockSettings',
   'resetTypeToggle', 'setActiveType', 'updateIconPreview', 'showEditModal',
   'hideEditModal',
-  // Task 4 (7): icon/grid render family
+  // Icon/grid render family
   'renderFolderNormalSlot', 'renderFolderMiniSlot', 'renderIcon',
   'createGridItemHTML', 'renderGrid', 'render', 'closeFolderWithAnimation',
-  // Task 5 (4): delete confirm + form save + context menu
+  // Delete confirm + form save + context menu
   'confirmDelete', 'handleSaveItem', 'showContextMenu', 'handleContextAction',
-  // Batch 4: drag/dom-heavy layer (13). Task 1 tests the first 7
-  // (captureGridPositions, animateGridFlip, clearDragVisuals,
-  // applyDragVisuals, handleDragStart, updateDragStateForTarget,
-  // handleDragOver); Task 2/3 use the rest — listed up front so neither
-  // task needs to modify this helper.
+  // Drag/dom-heavy layer (13), listed up front so the drag test files
+  // do not need to modify this helper.
   'captureGridPositions', 'animateGridFlip', 'clearDragVisuals',
   'applyDragVisuals', 'handleDragStart', 'updateDragStateForTarget',
   'handleDragOver', 'getGridDropTargetAtPoint', 'handleDrop',
   'handleDragEnd', 'handleDragOverFolderBg', 'handleDropFolderBg',
   'enterFolderRenameMode',
-  // Batch 5: canvas/file layer (4). Task 1 tests the first 2
-  // (processWallpaper, processIconFile); Task 2/3 use openIconCropper and
-  // handleWallpaperUpload — listed up front so neither task needs to modify
-  // this helper.
+  // Canvas/file layer (4), listed up front so the canvas/file test files
+  // do not need to modify this helper.
   'processWallpaper', 'processIconFile', 'openIconCropper',
   'handleWallpaperUpload',
-  // Batch 6: data-hardening layer. The drag-selector escaper (the item-shape
-  // sanitizer was removed in stage 2 Task 11; normalization is the store's).
+  // Data-hardening layer. The drag-selector escaper (the item-shape
+  // sanitizer was removed; normalization is the store's).
   'escapeSelectorValue',
   // Quarantine prompt (store.quarantine.* events).
   'showQuarantinePrompt', 'hideQuarantinePrompt', 'syncQuarantineUi', 'setupQuarantineUi',
   'handleQuarantineChoice',
-  // Stage 1 Task 4: read-failed notice.
+  // Read-failed notice.
   'syncReadFailedNotice',
-  // Stage 2 Task 11: the store mirror and the commit entry.
+  // The store mirror and the commit entry.
   'applySnapshot', 'resyncFromStore', 'handleStoreEvent', 'renderDataViews', 'refreshPrefsFromStore',
   'runCommit', 'reportCommitResult',
-  // Stage 2 Task 11b: store dialog, write-unknown / fork notices, clocks question.
+  // Store dialog, write-unknown / fork notices, clocks question.
   'showStoreDialog', 'hideStoreDialog', 'showWriteUnknownDialog', 'handleForkEvent', 'commitClocks',
-  // Stage 4 Task 3: the static store dialog (Escape, language re-render).
+  // The static store dialog (Escape, language re-render).
   'dismissStoreDialog', 'rerenderStoreDialog',
 ];
 
@@ -122,7 +115,7 @@ export function loadAppModule({ keepStore = false, lockClient = null } = {}) {
   (0, eval)(LOCK_CLIENT_SRC);
   (0, eval)(MIGRATE_SRC);
   if (!keepStore) {
-    // The store's write entry points hold the data lock (stage 2 Task 8); app tests have no
+    // The store's write entry points hold the data lock; app tests have no
     // background, so the store gets the in-process lock double (like loadStoreModule).
     globalThis.LithiumStoreBootConfig = { lockClient: lockClient || createInProcessLockClient() };
     try {

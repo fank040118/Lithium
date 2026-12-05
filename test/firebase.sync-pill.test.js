@@ -1,5 +1,5 @@
-// Stage 4 Task 3 (plan Task 2): the pending pill at the bottom right, left of the language toggle
-// (Penpot `control / sync-pending-pill`, S-18 / S-19), and focus rule F of the conflict dialog.
+// The pending pill at the bottom right, left of the language toggle, and the conflict dialog's
+// focus return rule (focus goes back to the element the dialog was opened from).
 // The page mirror is installAppDomFixture (newtab.html's body); fbGetSyncConflict is a mutable
 // stub, so clearing `current` and following a stored `pending: null` (_followStoredPending) runs
 // the passive close (_updateSyncUI closes the dialog and hides the pill).
@@ -107,7 +107,7 @@ describe('the pending pill', () => {
     expect(pill().hasAttribute('aria-label')).toBe(false);
     expect(pill().getAttribute('aria-haspopup')).toBe('dialog');
     expect(pill().querySelector('.sync-pending-pill-icon')).not.toBeNull();
-    // S-19 borrows the conflict styling for the sidebar status (as it already did).
+    // The pill borrows the conflict styling for the sidebar status.
     expect($('sync-status-text').classList.contains('is-conflict')).toBe(true);
     expect($('sync-status-text').textContent).toBe(status);
 
@@ -185,7 +185,7 @@ describe('the pending pill', () => {
   });
 });
 
-describe('focus rule F', () => {
+describe('focus return after the dialog closes', () => {
   it('keyboard: the pill opens the dialog and gets the focus back on defer', () => {
     start();
     pill().focus();

@@ -1,10 +1,10 @@
-// In-process stand-in for LithiumLockClient (stage 2 Task 5): same interface as
+// In-process stand-in for LithiumLockClient: same interface as
 // store-lock-client.js, without a port or a background. FIFO per lock; every grant takes at least
-// one macrotask (setTimeout 0, spec 10.4) so callers cannot rely on a synchronous handoff. Leases
+// one macrotask (setTimeout 0) so callers cannot rely on a synchronous handoff. Leases
 // never expire on their own: isValid() is true until the test calls forceInvalidate(grantId),
 // setUnavailable(true), or the grant is released. Like the real client, an invalidated grant is
 // handed back (and the lock passes on) only once the writes issued under it have settled.
-// Port-level behaviour (I5 and the like) is covered by the two-page tests against the real broker.
+// Port-level behaviour is covered by the two-page tests against the real broker.
 
 class LocalLockError extends Error {
   constructor(code, message) {

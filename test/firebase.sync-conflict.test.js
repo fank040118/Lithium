@@ -7,8 +7,8 @@ import { installGlobalsStore } from './helpers/globalsStore.js';
 import { TEST_UID, setupSignedInFirebase as setupSignedInFirebaseBase, firestoreGetRoute, firestorePatchRoute, preconditionOf, setBaseline, markSynced, patchStoredSync, storedBaseUid } from './helpers/setupSignedInFirebase.js';
 import { canonLink } from './helpers/canonicalItems.js';
 
-// Canonical fixtures (canonLink items, grid 8 on both sides): since stage 1 Task 5 firebase.js
-// compares and lands through LithiumNormalize (spec §4.6, D12) instead of an identity fallback
+// Canonical fixtures (canonLink items, grid 8 on both sides): firebase.js
+// compares and lands through LithiumNormalize instead of an identity fallback
 // when app.js is not loaded, so a reshaped value would be re-uploaded.
 async function setupSignedInFirebase(fb, options) {
   const result = await setupSignedInFirebaseBase(fb, { gridColumns: 8, ...options });
@@ -144,7 +144,7 @@ describe('_compareSnapshots — items normalization', () => {
     const cloud = { items: [{ id: 'a', type: 'folder', children: [] }] };
     expect(fb._compareSnapshots(local, cloud).equal).toBe(true);
 
-    // §9 stage 1 / D12 (stage 1 Task 5): an unknown type is no longer coerced to a link. In the
+    // An unknown type is not coerced to a link. In the
     // cloud it is lossy, so the snapshots never compare equal.
     const local2 = { items: [{ id: 'a', type: 'link' }] };
     const cloud2 = { items: [{ id: 'a', type: 'link' }, { id: 'b', type: 'banana' }] };
@@ -181,7 +181,7 @@ describe('_compareSnapshots — skipped fields', () => {
   it('reports items as skipped and equal when only cloud items are missing', () => {
     const fb = loadFirebaseModule();
 
-    // Engines must be valid entries (id, name, url): an invalid cloud engine is lossy (D12).
+    // Engines must be valid entries (id, name, url): an invalid cloud engine is lossy.
     const engine = { id: 'e1', name: 'E', url: 'https://e.test/?q=%s' };
     const local = { items: [canonLink('a')], engines: [engine] };
     const cloud = { engines: [engine] };
@@ -254,7 +254,7 @@ describe('_compareSnapshots — engines', () => {
 
     // A malformed engine entry is compared as-is: no shape normalization is
     // applied to engines, so an entry missing a name stays unequal.
-    // Valid entries (id, name, url): an invalid cloud engine is lossy and never equal (D12).
+    // Valid entries (id, name, url): an invalid cloud engine is lossy and never equal.
     const local = { engines: [{ id: 'e1', name: 'Engine', url: 'https://e.test/?q=%s' }] };
     const cloudMalformed = { engines: [{ id: 'e1' }] };
     expect(fb._compareSnapshots(local, cloudMalformed).equal).toBe(false);
@@ -295,7 +295,7 @@ describe('syncToCloud payload equivalence', () => {
       })],
     });
 
-    // Canonical (normalized) items: the payload is the stored record's normalized fields (A2-7).
+    // Canonical (normalized) items: the payload is the stored record's normalized fields.
     globalThis.items = [{ id: 'a', type: 'folder', name: 'Folder', children: [], size: '1x1' }];
     globalThis.customEngines = [{ id: 'e1', name: 'Engine', url: 'https://e' }];
     globalThis.selectedEngineId = 'e1';
@@ -432,7 +432,7 @@ describe('syncFromCloud conflict detection', () => {
     }
   });
 
-  it('does not raise a conflict when the cloud is unchanged and dirty (P0-3 re-queue)', async () => {
+  it('does not raise a conflict when the cloud is unchanged and dirty (re-queued upload)', async () => {
     vi.useFakeTimers();
     try {
       const fb = loadFirebaseModule();
@@ -609,7 +609,7 @@ describe('syncFromCloud conflict detection', () => {
     }
   });
 
-  // Plan deviation (Review Focus 3): a document without a usable updateTime
+  // A document without a usable updateTime
   // has no version to base an upload on, so the pull fails as a server error
   // instead of running conflict detection.
   it('throws firestore without a conflict or landing when the cloud document has no updateTime', async () => {
@@ -675,13 +675,13 @@ describe('syncFromCloud conflict detection', () => {
     expect(fb.fbGetSyncConflict()).toBeNull();
     expect(conflictHook).not.toHaveBeenCalled();
     expect(globalThis.items).toEqual([canonLink('local-only')]);
-    // 迟到的响应不得复活云端时间戳，也不得改写基线（阶段 2 Task 14：登出把存储的基线置为 Unknown，规格 §17 第 10 条）
+    // 迟到的响应不得复活云端时间戳，也不得改写基线（登出把存储的基线置为 Unknown）
     expect(storage._data.lithium_sync.baseline).toEqual({ kind: 'unknown' });
     expect((await globalThis.LithiumStore.readSyncView()).view.baseline).toEqual({ kind: 'unknown' });
     expect(storedBaseUid(storage)).toBe(TEST_UID);
   });
 
-  it('re-uploads a skipped local field after an equal apply (I8)', async () => {
+  it('re-uploads a skipped local field after an equal apply', async () => {
     vi.useFakeTimers();
     try {
       const fb = loadFirebaseModule();
@@ -1008,7 +1008,7 @@ describe('fbResolveSyncConflict', () => {
       await fb.syncFromCloud();
       expect(fb.fbGetSyncConflict()).not.toBeNull();
 
-      // Stage 1 Task 5: the read-only signal comes from LithiumStore.status() (spec §4.6).
+      // The read-only signal comes from LithiumStore.status().
       globalThis.LithiumStore = { status: () => ({ load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false }) };
       const result = await fb.fbResolveSyncConflict('local');
 
@@ -1041,7 +1041,7 @@ describe('fbResolveSyncConflict', () => {
       const result = await fb.fbResolveSyncConflict('local');
 
       expect(result).toEqual({ ok: false, code: 'quota' });
-      // Spec §6.4: the conflict stays pending (the dialog shows an inline
+      // The conflict stays pending (the dialog shows an inline
       // error and the user retries); clearing it would only let an auto upload
       // run against the pre-conflict baseline.
       expect(fb.fbGetSyncConflict()).not.toBeNull();
@@ -1225,11 +1225,11 @@ describe('fbGetSyncConflict copy semantics', () => {
 });
 
 describe('startup re-popup', () => {
-  // Stage 4 (A1-3 step 2, A1-7): the pending is stored, so the reloaded page reads it (the sidebar
+  // The pending is stored, so the reloaded page reads it (the sidebar
   // and the badge show it) and its startup pull, on the same cloud version, keeps it as it is: the
   // same id, no write and no hook (an automatic trigger re-opens nothing; the badge or the Upload
-  // button opens the dialog). Before stage 4 the page-private pending died with the page and the
-  // startup pull re-detected it and re-notified the hook.
+  // button opens the dialog). (A page-private pending would die with the page, and the
+  // startup pull would re-detect it and re-notify the hook.)
   it('a reload keeps the stored pending conflict without re-notifying the hook', async () => {
     vi.useFakeTimers();
     try {
@@ -1410,7 +1410,7 @@ describe('account switch end-to-end', () => {
     }
   });
 
-  // Addendum B 0.9 (D18, review C1; main-line defect fixed in stage 3a Task 0): a switch to an
+  // A switch to an
   // account whose cloud is empty no longer imports the previous account's data on its own. It asks
   // with the switch-empty conflict; nothing is scheduled or PATCHed until the user chooses.
   it('switch + cloud absent → the switch-empty conflict, nothing imported', async () => {
@@ -1479,10 +1479,10 @@ describe('account switch end-to-end', () => {
       conflictHook.mockClear();
 
       cloudDeleted = true;
-      // A startup pull: a sign-in would have reset the session and its conflict (stage 3b A4-4).
+      // A startup pull: a sign-in would have reset the session and its conflict.
       await fb._pullAfterSignIn({ trigger: 'startup' });
 
-      // Spec §7.3: a pull never resolves a pending conflict by an absent
+      // A pull never resolves a pending conflict by an absent
       // cloud. The pending is marked not-found and the dialog refreshed; only
       // the user's choice imports (choose-local exists=false, or choose-cloud).
       expect(conflictHook).toHaveBeenCalledTimes(1);
@@ -1636,7 +1636,7 @@ describe('conflict info fields', () => {
         { type: 'folder', children: [{ type: 'link' }, { type: 'link' }] },
         { type: 'link' },
       ];
-      // The record's editTs (stage 2: the store stamps it on commit; firebase.js only reads it).
+      // The record's editTs (the store stamps it on commit; firebase.js only reads it).
       globalThis.LithiumStore.editTs = new Date(2026, 9, 18, 14, 32).getTime();
       fb.scheduleSyncToCloud();
       vi.clearAllTimers();

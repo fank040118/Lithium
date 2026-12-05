@@ -11,10 +11,9 @@ import {
 // World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
 vi.setConfig({ testTimeout: 30000 });
 
-// Stage 3b Task 4 (addendum A4): network sync starts only while the page is visible (§4.4 rule 8),
-// the first pull's duty (§4.5; A4-4), what a page runs once it is shown again (A4-1), and an upload
-// for dirty data whatever wrote it (A4-3). Single-page cases run on the real store with the
-// in-process lock double; cross-page cases in the stage-0 world.
+// Network sync starts only while the page is visible, the first pull's duty, what a page runs once
+// it is shown again, and an upload for dirty data whatever wrote it. Single-page cases run on the
+// real store with the in-process lock double; cross-page cases in the multi-page test world.
 
 // firebase.js is evaluated with indirect eval: its functions are global (and replaceable), its
 // `let` state is private to that evaluation (read through _getSyncDebugState).
@@ -28,7 +27,7 @@ function setHidden(hidden) {
   visibility = hidden ? 'hidden' : 'visible';
   Object.defineProperty(document, 'visibilityState', { get: () => visibility, configurable: true });
 }
-// What the store sends once it has checked its grants and refreshed (A4-1).
+// What the store sends once it has checked its grants and refreshed.
 const shown = (b) => {
   setHidden(false);
   b.fb._onStoreEvent({ type: 'shown' });
@@ -56,7 +55,7 @@ describe('visibility gates network sync (single page)', () => {
     const b = await bootLocked({ baseline: null });
     setHidden(true);
 
-    // Resolves: _recordPendingPull -> _maybeRunPendingPull does not call back into the pull (I5).
+    // Resolves: _recordPendingPull -> _maybeRunPendingPull does not call back into the pull.
     await b.fb._pullAfterSignIn({ trigger: 'sign-in' });
     await tick(20);
     expect(gets(b)).toBe(0);
@@ -88,7 +87,7 @@ describe('visibility gates network sync (single page)', () => {
   });
 
   it('a task that holds the sync lock keeps running after the page is hidden', async () => {
-    // Hidden while it waits for its token, after the lock was granted (§4.4 rule 8).
+    // Hidden while it waits for its token, after the lock was granted.
     const b = await bootLocked({ onToken: () => setHidden(true) });
     b.net.doc = firestoreDoc(b.fb, fields([canonLink('cloud')]), SEED_UPDATE_TIME);
 
@@ -104,7 +103,7 @@ describe('visibility gates network sync (single page)', () => {
     expect(gets(b)).toBe(1);
   });
 
-  // Task 4 re-review ruling: a caller that forgets the trigger gets the pull that always GETs.
+  // A caller that forgets the trigger gets the pull that always GETs.
   it('a pull called without a trigger is a startup pull: it GETs over this account\'s Known baseline', async () => {
     const b = await bootLocked();
     b.net.doc = firestoreDoc(b.fb, fields(LOCAL_ITEMS), SEED_UPDATE_TIME);
@@ -127,10 +126,10 @@ describe('visibility gates network sync (single page)', () => {
     await idle(b);
 
     expect(b.net.log).toEqual([]);
-    expect(debug(b).uploadScheduled).toBe(true); // review 3 n-4
+    expect(debug(b).uploadScheduled).toBe(true);
   });
 
-  // Review 1 m3: a pull that must GET (startup, shown, any other automatic pull) never merges into
+  // A pull that must GET (startup, shown, any other automatic pull) never merges into
   // a queued sign-in / follow first pull, which may skip its GET, nor the reverse.
   it('a startup pull queued behind a follow pull is not merged into it and still GETs', async () => {
     const b = await bootLocked();
@@ -149,8 +148,7 @@ describe('visibility gates network sync (single page)', () => {
     expect(gets(b)).toBe(1);
   });
 
-  // Ruling on the plan test "a sign-in pull with a Known baseline left by an earlier session still
-  // GETs" (option b): lithium_sync carries no session, so the stored session is the auth record's.
+  // lithium_sync carries no session, so the stored session is the auth record's.
   // Under another stored session than this page's, the first pull neither skips as baseline-shared
   // nor GETs: the dequeue guard ends it as session-changed, before any request or adoption.
   it('a sign-in pull under a stored session other than this page\'s ends session-changed: no request, no adoption', async () => {
@@ -170,7 +168,7 @@ describe('visibility gates network sync (single page)', () => {
   });
 
   it('the first pull judges switching from the in-lock readConsistent, not from memory', async () => {
-    // The stored baseline names another account; this page's memory missed it (I1). The cloud of the
+    // The stored baseline names another account; this page's memory missed it. The cloud of the
     // signed-in account carries the same updateTime, so an "unchanged" judgment from memory would
     // adopt it as this account's baseline and upload the other account's data into it.
     const b = await bootLocked();
@@ -189,7 +187,7 @@ describe('visibility gates network sync (single page)', () => {
     expect(b.fb._needsSwitchPull()).toBe(true); // memory adopted the in-lock view
   });
 
-  // A1-1b, A4-4 item 3 (review 1 I1): below level 3 the sync view is read from the stage-2 keys
+  // Below level 3 the sync view is read from the older (v1) keys
   // while the load waits for its completion (lock-timeout -> pendingInit). An unresolved switch (the
   // baseline names another account) must stay a switch: the empty cloud of the signed-in account
   // asks the user instead of importing the previous account's data.
@@ -224,7 +222,7 @@ describe('visibility gates network sync (single page)', () => {
       },
     });
     expect(globalThis.LithiumStore.status()).toMatchObject({ load: 'initializing', pendingInit: row });
-    expect(b.fb._needsSwitchPull()).toBe(true); // the view of the stage-2 keys
+    expect(b.fb._needsSwitchPull()).toBe(true); // the view of the older keys
     b.net.doc = null; // the signed-in account's cloud is empty (404)
 
     const pull = b.fb._pullAfterSignIn({ trigger: 'startup' });
@@ -268,7 +266,7 @@ describe('visibility gates network sync (single page)', () => {
     await idle(b);
     expect(debug(b)).toMatchObject({ firstPullRetryArmed: true, firstPullRetryMs: 1000 });
 
-    // Sign-out clears it (13b m1).
+    // Sign-out clears it.
     await b.fb.fbSignOut();
     expect(debug(b).firstPullRetryArmed).toBe(false);
   });
@@ -357,11 +355,11 @@ describe('visibility gates network sync (single page)', () => {
     expect(b.net.patches).toEqual([]);
   });
 
-  // A4-3 lets any data event schedule an upload, including another page's landing that this page
+  // Any data event schedules an upload, including another page's landing that this page
   // has heard of only partly (its storage events lag). Under the lock the stored record is the
   // synced one: there is nothing to upload, so the lagging snapshot starts no compare pull (a GET
   // and a landing of the same content, which made lagging pages re-land each other's landings
-  // without end in the randomized run, sync seed 2).
+  // without end in a randomized run).
   it('an automatic upload over a clean stored record that this page has not heard of yet sends nothing', async () => {
     const b = await bootLocked({ seed: seedStoreRecords(fields(LOCAL_ITEMS), { syncedCid: true }) });
     const mine = globalThis.LithiumStore.snapshot();
@@ -377,7 +375,7 @@ describe('visibility gates network sync (single page)', () => {
     expect(b.storage._data.lithium_data.cid).toBe('landed-by-other');
   });
 
-  it('refresh() after dropped events adopts the other page\'s view (Task 1 m7)', async () => {
+  it('refresh() after dropped events adopts the other page\'s view', async () => {
     const b = await bootLocked({ seed: seedStoreRecords(fields(LOCAL_ITEMS), { syncedCid: true }) });
     const later = '2024-08-01T00:00:00.000000000Z';
     // Another page uploaded; its storage events never reached this page.
@@ -389,7 +387,7 @@ describe('visibility gates network sync (single page)', () => {
   });
 });
 
-// ── display (A4-5: O1, O3) and the readiness retry (A4-6) ─────────────────────────────────────────
+// ── display and the readiness retry ─────────────────────────────────────────
 
 describe('a first pull settling after the session changed', () => {
   afterEach(dispose);
@@ -415,13 +413,13 @@ describe('a first pull settling after the session changed', () => {
   });
 });
 
-describe('follower display (A4-5)', () => {
+describe('follower display', () => {
   afterEach(() => {
     dispose();
     document.body.innerHTML = '';
   });
 
-  it('a Known baseline of another uid shows no sync time (O1)', async () => {
+  it('a Known baseline of another uid shows no sync time', async () => {
     const b = await bootLocked({
       seed: seedStoreRecords(fields(LOCAL_ITEMS), { syncedCid: true, baseline: SEED_UPDATE_TIME, baseUid: 'uid-other' }),
     });
@@ -436,7 +434,7 @@ describe('follower display (A4-5)', () => {
     expect(debug(b).lastSyncDisplayTs).toBeGreaterThan(0);
   });
 
-  it('a same-account empty cloud shows cloud-empty right after the adoption (O3)', async () => {
+  it('a same-account empty cloud shows cloud-empty right after the adoption', async () => {
     const b = await bootLocked({ baseline: null, seed: seedStoreRecords(fields(LOCAL_ITEMS), { syncedCid: true }) });
     mountAuthDom();
     let textAtSettle = null;
@@ -449,7 +447,7 @@ describe('follower display (A4-5)', () => {
   });
 });
 
-describe('the sync view read (A4-6)', () => {
+describe('the sync view read', () => {
   afterEach(() => {
     global('_clearSyncViewRetry()');
     dispose();
@@ -476,7 +474,7 @@ describe('the sync view read (A4-6)', () => {
     expect(debug(b)).toMatchObject({ syncViewReady: false, syncViewRetryArmed: true });
   });
 
-  it('fbInit reads the sync view through the single flight (13b m2)', async () => {
+  it('fbInit reads the sync view through the single flight', async () => {
     const b = await bootLocked();
     b.net.doc = firestoreDoc(b.fb, fields(LOCAL_ITEMS), SEED_UPDATE_TIME);
     const real = globalThis._readSyncViewResult;
@@ -502,7 +500,7 @@ describe('the sync view read (A4-6)', () => {
     expect(debug(b).syncViewReady).toBe(true);
   });
 
-  // Review 1 m2: the bounded backoff of a failed view read (R-T13f).
+  // The bounded backoff of a failed view read.
   it('a failing sync view read is retried at 2, 4, 8, 16, 32 s, then every 60 s', async () => {
     const b = await bootLocked();
     let reads = 0;
@@ -518,8 +516,8 @@ describe('the sync view read (A4-6)', () => {
     expect(reads).toBe(8);
   });
 
-  // Review 1 m1: a sync event noted while the view was not read belongs to that session.
-  it('a session reset drops a sync event noted before the view was read (N1)', async () => {
+  // A sync event noted while the view was not read belongs to that session.
+  it('a session reset drops a sync event noted before the view was read', async () => {
     const b = await bootLocked();
     const real = globalThis._readSyncViewResult;
     wrapRead(failedRead);
@@ -535,7 +533,7 @@ describe('the sync view read (A4-6)', () => {
     expect(judged).toBe(0);
   });
 
-  it('sign-out clears the sync view retry timer (13b m1)', async () => {
+  it('sign-out clears the sync view retry timer', async () => {
     const b = await bootLocked();
     wrapRead(failedRead);
     await b.fb._loadCloudBaseline();
@@ -591,7 +589,7 @@ describe('visibility across pages (world)', () => {
     expect(cloudNames(world)).toContain('froma');
     for (const page of [a, b]) expect(page.run('fbGetSyncConflict()')).toBeNull();
 
-    // Shown again: B's queued upload finds the record clean; still no request, no conflict (K5).
+    // Shown again: B's queued upload finds the record clean; still no request, no conflict.
     b.show();
     await world.clock.advance(S.DEBOUNCE_MS * 4);
     expect(bRequests()).toEqual([]);
@@ -635,7 +633,7 @@ describe('visibility across pages (world)', () => {
     expect(cloudNames(world)).toContain('closed');
   });
 
-  // A4-4 item 3b (review 3 n-3): the only sign-in that does not write the baseline Unknown is a
+  // The only sign-in that does not write the baseline Unknown is a
   // same-account sign-in while signed in, reachable while the email is unverified. No pull runs
   // before verification, so the baseline is still the Unknown of the first sign-in: the sign-in
   // pull that follows verification GETs instead of skipping as baseline-shared. The device last
@@ -690,11 +688,11 @@ describe('visibility across pages (world)', () => {
     }
   });
 
-  // Stage 4 (A1-6, A1-7): the switch pending A's sign-in recorded is stored, so hidden B mirrors it
+  // The switch pending A's sign-in recorded is stored, so hidden B mirrors it
   // at once (no pull of its own needed to know it, and never switch-pending); the dialog is A's,
   // the initiator's. Once visible, B's follow pull reads the same cloud version and keeps that
-  // pending (same id, no write) and opens nothing. Before stage 4 B had no pending until its own
-  // pull on becoming visible, which recorded and showed its own switch dialog.
+  // pending (same id, no write) and opens nothing. (Without a stored pending B would learn of it only
+  // from its own pull on becoming visible, which would record and show its own switch dialog.)
   it('a hidden follower mirrors the stored switch pending; becoming visible it pulls and keeps it', async () => {
     const accounts = { 'y@example.com': { password: 'pw', uid: 'uid-y' } };
     const world = S.newWorld({ accounts });
@@ -724,7 +722,7 @@ describe('visibility across pages (world)', () => {
     expect(patches(world)).toHaveLength(0);
   });
 
-  it("a sync event during the follower's view read is judged after it (N1)", async () => {
+  it("a sync event during the follower's view read is judged after it", async () => {
     const world = S.newWorld();
     world.cloud.setDoc(S.UID, S.docFields([L1]));
     world.storage.seed(seedStoreRecords(S.docFields([L1]), { syncedCid: true }));
@@ -754,7 +752,7 @@ describe('visibility across pages (world)', () => {
     expect(b.run('_lastSyncDisplayTs')).toBe(b.run('_lastCloudTs'));
   });
 
-  it('a Known baseline of another uid shows no sync time on load (O1, fbInit)', async () => {
+  it('a Known baseline of another uid shows no sync time on load (fbInit)', async () => {
     const world = S.newWorld();
     world.storage.seed({
       ...S.authKeys(),
@@ -807,7 +805,7 @@ describe('visibility across pages (world)', () => {
     expect(b.run('fbGetSyncConflict()')).toBeNull();
   });
 
-  it('a hidden follower switched while quarantined records the switch conflict and imports nothing (s3a-test-gaps 1)', async () => {
+  it('a hidden follower switched while quarantined records the switch conflict and imports nothing', async () => {
     const accounts = {
       'x@example.com': { password: 'pw', uid: 'uid-x' },
       'y@example.com': { password: 'pw', uid: 'uid-y' },
@@ -842,17 +840,17 @@ describe('visibility across pages (world)', () => {
     expect(patches(world).filter((r) => r.url.includes('uid-y'))).toHaveLength(0);
   });
 
-  // s3a-test-gaps item 1, scenario 2: the other page's account had an empty cloud (an Absent
+  // The other page's account had an empty cloud (an Absent
   // baseline) and its import never happened before it signed out. The hidden follower, signed in to
   // another account with an empty cloud too, must ask (the switch dialog), not import.
-  it('a hidden follower switched over an Absent baseline whose import never ran records the switch conflict and imports nothing (s3a-test-gaps 1)', async () => {
+  it('a hidden follower switched over an Absent baseline whose import never ran records the switch conflict and imports nothing', async () => {
     const accounts = {
       'x@example.com': { password: 'pw', uid: 'uid-x' },
       'y@example.com': { password: 'pw', uid: 'uid-y' },
     };
     const world = S.newWorld({ accounts });
-    // Still on its defaults: Q's first sign-in adopts the empty cloud (Q2). With local data it would
-    // ask (stage 4 S3) and write no baseline account at all.
+    // Still on its defaults: Q's first sign-in adopts the empty cloud. With local data it would
+    // ask and write no baseline account at all.
     world.storage.seed(seedStoreRecords({}, { pristine: true }));
     const p = await world.openPage();
     const q = await world.openPage();

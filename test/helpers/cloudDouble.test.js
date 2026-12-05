@@ -138,7 +138,7 @@ describe('cloud double: Firestore preconditions', () => {
     expect(preconditionViolations).toHaveLength(1);
     expect(preconditionViolations[0].url).toContain('/users/test-uid/data/settings');
     expect(cloud.getDoc('test-uid')).not.toBeNull();
-    preconditionViolations.splice(0); // keep the global I3 guard quiet
+    preconditionViolations.splice(0); // keep the global precondition guard quiet
   });
 
   it('GET returns the document with fields and updateTime, 404 when missing', async () => {

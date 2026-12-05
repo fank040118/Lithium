@@ -9,7 +9,7 @@ import { installGlobalsStore } from './helpers/globalsStore.js';
 import { unloadStoreModule } from './helpers/loadStoreModule.js';
 import { authRecord } from './helpers/seedStoreRecords.js';
 
-// Since stage 2 Task 11 the landing goes through LithiumStore.replace. The landing tests below run
+// The landing goes through LithiumStore.replace. The landing tests below run
 // against the real store (bootRealStore: a seeded lithium_data record, the snapshot mirrored onto
 // the app globals like app.js does); the others use setupSignedInFirebase's store double.
 const CLOCK = (id) => ({ id, tz: 'Asia/Shanghai', key: 'beijing' });
@@ -54,7 +54,7 @@ function firestoreDoc(fb, { items, engines, selectedEngine, clocks, gridColumns,
   };
 }
 
-// The real store over a clean record (its syncedCid is its own cid, stage 2 Task 13), with the
+// The real store over a clean record (its syncedCid is its own cid), with the
 // sync view loaded into fb (setupSignedInFirebase ran without a store, so nothing was read then).
 async function bootClean(fb, storage, fields = {}) {
   const store = await bootRealStore(storage, fields, { syncedCid: true, keepSignedInBaseline: true });
@@ -255,7 +255,7 @@ describe('syncFromCloud', () => {
     }
   });
 
-  // Stage 1 Task 5 (spec §4.6): the cloud fields go through LithiumNormalize, not through hooks
+  // The cloud fields go through LithiumNormalize, not through hooks
   // of the host page.
   it('sanitizes cloud items and clamps out-of-range grid columns before applying', async () => {
     // Normalization reports changed=true → the applied snapshot is re-queued
@@ -309,14 +309,14 @@ describe('syncFromCloud', () => {
     await fb.syncFromCloud({ mode: 'forced' });
 
     expect(storedBaseUid(storage)).toBe(uid);
-    // The sync view written with the landing, in the same set (D10).
+    // The sync view written with the landing, in the same set.
     expect(storedBaselineRaw(storage)).toBe('2024-06-02T00:00:00.000000000Z');
     // The cloud item is reshaped by normalize, so the landed record is a dirty descendant of the
     // cloud version (syntheticCloud): its syncedCid is the record's synthetic parent.
     expect(storage._data.lithium_data.anc).toContain(storage._data.lithium_sync.syncedCid);
   });
 
-  // §9 stage 1 / D11 (stage 1 Task 5): a read-only page never pulls, so a landing has no
+  // A read-only page never pulls, so a landing has no
   // firewall to lift; the old markStorageLoadRecovered host hook is no longer called.
   it('a landing no longer calls the removed markStorageLoadRecovered hook', async () => {
     const fb = loadFirebaseModule();
@@ -417,7 +417,7 @@ describe('_pullAfterSignIn', () => {
     const fb = loadFirebaseModule();
     const conflictHook = vi.fn();
     globalThis.onSyncConflict = conflictHook;
-    // Canonical fixture (canonLink, grid 8): landings go through LithiumNormalize since stage 1 Task 5 (spec §4.6).
+    // Canonical fixture (canonLink, grid 8): landings go through LithiumNormalize.
     const cloudItems = [canonLink('account-b-cloud')];
     let patchCalls = 0;
     const { storage, uid } = await setupSignedInFirebase(fb, {
@@ -450,9 +450,9 @@ describe('_pullAfterSignIn', () => {
     expect(patchCalls).toBe(0);
   });
 
-  // Stage 2 Task 14: the upgrade seed (baseline uid from _fb_uid) is written by the stage-2
-  // migration (review I7; test/store.load-v2.test.js "baseline uid seed is written in the migration
-  // set"), no longer by _loadAuth; this test starts from the migrated keys.
+  // The upgrade seed (baseline uid from _fb_uid) is written by the migration (see
+  // test/store.load-v2.test.js "baseline uid seed is written in the migration set"), no longer by
+  // _loadAuth; this test starts from the migrated keys.
   it('the upgrade baseline (seeded by the migration) makes a switch before the first sync force the pull', async () => {
     vi.useFakeTimers();
     try {
@@ -551,7 +551,7 @@ describe('_pullAfterSignIn', () => {
       globalThis.items = leftoverItems;
       await markSynced(fb);
 
-      // A startup pull (a sign-in would have left the baseline Unknown, stage 3b A4-4 item 3b).
+      // A startup pull (a sign-in would have left the baseline Unknown).
       await fb._pullAfterSignIn({ trigger: 'startup' });
 
       expect(storedBaseUid(storage)).toBe(TEST_UID);
@@ -566,7 +566,7 @@ describe('_pullAfterSignIn', () => {
     vi.useFakeTimers();
     try {
       const fb = loadFirebaseModule();
-      // The Unknown baseline a sign-in writes (stage 3b A4-4 item 3b): the pull GETs.
+      // The Unknown baseline a sign-in writes: the pull GETs.
       await setupSignedInFirebase(fb, {
         baseline: null,
         extraRoutes: [firestoreGetRoute(async () => jsonResponse(404, {}))],
@@ -602,7 +602,7 @@ describe('_pullAfterSignIn', () => {
       await fb._pullAfterSignIn({ force: true });        // 切换后的强制拉取，GET 抛网络错误
 
       // fail-safe：拉取失败不代表“云端无数据”，不得把本地脏数据 PATCH 到新账号文档
-      // (stage 3b A4-4 item 4: the only timer is the pull's own backoff retry)
+      // (the only timer is the pull's own backoff retry)
       expect(fb._getSyncDebugState().firstPullRetryArmed).toBe(true);
       expect(vi.getTimerCount()).toBe(1);
       await vi.advanceTimersByTimeAsync(2000);
@@ -618,7 +618,7 @@ describe('_pullAfterSignIn', () => {
       const fb = loadFirebaseModule();
       let getFails = true;
       let patchCalls = 0;
-      // Canonical fixture (canonLink, grid 8): landings go through LithiumNormalize since stage 1 Task 5 (spec §4.6).
+      // Canonical fixture (canonLink, grid 8): landings go through LithiumNormalize.
       const cloudItems = [canonLink('account-b-cloud')];
       const { storage } = await setupSignedInFirebase(fb, {
         extraRoutes: [
@@ -646,7 +646,7 @@ describe('_pullAfterSignIn', () => {
       await fb._pullAfterSignIn();            // 基线≠uid → 内部强制拉取，GET 抛错
 
       // fail-safe：拉取失败不代表“云端无数据”，不得把本地脏数据 PATCH 到新账号文档
-      // (stage 3b A4-4 item 4: the only timer is the pull's own backoff retry)
+      // (the only timer is the pull's own backoff retry)
       expect(fb._getSyncDebugState().firstPullRetryArmed).toBe(true);
       expect(vi.getTimerCount()).toBe(1);
 
@@ -682,7 +682,7 @@ describe('_pullAfterSignIn', () => {
   });
 });
 
-// Addendum A row 1 (ruling F21): the lossy landing's backup, quarantine record and data go in ONE
+// The lossy landing's backup, quarantine record and data go in ONE
 // set through LithiumStore.replace; when that set fails nothing is written and the baseline is not
 // adopted, so a later upload fails its precondition and re-pulls.
 describe('cloud lossy landing through replace', () => {

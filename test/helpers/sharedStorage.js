@@ -1,16 +1,16 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-// One chrome.storage backend shared by every simulated context (spec §10.1, §13 T2-T4):
-//  - a multi-key set commits atomically and produces one event carrying every changed key (T3);
-//  - the event reaches every context's listeners, the writer included, with the oldValue at commit time (T2);
-//  - Chrome mode drops same-value keys from events, Firefox mode keeps them (T2);
-//  - event delivery vs. promise resolution order is not guaranteed (T4): by default the event goes first.
+// One chrome.storage backend shared by every simulated context:
+//  - a multi-key set commits atomically and produces one event carrying every changed key;
+//  - the event reaches every context's listeners, the writer included, with the oldValue at commit time;
+//  - Chrome mode drops same-value keys from events, Firefox mode keeps them;
+//  - event delivery vs. promise resolution order is not guaranteed: by default the event goes first.
 // Callbacks (events AND promise settlement, label 'storage-resolve') are handed to contexts only
 // through clock.deliver, so a frozen page holds them and thaw({ order }) decides which runs first;
 // a discarded (dead) context gets neither, and its calls do nothing.
 //
-// T4 recipes (a write is always committed before its promise resolves, like a real browser):
+// Delivery-order recipes (a write is always committed before its promise resolves, like a real browser):
 //   event before resolve:  delayNext('set', { settleMs: 50 })          commit + event at 0, resolve at 50
 //   resolve before event:  delayNext('set', { eventMs: 50 })           commit + resolve at 0, event at 50
 //   slow commit:           delayNext('set', { commitMs: 100 })         commit, event and resolve at 100
@@ -213,7 +213,7 @@ function createBackend({ areaName, clock, hub, writes, sameValueEvents }) {
   }
 
   // Page-visible settlement goes through clock.deliver ('storage-resolve'); it is queued after the
-  // events the commit just queued, hence "event first" by default (T4).
+  // events the commit just queued, hence "event first" by default.
   const resolveIn = (ctxId, value) => clock.settleNow(ctxId, 'storage-resolve', { value });
   const rejectIn = (ctxId, error) => clock.settleNow(ctxId, 'storage-resolve', { error, rejected: true });
   const never = () => new Promise(() => {});
@@ -252,7 +252,7 @@ function createBackend({ areaName, clock, hub, writes, sameValueEvents }) {
     let settleWith = null;
     const promise = new Promise((resolve) => { settleWith = resolve; });
     const handle = {
-      // Lands the write now (events fire), the promise stays pending: R-LOCK8 "the hung write lands later".
+      // Lands the write now (events fire), the promise stays pending: a hung write that lands later.
       commit() {
         if (committed || op === 'get') return;
         committed = true;
@@ -344,7 +344,7 @@ export function createSessionStorage({
     seed: (obj) => backend.seed(obj),
     restartBrowser: () => backend.clear(),
     failWrites: (n = Infinity) => backend.failWrites(n),
-    // One-shot faults, as on the local area: the next `op` call rejects / is delayed (T4 recipes).
+    // One-shot faults, as on the local area: the next `op` call rejects / is delayed (see the delivery-order recipes above).
     failNext: (op, error) => backend.addFault({
       type: 'fail', op, error: error ?? new Error(`storage.session.${op}: injected failure`),
     }),
@@ -395,7 +395,7 @@ export function createSharedStorage({ clock, sameValueEvents = 'chrome' } = {}) 
 
     failNext: failure,
     // The call never settles on its own. With { commit: true } the write lands at once (a timeout
-    // after the fact). Returns a handle: commit() lands the write later (R-LOCK8), resolve() /
+    // after the fact). Returns a handle: commit() lands the write later, resolve() /
     // reject(err) settle the call; before the call is made the handle methods are queued.
     hangNext: (op, { commit = false } = {}) => {
       const handle = createLateHandle();
@@ -403,7 +403,7 @@ export function createSharedStorage({ clock, sameValueEvents = 'chrome' } = {}) 
       return handle.api;
     },
     // Commits at +commitMs, delivers events at +commitMs+eventMs (writes), resolves at
-    // +max(settleMs, commitMs); fake-clock time; Infinity = never. See the T4 recipes above.
+    // +max(settleMs, commitMs); fake-clock time; Infinity = never. See the delivery-order recipes above.
     delayNext: (op, { commitMs = 0, settleMs, eventMs = 0 } = {}) => local.addFault({
       type: 'delay', op, commitMs, settleMs, eventMs,
     }),

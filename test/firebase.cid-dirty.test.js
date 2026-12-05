@@ -11,7 +11,7 @@ import { loadStoreModule, unloadStoreModule } from './helpers/loadStoreModule.js
 import { createInProcessLockClient } from './helpers/inProcessLockClient.js';
 import { seedStoreRecords } from './helpers/seedStoreRecords.js';
 
-// Stage 2 Task 13a (spec §4.6, D7, D16, review B2 / I9, ruling R-T11g): dirtiness is the store
+// Dirtiness is the store
 // record's cid against the sync view's syncedCid, uploads move syncedCid to the uploaded record's
 // cid, a pristine record is never dirty, and a dirty record that does not descend from the synced
 // one is compared before any PATCH. Every case runs firebase.js against the REAL store.
@@ -66,7 +66,7 @@ function cloud(fb) {
 // double on real timers, so a test on fake timers only drives firebase.js's debounce), the sync view
 // read into fb and fb following the store's events (fbInit's _subscribeStore).
 // `onToken`: runs (awaited) inside the next token refresh, i.e. inside an upload's token await
-// right before its payload is taken (I4). `lockOptions`: extra options for the lock double (e.g. a
+// right before its payload is taken. `lockOptions`: extra options for the lock double (e.g. a
 // short waitTimeout). `armableToken`: every token request refreshes (the token expires at once),
 // and `armToken(fn, { skip })` runs `fn` (awaited) inside the refresh after the next `skip` ones.
 async function boot({ seed, baseline = SEED_UPDATE_TIME, onToken = null, lockOptions = {}, armableToken = false } = {}) {
@@ -156,8 +156,8 @@ afterEach(() => {
 });
 
 
-// The store's readConsistent with the stored record's cid replaced by `cid` (the I4 block's payload
-// read, stage 3b A2-7).
+// The store's readConsistent with the stored record's cid replaced by `cid` (the payload
+// re-read after the token await).
 function withConsistentCid(cid, real = globalThis.LithiumStore) {
   globalThis.LithiumStore = {
     ...real,
@@ -185,8 +185,8 @@ describe('dirtiness is cid vs syncedCid', () => {
     expect(fb._isDirty()).toBe(false);
   });
 
-  // Stage 3b A4-3: an upload is scheduled for dirty data whatever wrote it (stage 2 left another
-  // page's edit to that page, which may close before its debounce).
+  // An upload is scheduled for dirty data whatever wrote it (leaving another page's edit to that
+  // page would lose it if the page closes before its debounce).
   it('other-page edit that leaves the record dirty schedules an upload', async () => {
     vi.useFakeTimers();
     const { fb, storage, store } = await boot({ seed: seedStoreRecords(fields(LOCAL_ITEMS), { syncedCid: true }) });
@@ -224,14 +224,14 @@ describe('dirtiness is cid vs syncedCid', () => {
   });
 });
 
-describe('in-flight snapshot (D16)', () => {
+describe('in-flight snapshot', () => {
   it('in-flight snapshot hit adopts and is clean only when cid is unchanged', async () => {
     const { fb, net, storage, store } = await boot({ seed: seedStoreRecords(fields(LOCAL_ITEMS), { dirty: true }) });
     net.doc = firestoreDoc(fb, fields(LOCAL_ITEMS), SEED_UPDATE_TIME);
     const startCid = store.snapshot().cid;
     net.failPatch = async () => { throw new TypeError('Failed to fetch'); };
     await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'network' });
-    // Stage 3b A3-2b: the persisted in-flight list.
+    // The persisted in-flight list.
     expect(storage._data.lithium_sync.inflight).toMatchObject([{ cidAtStart: startCid }]);
 
     // The PATCH did land: the cloud holds exactly its payload.
@@ -257,7 +257,7 @@ describe('in-flight snapshot (D16)', () => {
   });
 });
 
-describe('D7: pristine', () => {
+describe('pristine records', () => {
   it('pristine data is never auto-uploaded and lands cloud data silently', async () => {
     vi.useFakeTimers();
     const hook = vi.fn();
@@ -278,7 +278,7 @@ describe('D7: pristine', () => {
     expect(net.log).toEqual(['GET']);
   });
 
-  // Addendum D7 (old behavior 2): a new device's first edit used to upload the defaults plus that
+  // A new device's first edit used to upload the defaults plus that
   // edit over the account's cloud data. The edited record has no synced ancestor: compared first.
   it('a new device\'s first edit is compared before upload, never PATCHed over the cloud', async () => {
     vi.useFakeTimers();
@@ -295,7 +295,7 @@ describe('D7: pristine', () => {
   });
 });
 
-describe('review B2: a dirty non-descendant is compared before any PATCH', () => {
+describe('a dirty non-descendant is compared before any PATCH', () => {
   // A shell row (lithium_migration present, lithium_data gone) rebuilds the defaults as a new chain
   // with a pending quarantine; the sync view still names the old synced record.
   async function bootShell() {
@@ -361,7 +361,7 @@ describe('review B2: a dirty non-descendant is compared before any PATCH', () =>
     expect(net.patches).toEqual([]);
   });
 
-  // E17: a migration `set` that wrote lithium_data but not the transit: no synced cid at all.
+  // A migration `set` that wrote lithium_data but not the transit: no synced cid at all.
   it('a migration set that wrote only lithium_data is non-descendant and compared before upload', async () => {
     const seed = seedStoreRecords(fields(CLOUD_ITEMS));
     const { fb, net, storage, store } = await boot({ seed });
@@ -376,7 +376,7 @@ describe('review B2: a dirty non-descendant is compared before any PATCH', () =>
     expect(fb._isDirty()).toBe(false);
   });
 
-  // Review #2 m2: a landing `set` that wrote lithium_data only leaves the old sync view; the landed
+  // A landing `set` that wrote lithium_data only leaves the old sync view; the landed
   // record's anc still holds the old syncedCid, so it is a dirty descendant: uploaded directly, the
   // old baseline fails the precondition, and the recovery pull finds the same content.
   it('a landing set that wrote only lithium_data is a dirty descendant whose upload gets 400 and recovers by adopting', async () => {
@@ -391,7 +391,7 @@ describe('review B2: a dirty non-descendant is compared before any PATCH', () =>
     expect(fb._getCloudBaseline().baseline).toMatchObject({ raw: NEWER_TIME });
   });
 
-  // Addendum D7 (old behavior 1): a partly customized device without a synced record (here a custom
+  // A partly customized device without a synced record (here a custom
   // grid over the default items) used to upload its default items over the account's cloud data.
   it('a partly customized device with no synced record does not upload its default items over the cloud', async () => {
     vi.useFakeTimers();
@@ -418,9 +418,9 @@ describe('review B2: a dirty non-descendant is compared before any PATCH', () =>
   });
 });
 
-// Ruling R-T13d: the B2 / fork condition is judged again on the record the payload is taken from
-// (I4, after the token await), so a record that moved meanwhile is compared, never PATCHed blindly.
-describe('B2 re-checked at the payload (R-T13d)', () => {
+// The non-descendant / fork condition is judged again on the record the payload is taken from
+// (after the token await), so a record that moved meanwhile is compared, never PATCHed blindly.
+describe('the non-descendant / fork check is repeated at the payload', () => {
   it('a record that leaves its synced ancestry during the token await is compared, not PATCHed', async () => {
     let booted;
     booted = await boot({
@@ -458,10 +458,10 @@ describe('B2 re-checked at the payload (R-T13d)', () => {
   });
 });
 
-// Ruling R-T13e: the payload re-check is unconditional, and what counts as judged is what the
+// The payload re-check is unconditional, and what counts as judged is what the
 // internal pull itself judged (not a snapshot read after it returned); a fork seen after the pull's
 // snapshot is not covered by its compare.
-describe('B2 after an internal pull (R-T13e)', () => {
+describe('the non-descendant / fork check after an internal pull', () => {
   // A dirty record whose content equals the cloud except for clocks, which the cloud has no opinion
   // on: the baseline pull (Unknown baseline) compares it equal and lands it as a dirty descendant,
   // so the upload goes on to PATCH. `duringAdopt` runs once, right after that landing's write, while
@@ -519,11 +519,11 @@ describe('B2 after an internal pull (R-T13e)', () => {
   });
 });
 
-// Ruling R-FIN4 (final review sync I-1): the store state the task's start guards relied on is
+// The store state the task's start guards relied on is
 // judged again on the payload snapshot. A reload that finishes inside the upload's token await can
 // leave the store initializing, read-only, quarantined, or on a fresh pristine record; none of
 // them is ever PATCHed.
-describe('store state re-checked at the payload (R-FIN4)', () => {
+describe('store state re-checked at the payload', () => {
   it('a reload into a pending initialization (cid null) is not PATCHed', async () => {
     let booted;
     booted = await boot({
@@ -610,7 +610,7 @@ describe('store state re-checked at the payload (R-FIN4)', () => {
   });
 
   // Defensive: a writable, settled store whose payload record has no cid is never uploaded (the
-  // payload is the I4 block's readConsistent, stage 3b A2-7).
+  // payload is the consistent re-read after the token await).
   it('a payload snapshot without a string cid is not PATCHed', async () => {
     let booted;
     booted = await boot({
@@ -649,13 +649,13 @@ describe('store state re-checked at the payload (R-FIN4)', () => {
   });
 });
 
-// Task (f) of the stage-2 final fixes: choose-local and choose-cloud's import check the store state
+// Choose-local and choose-cloud's import check the store state
 // only at their start, then await (storage re-read, token, choose-local's recovery pull). A reload
 // finishing inside those awaits into a pending initialization (cid null, lossy or default fields)
 // or an unsupported-schema read-only view (non-null fields) must not be PATCHed over the cloud
-// (D11 / D12): _pushCore re-checks the store state on its payload snapshot for every caller. Once
+// (an initializing or read-only store never uploads): _pushCore re-checks the store state on its payload snapshot for every caller. Once
 // the store recovers, a retry uploads.
-describe('store state re-checked at the payload for choose-local and the import (task f)', () => {
+describe('store state re-checked at the payload for choose-local and the import', () => {
   // A dirty local record and a different cloud version: the pull ends in a pending conflict.
   async function bootConflict(extra = {}) {
     const booted = await boot({ seed: seedStoreRecords(fields(LOCAL_ITEMS), { dirty: true }), armableToken: true, ...extra });
@@ -745,10 +745,9 @@ describe('store state re-checked at the payload for choose-local and the import 
 
   // The cloud document was deleted since the conflict: choose-local's PATCH (on the captured
   // version) is rejected, and its recovery pull's GET (the window of up to its fetch timeout) is
-  // where the reload finishes. Stage 4 (plan addendum A1-3 step 3): the pull's write of the
-  // cloud-absent mark is refused by the reloading store, so nothing is recorded and nothing is sent
-  // (storage-unavailable; before stage 4 the mark lived in memory and the retry was refused on its
-  // payload snapshot). The stored pending is still the one the dialog showed; once the store has
+  // where the reload finishes. The pull's write of the cloud-absent mark is refused by the reloading
+  // store, so nothing is recorded and nothing is sent (storage-unavailable; the mark is stored, not
+  // kept in memory). The stored pending is still the one the dialog showed; once the store has
   // recovered, the same choice is rejected on that version, marks the cloud absent and imports.
   it.each(Object.keys(reloads))('choose-local reload during the precondition recovery pull window (%s)', async (kind) => {
     const booted = await bootConflict({ lockOptions: { waitTimeout: 20 } });
@@ -776,7 +775,7 @@ describe('store state re-checked at the payload for choose-local and the import 
     expect(fb.fbGetSyncConflict()).toBeNull();
   });
 
-  // Addendum A row 14: the payload re-check reports quarantined, and the dialog's handler asks the
+  // The payload re-check reports quarantined, and the dialog's handler asks the
   // quarantine question again; the conflict stays pending for after the answer.
   it('choose-local reload into quarantine re-asks the quarantine prompt', async () => {
     const booted = await bootConflict();
@@ -812,7 +811,7 @@ describe('store state re-checked at the payload for choose-local and the import 
   });
 });
 
-describe('D29: a fork event forces a compare', () => {
+describe('a fork event forces a compare', () => {
   it('fork event forces a compare before the next upload', async () => {
     vi.useFakeTimers();
     const { fb, net, store } = await boot({ seed: seedStoreRecords(fields(LOCAL_ITEMS), { syncedCid: true }) });
@@ -832,7 +831,7 @@ describe('D29: a fork event forces a compare', () => {
   });
 });
 
-describe('ruling F9: an Unknown baseline (stage 3b: lithium_sync)', () => {
+describe('an Unknown baseline in lithium_sync', () => {
   it('a stored Unknown baseline of the account is read as Unknown and triggers a baseline pull', async () => {
     const seed = seedStoreRecords(fields(LOCAL_ITEMS), { dirty: true, baseUid: TEST_UID });
     const { fb, net } = await boot({ seed });
@@ -845,7 +844,7 @@ describe('ruling F9: an Unknown baseline (stage 3b: lithium_sync)', () => {
   });
 });
 
-describe('review I9: synthetic-cloud landing and quarantine consent each schedule one upload', () => {
+describe('synthetic-cloud landing and quarantine consent each schedule one upload', () => {
   it('a synthetic-cloud landing schedules one upload', async () => {
     vi.useFakeTimers();
     // A reshaped cloud lands as a dirty descendant (syntheticCloud): one upload.
@@ -875,7 +874,7 @@ describe('review I9: synthetic-cloud landing and quarantine consent each schedul
     expect(fb._isDirty()).toBe(false);
   });
 
-  // Ruling R-FIN6 (13a m2): an unlocked refresh adopting the consent record before the consenting
+  // An unlocked refresh adopting the consent record before the consenting
   // page's own adoption still leaves that page the one upload.
   it('consent adopted first by an unlocked refresh still schedules the upload', async () => {
     vi.useFakeTimers();
@@ -898,8 +897,7 @@ describe('review I9: synthetic-cloud landing and quarantine consent each schedul
     expect(fb._isDirty()).toBe(false);
   });
 
-  // Ruling R-T13c: a cloud lossy landing is the synced record (no resync before consent, spec §17
-  // row 27). Consent re-lands it as a dirty descendant so its normalized form is uploaded once and
+  // A cloud lossy landing is the synced record (no resync before consent). Consent re-lands it as a dirty descendant so its normalized form is uploaded once and
   // the cloud no longer keeps the entries this version cannot read.
   it('cloud-origin lossy consent uploads the normalized data exactly once', async () => {
     vi.useFakeTimers();

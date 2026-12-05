@@ -4,15 +4,15 @@ import { jsonResponse } from './helpers/mockFetch.js';
 import { setupSignedInFirebase as setupSignedInFirebaseBase, firestoreGetRoute, firestorePatchRoute } from './helpers/setupSignedInFirebase.js';
 import { canonLink } from './helpers/canonicalItems.js';
 
-// Spec §6.5 (stage 2 Task 13, D16): an edit made while the landing or an
+// An edit made while the landing or an
 // upload's bookkeeping is still awaiting storage has a new cid, so it stays
 // dirty against the synced cid the landing / upload wrote and is re-uploaded.
 
 const CLOUD_TS = '2024-06-02T00:00:00.000000000Z';
 const PATCH_TS = '2024-06-03T00:00:00.000000000Z';
 
-// Canonical fixtures (canonLink items, grid 8 on both sides): since stage 1 Task 5 firebase.js
-// lands through LithiumNormalize (spec §4.6), so a reshaped value would be re-uploaded.
+// Canonical fixtures (canonLink items, grid 8 on both sides): firebase.js
+// lands through LithiumNormalize, so a reshaped value would be re-uploaded.
 async function setupSignedInFirebase(fb, options) {
   const result = await setupSignedInFirebaseBase(fb, { gridColumns: 8, ...options });
   return result;
@@ -39,7 +39,7 @@ function deferred() {
 
 // Suspend the landing after its data write: at its first storage read after the
 // write (the landing's bookkeeping re-read of the sync view, after replace()
-// assigned the cloud items). Since stage 2 Task 11 an edit cannot interleave
+// assigned the cloud items). An edit cannot interleave
 // with the data write itself (both hold the data lock), so "an edit during the
 // landing" is one made while the landing's remaining awaits run. `reached`
 // resolves once the landing is parked there; `release()` lets it finish.
@@ -99,7 +99,7 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
-describe('an edit during a landing keeps its own cid (D16)', () => {
+describe('an edit during a landing keeps its own cid', () => {
   it("edit during a forced pull's landing stays dirty and is re-uploaded", async () => {
     vi.useFakeTimers();
     const fb = loadFirebaseModule();
@@ -157,7 +157,7 @@ describe('an edit during a landing keeps its own cid (D16)', () => {
   });
 
   // The cloud item is sparse on purpose: LithiumNormalize reshapes it (changed, not lossy),
-  // which triggers the canonical re-upload (stage 1 Task 5: no injected sanitizer any more).
+  // which triggers the canonical re-upload.
   describe('a normalization resync lands a dirty descendant (synthetic synced cid)', () => {
 
     it('without an edit: the landed record is dirty against its synthetic parent and re-uploaded', async () => {
@@ -245,7 +245,7 @@ describe('recovery pull (internal pull inside an upload task): an edit during it
       extraRoutes: [
         // Same content as the local state, in a non-canonical (lossless) form, so the recovery
         // pull lands it: the canonical form would be the rejected PATCH's own payload, which the
-        // stored in-flight list recognises without landing (stage 3b A3-2b item 3).
+        // stored in-flight list recognises without landing.
         firestoreGetRoute(async () => jsonResponse(200, cloudDoc(fb, [{ id: 'local', type: 'link', name: '' }]))),
         patchRoute,
       ],

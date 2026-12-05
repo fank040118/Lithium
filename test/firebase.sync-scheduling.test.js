@@ -17,7 +17,7 @@ async function signIn(fb, { verified = true } = {}) {
     lithium_auth: authRecord({ refresh: 'seed-refresh-token', uid: 'test-uid', emailVerified: verified, email: 'user@example.com' }),
   });
   globalThis.chrome = storage;
-  // The store's readAuth (stage 3a Task 2); a test may install its own double over it afterwards.
+  // The store's readAuth; a test may install its own double over it afterwards.
   if (!globalThis.LithiumStore) installGlobalsStore();
   await fb._loadAuth();
   return storage;
@@ -105,7 +105,7 @@ describe('scheduleSyncToCloud', () => {
   });
 });
 
-// Stage 2 Task 13 (review I9): uploads are scheduled from the store's own data event, not by a call
+// Uploads are scheduled from the store's own data event, not by a call
 // from app.js. The real-store cases are in test/firebase.cid-dirty.test.js.
 describe('store events schedule uploads', () => {
   async function signedInWithStore(fb) {
@@ -152,7 +152,7 @@ describe('store events schedule uploads', () => {
     }
   });
 
-  // Stage 3b A4-3: whatever wrote the dirty data (another page, a landing, a refresh), one
+  // Whatever wrote the dirty data (another page, a landing, a refresh), one
   // debounced upload is scheduled.
   it('dirty data from another page, a landing or a refresh schedules one upload', async () => {
     vi.useFakeTimers();

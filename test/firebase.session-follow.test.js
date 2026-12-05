@@ -15,9 +15,9 @@ import { canonLink } from './helpers/canonicalItems.js';
 // World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
 vi.setConfig({ testTimeout: 30000 });
 
-// Stage 3a Task 2: firebase.js's auth goes through the store (lithium_auth, sessionId CAS; spec §4.5,
-// §6.5, D8), and every page follows another page's sign-in, sign-out, account switch and token
-// refresh (D9; K4, S-H1, S-M3). Addendum A2-2 .. A2-10. Cross-page cases run in the stage-0 world on
+// firebase.js's auth goes through the store (lithium_auth, compare-and-swap on the sessionId), and
+// every page follows another page's sign-in, sign-out, account switch and token
+// refresh. Cross-page cases run in the multi-page test world on
 // the real store; single-page cases use the globals store double (its updateAuth keeps the CAS).
 // Token values are fakes.
 
@@ -79,12 +79,12 @@ const logout = async (world, page) => {
   await world.clock.flush();
 };
 
-// ── cross-page (D9) ──────────────────────────────────────────────────────────────────────────────
+// ── cross-page ──────────────────────────────────────────────────────────────────────────────
 
-describe('following another page (D9)', () => {
+describe('following another page', () => {
   afterEach(() => S.assertWorldsClean());
 
-  // Review Focus (todos/cross-tab-signout-revival.md): the refresh's answer arrives after another
+  // The refresh's answer arrives after another
   // page's sign-out; it is dropped, nothing is written, and the page ends signed out.
   it('late token refresh after another page signed out writes nothing', async () => {
     const { world, pages: [a, b] } = await signedInPages(2);
@@ -160,7 +160,7 @@ describe('following another page (D9)', () => {
     expect(b.run('fbIsSignedIn()')).toBe(true);
   });
 
-  // Final review m5: another page stored emailVerified: true; this page has not followed it yet when
+  // Another page stored emailVerified: true; this page has not followed it yet when
   // its rotated token is written. The write keeps the stored flag instead of resetting it.
   it('a rotated refresh token write keeps a stored emailVerified this page has not followed', async () => {
     const { world, pages: [a] } = await signedInPages(1);
@@ -176,7 +176,7 @@ describe('following another page (D9)', () => {
     expect(stored(world).lithium_auth).toMatchObject({ sessionId: before.sessionId, refresh: 'rotated-refresh', emailVerified: true });
   });
 
-  // S-M3 (A2-9): the switch happens through the login form shown in the verify pane.
+  // The switch happens through the login form shown in the verify pane.
   it('switching account in the verify pane does not reuse the old baseline', async () => {
     const accounts = { 'b@example.com': { password: 'pw', uid: 'uid-b' } };
     const world = S.newWorld({ accounts });
@@ -220,7 +220,7 @@ describe('following another page (D9)', () => {
     expect(stored(world)).not.toHaveProperty('_fb_refresh');
   });
 
-  // Review I6: authCleared comes from lithium_auth, so a migrated device that signs in uploads.
+  // authCleared comes from lithium_auth, so a migrated device that signs in uploads.
   it('after the v1 migration (level 3), sign-in then an edit uploads', async () => {
     const accounts = { 'user@example.com': { password: 'pw', uid: S.UID } };
     const world = S.newWorld({ accounts });
@@ -248,8 +248,8 @@ describe('following another page (D9)', () => {
     const a = await world.openPage();
     const b = await world.openPage();
     await world.clock.advance(S.DEBOUNCE_MS * 3);
-    // Stage 4 (A1-7): one stored pending, both pages mirror it, only the page whose task wrote it
-    // opened the dialog (before stage 4 each page held and showed its own).
+    // One stored pending, both pages mirror it, only the page whose task wrote it
+    // opened the dialog.
     expect(b.run('fbGetSyncConflict()')).not.toBeNull();
     expect(a.run('fbGetSyncConflict()')).toEqual(b.run('fbGetSyncConflict()'));
     expect([a, b].filter(dialogOpen)).toHaveLength(1);
@@ -263,7 +263,7 @@ describe('following another page (D9)', () => {
     }
   });
 
-  // A1-6, A1-8: frozen (unsupported-schema) data still signs out, and the other page follows.
+  // Frozen (unsupported-schema) data still signs out, and the other page follows.
   it('an auth event on an unsupported-schema page signs it out', async () => {
     const { world, pages: [a, b] } = await signedInPages(2, {
       seed: seedStoreRecords(S.docFields([L1]), { record: { schema: 2 }, auth: { uid: S.UID } }),
@@ -278,7 +278,7 @@ describe('following another page (D9)', () => {
     expect(b.run('fbIsSignedIn()')).toBe(false);
   });
 
-  // C1 cross-page (addendum B 0.9, R3-2): A switches to uid-b whose cloud is empty; B follows, asks
+  // Cross-page: A switches to uid-b whose cloud is empty; B follows, asks
   // too, and A's choice clears B's conflict: nothing of B's reaches uid-b.
   it.each([
     ['sync-conflict-use-local', 1],
@@ -308,7 +308,7 @@ describe('following another page (D9)', () => {
     expect(patches(world).every((r) => r.url.includes('currentDocument.exists=false'))).toBe(true);
   });
 
-  // A2-10: the quarantine describes the local record, not the account.
+  // The quarantine describes the local record, not the account.
   it('quarantine survives sign-out and an account switch and still pauses auto upload', async () => {
     const accounts = { 'b@example.com': { password: 'pw', uid: 'uid-b' } };
     const world = S.newWorld({ accounts });
@@ -334,10 +334,10 @@ describe('following another page (D9)', () => {
   });
 });
 
-// Final review I1: the switch decision follows the stored baseline account, not only this page's
+// The switch decision follows the stored baseline account, not only this page's
 // memory of it. A follower page can miss the stored baseUid (hidden, its sync event skipped for an
 // Absent baseline or a quarantine); its own later sign-in to another account must still ask.
-describe('the switch decision after a missed baseline account (final review I1, world)', () => {
+describe('the switch decision after a missed baseline account (world)', () => {
   afterEach(() => S.assertWorldsClean());
 
   const ACCOUNTS = {
@@ -347,8 +347,8 @@ describe('the switch decision after a missed baseline account (final review I1, 
 
   it('a hidden follower that missed the stored baseUid gets the switch dialog on its own sign-in', async () => {
     const world = S.newWorld({ accounts: ACCOUNTS });
-    // A device that never signed in, still on its defaults (stage 4 S3: with local edits its first
-    // sign-in would ask and write no baseline account; defaults adopt the empty cloud, Q2).
+    // A device that never signed in, still on its defaults (with local edits its first
+    // sign-in would ask and write no baseline account; defaults adopt the empty cloud).
     world.storage.seed(seedStoreRecords({}, { pristine: true }));
     const p = await world.openPage();
     const q = await world.openPage();
@@ -382,8 +382,8 @@ describe('the switch decision after a missed baseline account (final review I1, 
     expect(patches(world).filter((r) => r.url.includes('uid-y'))).toHaveLength(0);
   });
 
-  // Stage 4 S3: replaces "a device that never signed in still uploads its local data on its first
-  // sign-in" (§17 row 68's "unchanged" is revised): it asks with the first sign-in variant, not the
+  // A device that never signed in does not upload its local data silently on its first
+  // sign-in: it asks with the first sign-in variant, not the
   // switch one, and uploads only after the import is chosen.
   it('a device that never signed in asks with the first sign-in variant before uploading its local data', async () => {
     const world = S.newWorld({ accounts: ACCOUNTS });
@@ -404,11 +404,11 @@ describe('the switch decision after a missed baseline account (final review I1, 
   });
 });
 
-// Final fix 2 (smoke test): page B follows page A's sign-in (D9). B shows the time of the sync it
+// Page B follows page A's sign-in. B shows the time of the sync it
 // adopted, as a reload would, never "Syncing..." forever; its sync view read fails closed (it waits
 // for a read before pulling); A's sign-in stops when another page changes the session during its
 // view read.
-describe('a followed sign-in settles the follower (final fix 2, world)', () => {
+describe('a followed sign-in settles the follower (world)', () => {
   afterEach(() => S.assertWorldsClean());
 
   const syncing = (page) => tr(page, 'sidebar.sync.status.syncing');
@@ -446,7 +446,7 @@ describe('a followed sign-in settles the follower (final fix 2, world)', () => {
 
     await S.signInThroughForm(world, a, 'user@example.com');
     await world.clock.advance(S.DEBOUNCE_MS * 5);
-    // Stage 4 S3: a device that never synced asks before importing; the import is A's choice.
+    // A device that never synced asks before importing; the import is A's choice.
     expect(json(a, 'fbGetSyncConflict()')).toMatchObject({ kind: 'import', isAccountSwitch: false });
     expect(patches(world)).toHaveLength(0);
     expect(await S.runSettled(world, a, "fbResolveSyncConflict('local')")).toEqual({ ok: true });
@@ -484,7 +484,7 @@ describe('a followed sign-in settles the follower (final fix 2, world)', () => {
     settledShowsSynced(b);
   });
 
-  // Re-review (out of scope, fixed here): the follower's view read failed and it pulled on a stale
+  // The follower's view read failed and it pulled on a stale
   // memory of the baseline account; uid-y's empty cloud then took this device's uid-x data without
   // the switch dialog. Now it waits not-ready for a read, then decides from the stored account.
   it('a follower whose sync view read fails does not pull until a read succeeds (fail-closed)', async () => {
@@ -494,8 +494,8 @@ describe('a followed sign-in settles the follower (final fix 2, world)', () => {
     const p = await world.openPage();
     const q = await world.openPage();
     expect(p.run('_baselineUid')).toBe('uid-x');
-    // P's memory missed the stored baseline account (as in I1), and its view reads fail from the
-    // follow of a sign-in on until released below. (Stage 4: Q's sign-in writes its pending into
+    // P's memory missed the stored baseline account (as in the missed-baseline test above), and its view reads fail from the
+    // follow of a sign-in on until released below. (Q's sign-in writes its pending into
     // the sync record, and that sync event makes P read again at once; a failure limited to the
     // follow's own read would no longer keep P not ready.)
     p.run(`_baselineUid = null;
@@ -523,7 +523,7 @@ describe('a followed sign-in settles the follower (final fix 2, world)', () => {
     expect(patches(world)).toHaveLength(0);
   });
 
-  // Re-review minor: another page signs out while this page's sign-in reads its sync view. The
+  // Another page signs out while this page's sign-in reads its sync view. The
   // sign-in reports the session change instead of showing the verify pane on a signed-out page.
   it('a sign-in whose view read is overtaken by another page\'s sign-out reports the session change', async () => {
     const accounts = { 'n@example.com': { password: 'pw', uid: 'uid-n', emailVerified: false } };
@@ -556,10 +556,10 @@ describe('a followed sign-in settles the follower (final fix 2, world)', () => {
   });
 });
 
-// Final fix 3 (re-review N2): readiness dropped after a sync view read resolved but before its
+// Readiness dropped after a sync view read resolved but before its
 // continuation ran (a follow or a sign-in's re-read joining a finished read) re-arms the retry
 // timer, so the page never waits not-ready without one.
-describe('a sync view read that ends with readiness dropped (final fix 3 N2, world)', () => {
+describe('a sync view read that ends with readiness dropped (world)', () => {
   afterEach(() => S.assertWorldsClean());
 
   it('re-arms the retry timer and becomes ready on the retry', async () => {
@@ -584,10 +584,10 @@ describe('a sync view read that ends with readiness dropped (final fix 3 N2, wor
   });
 });
 
-// R4-7 (addendum B 0.9, A2-6), stage 4 (A1-6, S2): this page follows a sync view only when it was
+// This page follows a sync view only when it was
 // read under this page's stored session; a view written under another session (this page has not
 // followed it yet) is not adopted and leaves the mirrored switch pending as it was.
-describe('a view of another session and the mirrored pending (R4-7, A1-6, world)', () => {
+describe('a view of another session and the mirrored pending (world)', () => {
   afterEach(() => S.assertWorldsClean());
 
   it('a view of another session leaves the mirror and the baseline account', async () => {
@@ -613,8 +613,8 @@ describe('a view of another session and the mirrored pending (R4-7, A1-6, world)
     await world.clock.advance(200);
 
     expect(stored(world).lithium_sync?.baseUid).toBe('uid-b');
-    // Stage 4: B mirrors A's stored pending (A opened the dialog, A1-7); a view of another session
-    // (whose new session dropped that pending, B-4) leaves B's mirror as it was.
+    // B mirrors A's stored pending (A opened the dialog); a view of another session
+    // (whose new session dropped that pending) leaves B's mirror as it was.
     expect(json(b, 'fbGetSyncConflict()')).toMatchObject({ isAccountSwitch: true, id: pendingId });
     expect(b.run('_baselineUid')).toBe('uid-a');
     await world.clock.advance(S.DEBOUNCE_MS * 3);
@@ -622,7 +622,7 @@ describe('a view of another session and the mirrored pending (R4-7, A1-6, world)
   });
 });
 
-describe('a sign-in on another page during this page\'s sign-out (A2-8, world)', () => {
+describe('a sign-in on another page during this page\'s sign-out (world)', () => {
   afterEach(() => S.assertWorldsClean());
 
   it('a sign-in on another page during this page\'s sign-out lock wait survives', async () => {
@@ -699,7 +699,7 @@ function cleanGlobals() {
   document.body.innerHTML = '';
 }
 
-describe('this page\'s sign-out (A2-8)', () => {
+describe('this page\'s sign-out', () => {
   afterEach(() => {
     vi.useRealTimers();
     cleanGlobals();
@@ -755,7 +755,7 @@ describe('this page\'s sign-out (A2-8)', () => {
     expect(fb.fbIsSignedIn()).toBe(stillSignedIn);
   });
 
-  // Review I3: write-unknown (and an exhausted redo) is settled by the store's re-read.
+  // Write-unknown (and an exhausted redo) is settled by the store's re-read.
   it.each([
     ['a sign-out whose write landed but could not be confirmed ends signed out after the refresh', true],
     ['a sign-out whose write did not land is restored after the refresh', false],
@@ -775,7 +775,7 @@ describe('this page\'s sign-out (A2-8)', () => {
     expect(ui.toastKeys()).toEqual(landed ? [] : ['store.toast.signOutFailed']);
   });
 
-  // m10: a refused sign-out leaves no in-between state: the session is back, and the edits made
+  // A refused sign-out leaves no in-between state: the session is back, and the edits made
   // before it and after it upload as descendants of the same account.
   it.each([
     ['read-only', [{ status: 'read-only', readOnlyReason: 'lock-unavailable' }], 1],
@@ -821,7 +821,7 @@ describe('this page\'s sign-out (A2-8)', () => {
     expect(sent[1].pre).toEqual({ updateTime: '2024-02-01T00:00:00.000000Z' });
   });
 
-  // Review fix round 1 (Important 1): another page signed in while this page's sign-out failed.
+  // Another page signed in while this page's sign-out failed.
   it.each([
     ['write-failed', [{ status: 'write-failed' }]],
     ['write-unknown', [{ status: 'write-unknown' }]],
@@ -860,7 +860,7 @@ describe('this page\'s sign-out (A2-8)', () => {
     expect(store.calls.updateAuth.at(-1)).toMatchObject({ expectSessionId: 'page-c' });
   });
 
-  // Review fix round 1 (Minor): an event landing between an ok write and the settle is followed.
+  // An event landing between an ok write and the settle is followed.
   it('another page\'s sign-in landing between an ok sign-out write and its settle is followed', async () => {
     const fb = loadFirebaseModule();
     const { storage } = await setupSignedInFirebase(fb);
@@ -898,7 +898,7 @@ describe('this page\'s sign-out (A2-8)', () => {
     expect(ui.toastKeys()).toEqual(['store.toast.signOutFailed']);
   });
 
-  // Final review m2: the refused row reads the cached auth, which another page's sign-out (its
+  // The refused row reads the cached auth, which another page's sign-out (its
   // event skipped while pending) already made signed out: the page ends signed out, so "you are
   // still signed in" would be wrong.
   it('a refused sign-out that ends signed out (another page signed out) does not say still signed in', async () => {
@@ -914,7 +914,7 @@ describe('this page\'s sign-out (A2-8)', () => {
     expect(ui.toastKeys()).toEqual([]);
   });
 
-  // Final review m3: a sign-out the user never asked for (a fatal refresh) says the session expired,
+  // A sign-out the user never asked for (a fatal refresh) says the session expired,
   // once, instead of the sign-out toasts.
   describe('the automatic sign-out of a fatal token refresh', () => {
     const fatalRefresh = {
@@ -961,7 +961,7 @@ describe('this page\'s sign-out (A2-8)', () => {
     });
   });
 
-  // Review 2 N8: the auth events a pending sign-out sees (its own refresh's included) are skipped;
+  // The auth events a pending sign-out sees (its own refresh's included) are skipped;
   // the sign-out settles once.
   it('a refresh during a failed sign-out is handled once', async () => {
     const fb = loadFirebaseModule();
@@ -984,7 +984,6 @@ describe('this page\'s sign-out (A2-8)', () => {
     expect(fb.fbIsSignedIn()).toBe(true);
   });
 
-  // Review 2 N7.
   it('sign-in is disabled while this page\'s sign-out is pending', async () => {
     const fb = loadFirebaseModule();
     await setupSignedInFirebase(fb);
@@ -1013,7 +1012,7 @@ describe('this page\'s sign-out (A2-8)', () => {
   });
 });
 
-describe('sign-in and token refresh against the stored session (A2-2 .. A2-4)', () => {
+describe('sign-in and token refresh against the stored session', () => {
   afterEach(() => {
     vi.useRealTimers();
     cleanGlobals();
@@ -1039,7 +1038,8 @@ describe('sign-in and token refresh against the stored session (A2-2 .. A2-4)', 
     expect(globalThis.LithiumStore.calls.updateAuth).toEqual([]);
   });
 
-  // The CAS half of the Review Focus case: another page's sign-out stored, its event not seen yet.
+  // The compare-and-swap half of the late-refresh case above: another page's sign-out stored, its
+  // event not seen yet.
   it('a rotated refresh token is discarded when the stored session changed meanwhile', async () => {
     const fb = loadFirebaseModule();
     const gate = deferred();
@@ -1060,7 +1060,7 @@ describe('sign-in and token refresh against the stored session (A2-2 .. A2-4)', 
     expect(await token).toBeNull();
     expect(storage._data.lithium_auth).toEqual(other);
     expect(globalThis.LithiumStore.calls.updateAuth).toEqual([{
-      // emailVerified omitted: the stored flag is kept (final review m5).
+      // emailVerified omitted: the stored flag is kept.
       next: { uid: TEST_UID, refresh: 'rotated', email: 'user@example.com' },
       expectSessionId: 'seed-session', newSession: false,
     }]);
@@ -1138,8 +1138,8 @@ describe('sign-in and token refresh against the stored session (A2-2 .. A2-4)', 
     expect(document.getElementById('login-error').textContent).toBe('');
   });
 
-  // A2-6: the §8 re-read of a task compares the task's session, not the page's.
-  it('a task whose stored session changed stops at the §8 re-read', async () => {
+  // The early re-read of a task compares the task's session, not the page's.
+  it('a task whose stored session changed stops at the early re-read', async () => {
     const fb = loadFirebaseModule();
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, {}))] });
     globalThis.items = [{ id: 'edit' }];

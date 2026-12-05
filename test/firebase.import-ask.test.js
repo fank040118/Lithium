@@ -8,7 +8,7 @@ import {
 } from './helpers/setupSignedInFirebase.js';
 import { canonLink } from './helpers/canonicalItems.js';
 
-// Stage 4 Task 2 (plan addendum A2, rulings S3 / S4): "the cloud has no data and the local one is
+// "The cloud has no data and the local one is
 // not pristine" asks instead of importing whenever the stored baseline account is not this one
 // (a first sign-in, baseUid null, as well as an account switch): an import pending (kind 'import')
 // in the one stored slot. Nothing is asked or adopted under a quarantine; the consent pulls at once
@@ -31,7 +31,7 @@ function cloudDoc(fb, items, updateTime = CLOUD_TS) {
     },
   };
 }
-// A document without fields (Known, empty: §7.3's 'empty').
+// A document without fields (Known, empty).
 const EMPTY_DOC = { updateTime: CLOUD_TS };
 
 let visibility = 'visible';
@@ -90,7 +90,7 @@ const firstPull = async (fb, options = { trigger: 'sign-in' }) => {
   await vi.advanceTimersByTimeAsync(5000);
 };
 
-describe('§7.1: an empty cloud asks when the baseline account is not this one (A2-1, A2-6, S3)', () => {
+describe('an empty cloud asks when the baseline account is not this one', () => {
   describe.each(VARIANTS)('%s', (_name, baseUid, isSwitch) => {
     it.each(EMPTY_CLOUDS)('the first pull over %s records an import pending and uploads nothing', async (_c, doc, cloudState) => {
       vi.useFakeTimers();
@@ -102,7 +102,8 @@ describe('§7.1: an empty cloud asks when the baseline account is not this one (
       expect(storedSync(storage).pending).toMatchObject({
         kind: 'import', uid: TEST_UID, info: { isAccountSwitch: isSwitch, cloudState, trigger: 'sign-in' },
       });
-      // The baseline account is not written while asking (§7.1 row 2; D18).
+      // The baseline account is not written while asking: data only goes to an account's empty
+      // cloud after the user chooses to import (or when the device already belongs to that account).
       expect(storedSync(storage)).toMatchObject({ baseUid, baseline: { kind: 'unknown' } });
       expect(net.patches).toEqual([]);
       expect(conflictHook).toHaveBeenCalledTimes(1);
@@ -137,7 +138,7 @@ describe('§7.1: an empty cloud asks when the baseline account is not this one (
       expect(net.patches).toEqual([]);
     });
 
-    // A2-6 ⑤ (review 2 n6): the one slot; the conflict becomes the import ask.
+    // There is one pending slot per profile; the conflict becomes the import ask.
     it('a conflict pending whose cloud turns empty becomes an import ask', async () => {
       vi.useFakeTimers();
       const fb = loadFirebaseModule();
@@ -179,7 +180,7 @@ describe('§7.1: an empty cloud asks when the baseline account is not this one (
       expect(net.patches).toEqual([]);
     });
 
-    // §7.1 condition ② / Q2 / D7: defaults never edited have nothing to bring along.
+    // Defaults never edited have nothing to bring along.
     it('a pristine local record adopts the empty cloud and asks nothing', async () => {
       vi.useFakeTimers();
       const fb = loadFirebaseModule();
@@ -193,7 +194,7 @@ describe('§7.1: an empty cloud asks when the baseline account is not this one (
       expect(net.patches).toEqual([]);
     });
 
-    // A2-5 (review 1 m11): the page's snapshot may lag another page's committed edit.
+    // The page's snapshot may lag another page's committed edit.
     it('pristine is judged on the in-lock read, not the page snapshot', async () => {
       vi.useFakeTimers();
       const fb = loadFirebaseModule();
@@ -213,7 +214,7 @@ describe('§7.1: an empty cloud asks when the baseline account is not this one (
       expect(net.patches).toEqual([]);
     });
 
-    // §7.1 condition ④ (review 2 n1): under a quarantine nothing is asked and nothing adopted, in
+    // Under a quarantine nothing is asked and nothing adopted, in
     // every mode (a forced switch first pull and a manual pull included).
     it.each([
       ['the forced first pull', (fb) => firstPull(fb, { trigger: 'startup', force: true })],
@@ -234,7 +235,7 @@ describe('§7.1: an empty cloud asks when the baseline account is not this one (
       expect(fb._getSyncDebugState().firstPullRetryArmed).toBe(false);
     });
 
-    // Review (Task 2) m1: the in-lock read is the guard for a page whose memory has not heard
+    // The in-lock read is the guard for a page whose memory has not heard
     // another page's quarantine write yet; with only this page's status() a first sign-in's pull
     // would pass and adopt or ask.
     it('a quarantine only the in-lock read sees stops the pull too', async () => {
@@ -255,7 +256,7 @@ describe('§7.1: an empty cloud asks when the baseline account is not this one (
       expect(net.patches).toEqual([]);
     });
 
-    // Review (Task 2) m3: the quarantine is judged before the pristine check. A pristine record
+    // The quarantine is judged before the pristine check. A pristine record
     // under a quarantine is probably unreachable with the real store (a lossy record reads
     // pristine null, a cloud-origin landing is not pristine); the order is pinned regardless.
     it('a quarantine stops the pull before a pristine record would adopt the empty cloud', async () => {
@@ -291,7 +292,7 @@ describe('§7.1: an empty cloud asks when the baseline account is not this one (
       expect(globalThis.showToast).not.toHaveBeenCalled();
     });
 
-    // Review 1 m2: no wait for the next load or upload (a switch's automatic upload stops at
+    // No wait for the next load or upload (a switch's automatic upload stops at
     // switch-pending and sends no pull).
     it('consent to the quarantine pulls at once and asks', async () => {
       vi.useFakeTimers();
@@ -363,7 +364,7 @@ describe('§7.1: an empty cloud asks when the baseline account is not this one (
     expect(storedSync(storage).baseUid).toBeNull();
   });
 
-  // §7.1 condition ③: this account's own empty cloud is no import ask (Q3).
+  // This account's own empty cloud is no import ask.
   it('with this account as the baseline account an empty cloud is adopted and the dirty record imported', async () => {
     vi.useFakeTimers();
     const fb = loadFirebaseModule();
@@ -394,7 +395,7 @@ describe('§7.1: an empty cloud asks when the baseline account is not this one (
     expect(storedSync(storage).pending).toBeNull();
   });
 
-  // §7.1 "恢复拉取 404" (Q3): an upload whose document vanished rebuilds it.
+  // An upload whose document vanished (a 404 on its recovery pull) rebuilds it.
   it('an upload\'s recovery pull that finds 404 with this account as the baseline account rebuilds without asking', async () => {
     vi.useFakeTimers();
     const fb = loadFirebaseModule();
@@ -420,7 +421,7 @@ describe('§7.1: an empty cloud asks when the baseline account is not this one (
     expect(storedSync(storage).pending).toBeNull();
   });
 
-  // §7.1 condition ④: a read-only page runs no task.
+  // A read-only page runs no task.
   it('a read-only page asks nothing', async () => {
     vi.useFakeTimers();
     const fb = loadFirebaseModule();
@@ -432,7 +433,7 @@ describe('§7.1: an empty cloud asks when the baseline account is not this one (
     expect(storedSync(storage).pending).toBeNull();
   });
 
-  // §7.1 condition ①: a hidden page runs no task; the ask comes once it is shown.
+  // A hidden page runs no task; the ask comes once it is shown.
   it('a hidden page asks nothing until it is shown', async () => {
     vi.useFakeTimers();
     Object.defineProperty(document, 'visibilityState', { get: () => visibility, configurable: true });
@@ -452,7 +453,7 @@ describe('§7.1: an empty cloud asks when the baseline account is not this one (
     expect(conflictHook).toHaveBeenCalledTimes(1);
   });
 
-  // §7.1 condition ①: a pull whose session ended writes nothing.
+  // A pull whose session ended writes nothing.
   it('a pull of a session that ended asks nothing', async () => {
     vi.useFakeTimers();
     const fb = loadFirebaseModule();
@@ -492,7 +493,7 @@ async function askPending(fb, options = {}) {
   return { ...env, ask };
 }
 
-describe('an import ask answers only import (choose-local) now: "not now" is gone (Stage 4 Task 3)', () => {
+describe('an import ask answers only import (choose-local): "not now" is not a choice', () => {
   it('not-now is no longer a choice', async () => {
     vi.useFakeTimers();
     const fb = loadFirebaseModule();
