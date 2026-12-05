@@ -2,9 +2,9 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import { seedStoreRecords } from './helpers/seedStoreRecords.js';
 import * as S from './characterization/support.js';
 
-// The adoption rule (another page's sync record is adopted only when no pending of this session, hold or
-// quarantine exists, the baseline is valid and the record is the synced one or descends from it) judged on the upload's
-// in-lock re-read right before its payload, and the
+// The adoption rule (another page's sync record is adopted only when there is no pending of this
+// session, no hold and no quarantine, the baseline is valid and the record is the synced one or
+// descends from it) judged on the upload's in-lock re-read right before its payload, and the
 // persisted in-flight list lithium_sync.inflight = null | [{ uid, payloadHash, cidAtStart }] (at most
 // three, appended before each PATCH, recognition only). Pages of one profile against the cloud double
 // and the real broker, fake clock. Unit-level cases of the in-lock re-read run against the globals store

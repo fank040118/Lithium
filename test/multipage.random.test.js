@@ -679,10 +679,11 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
     delayGet: 3, killBackground: 2, abortCommit: 2, failSet: 2, lateSet: 2, unknownVerdict: 2, starve: 1,
     sessionFail: 1, killDuringWrite: 2,
   };
-  // Another device's write meets a dirty record almost always, and the sync engine has no periodic pull, so the
-  // run then ends with a pending conflict (correctly: it is stored in the sync record and the other
-  // pages follow it; no page re-pulls on its own); so does an edit after an off-chain write. Only some runs have these, so that the others can show the dirty
-  // record ending uploaded.
+  // Another device's write meets a dirty record almost always, and the sync engine has no periodic
+  // pull, so the run then ends with a pending conflict (correctly: it is stored in the sync record
+  // and the other pages follow it; no page re-pulls on its own); so does an edit after an
+  // off-chain write. Only some runs have these, so that the others can show the dirty record
+  // ending uploaded.
   const otherDevices = sync && (typeof seed === 'number' ? seed % 2 === 0 : rng.chance(0.5)); // even seeds
   const WEIGHTS = sync
     ? { ...BASE_WEIGHTS, manualUpload: 3, otherDevice: otherDevices ? 1 : 0, offChain: otherDevices ? 2 : 0, hide: 4, commitAndClose: 3 }

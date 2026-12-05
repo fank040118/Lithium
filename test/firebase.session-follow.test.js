@@ -1138,8 +1138,8 @@ describe('sign-in and token refresh against the stored session', () => {
     expect(document.getElementById('login-error').textContent).toBe('');
   });
 
-  // The early guard re-read of a task compares the task's session, not the page's.
-  it('a task whose stored session changed stops at the early guard re-read', async () => {
+  // The dequeue guard's in-lock read compares the task's session, not the page's.
+  it('a task whose stored session changed is skipped at the in-lock read of the dequeue guard', async () => {
     const fb = loadFirebaseModule();
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, {}))] });
     globalThis.items = [{ id: 'edit' }];

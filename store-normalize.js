@@ -178,8 +178,8 @@
   }
 
   // SHA-256 (FIPS 180-4) of a byte array, as lowercase hex. Synchronous on purpose: an upload's
-  // payloadHash is taken inside the upload's synchronous segment (from reading the
-  // record to putting the in-flight entry in place; the request itself goes out after updateSync's await), which
+  // payloadHash is taken inside the upload's synchronous segment (from reading the record to
+  // issuing the in-flight write; the request itself goes out after updateSync's await), which
   // crypto.subtle (always asynchronous) cannot be part of. Payloads are bounded (~90 KB).
   const SHA256_K = new Uint32Array([
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,

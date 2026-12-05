@@ -763,7 +763,7 @@ describe('account switch to an empty cloud', () => {
       const { world, pages: [a, b] } = await switchedPages('dirty', { pages: 2 });
       watchToasts(a);
       watchToasts(b);
-      // B's choose-local: the dequeue guard's read is the first, its own re-read before the upload the second.
+      // B's choose-local: the dequeue guard's read is the first, its early guard re-read the second.
       holdStorageRead(b, 2, { after: false });
       $(b, 'sync-conflict-use-local').click();
       await world.clock.advance(200);

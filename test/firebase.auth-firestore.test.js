@@ -857,7 +857,8 @@ describe('_fsGet', () => {
 });
 
 // _fsSet sends one prepared PATCH: the caller passes the url (with its
-// precondition), the token and the body (see the in-lock re-read right before the payload, in _pushCore's pre-request block).
+// precondition), the token and the body (see the in-lock re-read right before the payload, in
+// _pushCore's pre-request block).
 function fsSetArgs(fb, body = '{"fields":{}}') {
   return {
     url: fb._docUrl() + fb._preconditionQuery({ updateTime: '2023-12-31T00:00:00.000000Z' }),

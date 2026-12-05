@@ -4,7 +4,8 @@
 // heartbeat / ack, release, cancel, settled. The page keeps its own view of every lease and never
 // writes on a grant it cannot vouch for:
 //  - lastSentAt is the send time of the message that last proved the grant: its request, then each
-//    acked heartbeat that listed it. Both the monotonic clock and the wall clock (CHECK_WALL_CLOCK) are checked; either one past L - delta fails.
+//    acked heartbeat that listed it. Both the monotonic clock and the wall clock (CHECK_WALL_CLOCK)
+//    are checked; either one past L - delta fails.
 //  - Invalidation is one-way: onDisconnect, an ack that leaves out a grant its heartbeat listed, an
 //    ack from another instance, or a failed local lease check. Invalid grants leave the heartbeats
 //    and are released once their writes have settled.

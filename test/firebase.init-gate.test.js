@@ -250,7 +250,7 @@ describe('uploads and manual actions during pendingInit', () => {
 // writable again (an automatic upload, still under every _pushCore check). Choose-local refused the
 // same way keeps its conflict for the user to retry. The store goes initializing on the task's
 // second sync-view read (the dequeue guard's is the first): the pull's re-read after its GET, or
-// choose-local's own early re-read.
+// choose-local's early guard re-read.
 describe('a conflict choice refused during initialization', () => {
   async function bootConflict() {
     vi.useFakeTimers();

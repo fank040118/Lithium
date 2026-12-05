@@ -180,8 +180,9 @@
     }
 
     // The overwritten value had a cid and the new write did not chain on it: a fork. A late write
-    // may have overwritten another page's edit; this is detected (reported as a fork event, logged, and the next sync compares first), not undone. An own
-    // overwritten cid is remembered for the verdict of a write whose grant was lost.
+    // may have overwritten another page's edit; this is detected (reported as a fork event, logged,
+    // and the next sync compares first), not undone. An own overwritten cid is remembered for the
+    // verdict of a write whose grant was lost.
     function forkEvent(oldValue, newValue) {
       const mine = oldValue.writer === PAGE_ID;
       if (mine || ownCids.has(oldValue.cid)) forkedCids.add(oldValue.cid);

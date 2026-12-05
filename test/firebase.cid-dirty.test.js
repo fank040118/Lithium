@@ -458,9 +458,9 @@ describe('the non-descendant / fork check is repeated at the payload', () => {
   });
 });
 
-// The descent / fork check at the in-lock re-read right before the payload is unconditional, and what counts as judged is what the
-// internal pull itself judged (not a snapshot read after it returned); a fork seen after the pull's
-// snapshot is not covered by its compare.
+// The descent / fork check at the in-lock re-read right before the payload is unconditional, and
+// what counts as judged is what the internal pull itself judged (not a snapshot read after it
+// returned); a fork seen after the pull's snapshot is not covered by its compare.
 describe('the non-descendant / fork check after an internal pull', () => {
   // A dirty record whose content equals the cloud except for clocks, which the cloud has no opinion
   // on: the baseline pull (Unknown baseline) compares it equal and lands it as a dirty descendant,

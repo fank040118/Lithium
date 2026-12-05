@@ -39,8 +39,8 @@ function otherPageWrites(storage, f, { synced = false } = {}) {
 // Signed in, clean, the real store loaded over LOCAL_ITEMS (synced: syncedCid is its cid). `onGet(n)`
 // runs before the n-th GET answers. `onDecide(n)` runs right after the n-th pull's landing read (one
 // readConsistent of lithium_data and the sync view; the second such read after the GET,
-// the first being the early guard re-read): a write made there is one this page has not seen when it judges,
-// so its replace() is local-changed.
+// the first being the pull's storage re-read after its GET): a write made there is one this page
+// has not seen when it judges, so its replace() is local-changed.
 async function boot(fb, { docFields = fields(CLOUD_ITEMS), onGet = () => {}, onDecide = null, patch, lockClient } = {}) {
   const net = { gets: 0, patches: [] };
   let decideArmed = false;

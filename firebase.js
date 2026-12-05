@@ -960,9 +960,9 @@ function _clearSyncViewRetry() {
 }
 
 // Bumped by every write of the in-memory sync view (_adoptSyncView, and the
-// synced cid of _refreshSyncView). An adoption driven by a store event without
-// the sync lock (as the pending conflict's mirror also does) reads the view first and
-// gives up when anything else wrote memory meanwhile: its read may be older.
+// synced cid of _refreshSyncView). An adoption driven by a store event without the sync lock
+// (as the pending conflict's mirror also does) reads the view first and gives up when anything
+// else wrote memory meanwhile: its read may be older.
 let _syncViewSeq = 0;
 
 // Re-reads the sync view and its synced cid into memory (after a store write
@@ -988,10 +988,11 @@ async function _refreshSyncedCid() {
   return r ? r.view.syncedCid || null : null;
 }
 
-// Precondition for adopting the stored sync view without the sync lock (the descendant
-// fast-forward of _pullCore and the sync-event adoption of _afterSyncEvent): the stored
-// sync view is a Known baseline of the signed-in account with a synced cid. `raw`, when given, must be that very
-// version (a GET's updateTime, string-equal). The pair is not always exact:
+// Precondition for adopting the stored sync view into memory. Callers: _pullCore's descendant
+// fast-forward (inside a task, on that task's readConsistent) and _afterSyncEvent's adoption
+// (lock-free). The stored sync view is a Known baseline of the signed-in account with a synced
+// cid. `raw`, when given, must be that very version (a GET's updateTime, string-equal). The
+// pair is not always exact:
 // _adoptCloudVersion without a syncedCid (the auto "unchanged" path,
 // cloudEmpty) keeps the stored synced cid, and a cross-page race can store a
 // newer cid with an older baseline. Such a mismatched pair's baseline is
@@ -3052,10 +3053,10 @@ async function _pushCore(ctx, { precondition, requireDescent = false, manual = f
   }
   // The end of segment 1 appends this upload's in-flight entry
   // in one updateSync. That write goes through guardedWrite with the sync
-  // grant: it is also the lease check of that grant
-  // (guardedWrite renews an old grant with a heartbeat first; never isValid(): a long-queued grant
-  // would be judged lost before its first heartbeat). Not ok: no PATCH. session-changed ends
-  // silently (no error shown); lock-lost is re-armed.
+  // grant: it is also the lease check of that grant (guardedWrite renews an old grant with a
+  // heartbeat first; never isValid(): a long-queued grant would be judged lost before its first
+  // heartbeat). Not ok: no PATCH. session-changed ends silently (no error shown); lock-lost is
+  // re-armed.
   const entry = { uid, payloadHash: _payloadHashOf(JSON.parse(body).fields), cidAtStart };
   const w = await LithiumStore.updateSync((view) => ({ ...view, inflight: _appendInflight(view.inflight, entry) }), {
     sessionId: ctx.sessionId, syncGrant: ctx.syncGrant,
@@ -5491,10 +5492,10 @@ async function _handleConflictChoice(choice, options = {}) {
       _renderSyncConflictDialog(_conflictInfo);
       _setConflictError(r.code);
     } else if (r?.code === 'payload-too-large' && _conflictInfo) {
-      // The local data grew past the limit after the dialog opened (a fallback: the render-time size check,
-      // _conflictLocalTooLarge, did not catch it; rarely reached). Re-render so the size is rechecked: when it now reads too
-      // large, the persistent note explains and use-local turns disabled;
-      // otherwise the inline error does, so the failure is never silent.
+      // The local data grew past the limit after the dialog opened (a fallback: the render-time
+      // size check, _conflictLocalTooLarge, did not catch it; rarely reached). Re-render so the
+      // size is rechecked: when it now reads too large, the persistent note explains and use-local
+      // turns disabled; otherwise the inline error does, so the failure is never silent.
       _renderSyncConflictDialog(_conflictInfo);
       _setConflictError(_conflictLocalTooLarge ? null : r.code);
     } else {

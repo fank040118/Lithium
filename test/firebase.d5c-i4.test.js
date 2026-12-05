@@ -20,9 +20,9 @@ import { canonLink } from './helpers/canonicalItems.js';
 // Against the globals store double (single page, no storage events: this page never hears another
 // page's sync write, i.e. the lock-free adoption on sync events is out of the picture):
 //  - the adoption rule on the upload's in-lock re-read right before its payload is taken: a stored
-//    sync view other than memory is adopted when the rule holds (no pending of this session, no hold or
-//    quarantine, a valid baseline, the synced record or a descendant of it), else the upload goes to its recovery pull
-//    (recovery-needed, recoveryGet budget);
+//    sync view other than memory is adopted when the rule holds (no pending of this session, no
+//    hold or quarantine, a valid baseline, the synced record or a descendant of it), else the
+//    upload goes to its recovery pull (recovery-needed, recoveryGet budget);
 //  - the in-flight append that ends the upload's pre-send part, and its failure modes;
 //  - the hit rule of the persisted in-flight list (a lossy cloud hits it only with a cloud-origin
 //    consent whose rawHash equals the cloud raw);

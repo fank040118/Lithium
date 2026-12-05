@@ -58,7 +58,8 @@ describe('sync main chain (current behavior)', () => {
     expect(page.errors).toEqual([]);
   });
 
-  // startpage_* 键并入数据记录，基线并入同步记录；本例的 v1 状态（editRev = syncedRev、基线属于当前账号）迁移后为受信任，所以走快路径；不受信任的设备（如登出状态迁移而来）会先比对。
+  // startpage_* 键并入数据记录，基线并入同步记录。本例的 v1 状态（editRev = syncedRev、基线属于
+  // 当前账号）迁移后为受信任，所以走快路径；不受信任的设备（如登出状态迁移而来）会先比对。
   it('fast path skips landing when the cloud is unchanged since the baseline', async () => {
     const world = S.newWorld();
     // The cloud content differs from local on purpose: only the updateTime match may keep local as it is.

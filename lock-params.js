@@ -20,7 +20,9 @@
     W_MS,
     M_MISSES: 3,                                  // consecutive missing acks before the page gives up the lease
     WAIT_TIMEOUT_MS: L_MS + Q_MS + U_MS + W_MS + 2000,
-    WRITE_ESTIMATE_MS: 500,                       // expected time of one write: a grant older than L - DELTA - this is renewed by a heartbeat before the write
+    // Expected time of one write: a grant older than L - DELTA - this is renewed by a heartbeat
+    // before the write.
+    WRITE_ESTIMATE_MS: 500,
     CHECK_WALL_CLOCK: true,                       // the page-side lease check also compares the wall clock
     COMMIT_REDO_MAX: 2,
     ANC_K: 16,                                    // ancestor window length

@@ -142,8 +142,8 @@ describe('re-read through readConsistent', () => {
     ['invalid sync record', { sync: null }, 'known', 'baseline-cleared', 'baseline-cleared'],
     ['invalid sync record', { sync: null }, 'unknown', 'baseline-pull', 'proceed'],
     ['valid stored', {}, 'unknown', 'baseline-pull', 'proceed'],
-    // A differing stored value proceeds; the upload's in-lock re-read right before its payload judges whether
-    // to adopt it.
+    // A differing stored value proceeds; the upload's in-lock re-read right before its payload
+    // judges whether to adopt it.
     ['differs', { sync: { baseline: { kind: 'known', raw: OTHER_TS } } }, 'known', 'proceed', 'proceed'],
     ['absent vs known', { sync: { baseline: { kind: 'absent' } } }, 'known', 'proceed', 'proceed'],
     ['known vs absent', {}, 'absent', 'proceed', 'proceed'],
