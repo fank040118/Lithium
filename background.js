@@ -1,6 +1,6 @@
-// Lithium background: service worker (Chrome) / event page (Firefox) hosting the lock broker
-// (spec 4.4). Two FIFO queues (`data`, `sync`) arbitrated over `runtime.connect({ name: 'lithium-lock' })`
-// ports. Its only storage access is the session area key `lithium_lock_state` (spec D1).
+// Lithium background: service worker (Chrome) / event page (Firefox) hosting the lock broker.
+// Two FIFO queues (`data`, `sync`) arbitrated over `runtime.connect({ name: 'lithium-lock' })`
+// ports. Its only storage access is the session area key `lithium_lock_state`.
 // Firefox loads lock-params.js through the manifest; the Chrome service worker imports it here.
 if (typeof importScripts === 'function' && typeof LITHIUM_LOCK_PARAMS === 'undefined') importScripts('lock-params.js');
 
@@ -22,10 +22,10 @@ const LithiumLockBroker = (() => {
   }
 
   // Registers runtime.onConnect synchronously (MV3 only wakes a worker for listeners added in the
-  // script's first run, ruling F18); start() reads lithium_lock_state and nothing is granted before
-  // that read finishes (R5-m4). `now` is the monotonic clock every lease, quiet period and unsettled
+  // script's first run); start() reads lithium_lock_state and nothing is granted before
+  // that read finishes. `now` is the monotonic clock every lease, quiet period and unsettled
   // wait runs on; timers are set only at the points where something is due (no polling). `wallNow`
-  // is used only for the persisted dataLease, which must outlive this instance (spec 4.4 后台重启).
+  // is used only for the persisted dataLease, which must outlive this instance.
   function create({ runtime, session, now, wallNow, setTimeout, clearTimeout, params, log }) {
     const say = typeof log === 'function' ? log : () => {};
     const { L_MS, Q_MS, U_MS, W_MS, SESSION_FAIL_LIMIT, RECONNECT_BACKOFF_MS } = params;
@@ -37,13 +37,14 @@ const LithiumLockBroker = (() => {
     // grants: { grantId, conn, reqId, holderId, lock, grantedAt, lastListedAt, expiryTimer }
     const holders = { data: null, sync: null };
     // After an abnormal end (expiry, disconnect without release) a lock is handed on only from this
-    // monotonic time on (rules 4, 5). Both locks wait: the next sync holder's decision read is
-    // lock-free, so Q must cover the previous holder's write that was sent but has not landed (I2).
+    // monotonic time on. Both locks wait: the next sync holder's decision read is
+    // lock-free, so Q must cover the previous holder's write that was sent but has not landed.
     // Also used for the previous instance's lease at start and the retry after a failed lease write.
     const quietUntil = { data: -Infinity, sync: -Infinity };
     const pumpTimers = { data: null, sync: null };
-    // Pages that reported a write still in flight under a data grant (rule 6; of this instance, of
-    // the previous one per its persisted lease, or of an unnamed grant): conn -> { grantId, timer }.
+    // Pages that reported a write still in flight under a data grant (an unsettled report; of this
+    // instance, of the previous one per its persisted lease, or of an unnamed grant):
+    // conn -> { grantId, timer }.
     // While any is pending the data lock is not granted.
     const unsettledWaits = new Map();
     let lastDataGrantId = null;
@@ -55,7 +56,7 @@ const LithiumLockBroker = (() => {
     const UNKNOWN = Symbol('unknown');
     let previousLease = null;
 
-    // Persisted state (spec 4.4 写入顺序). `currentLease` is what this instance last asked to be in
+    // Persisted state (a data grant is sent only after its lease is stored). `currentLease` is what this instance last asked to be in
     // session storage; writes are chained so they land in that order. `leaseStored`: session storage
     // may hold a non-null dataLease (ours, or the previous instance's until we overwrite or clear it).
     let currentLease = null;
@@ -68,7 +69,7 @@ const LithiumLockBroker = (() => {
     const awaitingWelcome = new Set(); // connections that said hello while unavailable
     // Every open page port (page-query: a page is live while its port is open).
     const conns = new Set();
-    // Acks that extend a data grant and wait for one shared session write (n1).
+    // Acks that extend a data grant and wait for one shared session write.
     let pendingAcks = [];
 
     function post(conn, message) {
@@ -80,7 +81,7 @@ const LithiumLockBroker = (() => {
       }
     }
 
-    // Queued requests of a port, plus its data request whose grant is still being persisted (m8):
+    // Queued requests of a port, plus its data request whose grant is still being persisted:
     // that one counts as outstanding for the order and duplicate-reqId checks.
     function queuedOf(conn) {
       const entries = LOCKS.flatMap((lock) => queues[lock].filter((entry) => entry.conn === conn));
@@ -90,10 +91,10 @@ const LithiumLockBroker = (() => {
     }
 
     // Lock order (deny 'order'): keyed by (port, holderId), so a reconnected page whose old port's
-    // disconnect has not arrived yet is not refused (review I5); other holderIds are unaffected.
+    // disconnect has not arrived yet is not refused; other holderIds are unaffected.
     // The only legal second request of a holder is `data` while it HOLDS `sync`. Everything else is
     // refused: re-requesting a lock it has (self-deadlock), `sync` while holding `data`, and any
-    // request while another of its requests is still queued (ruling R-T2a: grant order is not
+    // request while another of its requests is still queued (grant order is not
     // request order, so two outstanding requests can invert the lock order against another holder).
     function violatesOrder(conn, lock, holderId) {
       for (const grant of conn.grants.values()) {
@@ -108,7 +109,7 @@ const LithiumLockBroker = (() => {
       return [...conn.grants.values()].some((grant) => grant.reqId === reqId);
     }
 
-    // Lease expiry = max(grant time, last heartbeat that listed the grant) + L (rule 4). Messages
+    // Lease expiry = max(grant time, last heartbeat that listed the grant) + L. Messages
     // received while the request was still queued never count: lastListedAt starts at the grant.
     function expiresAt(grant) {
       return Math.max(grant.grantedAt, grant.lastListedAt) + L_MS;
@@ -144,7 +145,7 @@ const LithiumLockBroker = (() => {
       if (lock === 'data' && unsettledWaits.size > 0) return;
       const next = queues[lock].shift();
       if (!next) {
-        // Free with nobody waiting (after a release, or after a revocation's Q, R5-m1).
+        // Free with nobody waiting (after a release, or after a revocation's Q).
         if (lock === 'data' && leaseStored) clearLease();
         return;
       }
@@ -166,7 +167,7 @@ const LithiumLockBroker = (() => {
         return;
       }
       // The data lock is granted only once its lease is in session storage; meanwhile the lock is
-      // taken (review m8).
+      // taken.
       grant.persisting = true;
       persist({ grantId: grant.grantId, expiresAtWall: wallNow() + L_MS }).then((ok) => {
         grant.persisting = false;
@@ -219,7 +220,7 @@ const LithiumLockBroker = (() => {
       return RECONNECT_BACKOFF_MS[Math.min(Math.max(i, 0), RECONNECT_BACKOFF_MS.length - 1)];
     }
 
-    // A session call that has not settled after W counts as failed (ruling R-FIN3): a hung read or
+    // A session call that has not settled after W counts as failed: a hung read or
     // write must reach the existing failure paths (read: wait L + Q; write: failure count, backoff,
     // unavailable) instead of blocking the broker. A write that times out may still land later.
     function sessionCall(op, call) {
@@ -240,7 +241,7 @@ const LithiumLockBroker = (() => {
       return writeState(dataLease);
     }
 
-    // A failed clear below the failure limit is retried through pump after a backoff (R5-m1: the
+    // A failed clear below the failure limit is retried through pump after a backoff (the
     // next cold start should not wait); while unavailable the retry loop writes it.
     function clearLease() {
       persist(null).then((ok) => {
@@ -269,7 +270,7 @@ const LithiumLockBroker = (() => {
       return run;
     }
 
-    // Spec 4.4 / n6: deny everything queued and every new request, no welcome, retry the write.
+    // Deny everything queued and every new request, send no welcome, retry the write.
     function enterUnavailable() {
       if (unavailable) return;
       unavailable = true;
@@ -317,7 +318,8 @@ const LithiumLockBroker = (() => {
       pump(grant.lock);
     }
 
-    // Revocation happens only once the lease has run out (rule 7), then the lock waits Q (rule 4).
+    // Revocation happens only once the lease has run out (an issued write cannot be cancelled, so a
+    // lease is never taken back early), then the lock waits Q for writes issued before the expiry.
     function onExpiry(grant) {
       if (!grant.conn.grants.has(grant.grantId)) return;
       if (now() < expiresAt(grant)) {
@@ -330,13 +332,13 @@ const LithiumLockBroker = (() => {
       pump(grant.lock);
     }
 
-    // hello { unsettled: true, unsettledGrant: { instanceId, grantId } } (rule 6, n3). The data lock
+    // hello { unsettled: true, unsettledGrant: { instanceId, grantId } }: the data lock
     // waits for `settled` (at most U from the hello at `receivedAt`) unless that grant has already
-    // been handed on; the residue is then left to fork detection (D29, R-LOCK1).
+    // been handed on; the residue is then left to fork detection.
     function noteUnsettled(conn, unsettledGrant, receivedAt) {
       const valid = unsettledGrant && typeof unsettledGrant === 'object' && isId(unsettledGrant.grantId);
       if (!valid) {
-        // Cannot tell which grant it was written under: wait, fail closed (ruling R-T3a).
+        // Cannot tell which grant it was written under: wait, fail closed.
         say('unsettled report without unsettledGrant, waiting up to U', JSON.stringify(unsettledGrant ?? null));
         addUnsettledWait(conn, null, receivedAt);
         return;
@@ -350,7 +352,7 @@ const LithiumLockBroker = (() => {
         addUnsettledWait(conn, grantId, receivedAt);
         return;
       }
-      // An earlier instance's grant (ruling F13): it may still be the persisted lease only while
+      // An earlier instance's grant: it may still be the persisted lease only while
       // this instance has granted no data lock.
       if (!ready) {
         unsettledBeforeRead.push({ conn, unsettledGrant, receivedAt });
@@ -428,8 +430,8 @@ const LithiumLockBroker = (() => {
       },
 
       // A heartbeat extends only the grants it lists that are still valid; validGrantIds is every
-      // valid grant of this port, whatever the page listed (R5-I1). An ack that carries a data
-      // grant extends the page's validity, so expiresAtWall is moved first (n1).
+      // valid grant of this port, whatever the page listed. An ack that carries a data
+      // grant extends the page's validity, so expiresAtWall is moved first.
       heartbeat(conn, msg) {
         const listed = Array.isArray(msg.grantIds) ? msg.grantIds : [];
         for (const grantId of listed) {
@@ -463,7 +465,7 @@ const LithiumLockBroker = (() => {
         if (endUnsettledWait(conn)) pump('data');
       },
 
-      // Withdraws a queued request; an unknown reqId (or one already granted) is ignored (R4-m5).
+      // Withdraws a queued request; an unknown reqId (or one already granted) is ignored.
       cancel(conn, msg) {
         removeQueued(conn, (entry) => entry.reqId === msg.reqId);
       },
@@ -511,7 +513,7 @@ const LithiumLockBroker = (() => {
       awaitingWelcome.delete(conn);
       removeQueued(conn, () => true);
       // Not released: the page may not know it is gone (bfcache, frozen) and may still have a write
-      // in flight, so the lock waits until max(expiry, disconnect) + Q (rule 5, both locks).
+      // in flight, so the lock waits until max(expiry, disconnect) + Q (both locks).
       for (const grant of [...conn.grants.values()]) {
         holdOff(grant.lock, Math.max(expiresAt(grant), now()) + Q_MS);
         endGrant(grant);
@@ -554,12 +556,12 @@ const LithiumLockBroker = (() => {
       return v !== null && typeof v === 'object' && !Array.isArray(v) && Object.hasOwn(v, 'dataLease');
     }
 
-    // Spec 4.4 新实例启动: nothing is granted before the read. A lease of the previous instance
+    // New instance start: nothing is granted before the read. A lease of the previous instance
     // holds BOTH locks until expiresAtWall + Q: the previous sync holder can only have a write in
-    // flight while it also held the data lock (review #2 I2). A lease is written at a wall time no
+    // flight while it also held the data lock. A lease is written at a wall time no
     // later than this read and runs L from then, so no real lease outlasts now + L: the wait is
-    // capped at L + Q, which keeps a wall clock set back from blocking saves (ruling R-T4b). If the
-    // state cannot be read (R-T4a) or is malformed, wait that cap.
+    // capped at L + Q, which keeps a wall clock set back from blocking saves. If the
+    // state cannot be read or is malformed, wait that cap.
     function start() {
       if (!started) {
         started = (async () => {
@@ -610,7 +612,7 @@ const LithiumLockBroker = (() => {
 
 globalThis.LithiumLockBroker = LithiumLockBroker;
 
-// Bootstrap: create() registers onConnect synchronously, before the first await (ruling F18).
+// Bootstrap: create() registers onConnect synchronously, before the first await.
 {
   const api = globalThis.browser ?? globalThis.chrome;
   const broker = LithiumLockBroker.create({

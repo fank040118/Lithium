@@ -1,9 +1,9 @@
-// Lithium data store (spec §4.3, §8; D19, P-L3).
+// Lithium data store.
 //
 // Owns the load status, the wallpaper preferences, the quarantine and the
-// data write entry points. load() reads the `lithium_data` state matrix (§4.3);
-// v1 data (`startpage_*`, sp_ localStorage) is migrated by the plan of
-// store-migrate.js (§8) and is read-only afterwards (D20). Every write
+// data write entry points. load() reads the `lithium_data` record and classifies it (state
+// matrix); v1 data (`startpage_*`, sp_ localStorage) is migrated by the plan of
+// store-migrate.js and the old keys are not read again afterwards. Every write
 // (commit, rebuild, replace, updateSync, the quarantine API, prefs.set) holds
 // the data lock and goes through the lock client's guardedWrite; change
 // events, refresh() and read-only recovery follow them.
@@ -11,10 +11,11 @@
 // Pages without a lock broker (e.g. newtab.html opened as a file:// page
 // outside the extension, no runtime to connect to) get a lock client that
 // reports lock-unavailable, so they load read-only (readOnlyReason
-// 'lock-unavailable'): data is shown but never written (stage 2 Task 7/11).
+// 'lock-unavailable'): data is shown but never written.
 //
-// Parts (Task 11c, ruling R-T8a): store-load.js (the v2 load and pending
-// initialization), store-events.js (the storage listener, D17 hold, refresh),
+// Parts: store-load.js (the v2 load and pending
+// initialization), store-events.js (the storage listener, holding events back until the lock is
+// released, refresh),
 // store-writers.js (the write frame, commit / rebuild), store-sync.js (the
 // sync record: updateSync, readSyncView, readConsistent), store-cloud-writes.js (replace,
 // resetToDefaults) and store-auth.js (the auth record: readAuth, updateAuth).
@@ -37,7 +38,7 @@
   const BLUR_KEY = 'startpage_wallpaper_blur';
   const DIM_KEY = 'startpage_wallpaper_dim';
   const BACKUP_PREFIX = 'lithium_backup_';
-  // What the old app.js migrateLegacyLocalStorage() moved out of localStorage (sp_ keys, §8.1).
+  // What the old app.js migrateLegacyLocalStorage() moved out of localStorage (sp_ keys).
   const LEGACY_LOCAL_STORAGE_KEYS = LithiumMigrate.LOCAL_STORAGE_KEYS;
 
   const PREF_KEYS = Object.freeze([WALLPAPER_KEY, BLUR_KEY, DIM_KEY]);
@@ -62,7 +63,7 @@
   }
 
   // `strict` (the main read outside the extension, where sp_ keys ARE the storage):
-  // a throwing getItem propagates so load() ends in read-failed (spec §4.3) instead of
+  // a throwing getItem propagates so load() ends in read-failed instead of
   // looking like an empty install that the first edit would overwrite. The best-effort
   // migration path reads non-strict: an unreadable key is just not migrated.
   function readLegacyLocalStorage(keys, { strict = false } = {}) {
@@ -134,11 +135,11 @@
     snapshot: null, // freezeSnapshot(null), right after its definition
     // v2: the lithium_data record the snapshot was read from or written as (null when none).
     record: null,
-    // v2, lock-timeout during the load (review B1): which initialization is still owed, and the
-    // plan whose view is on display (its generated ids are reused, review #2 m11).
+    // v2, lock-timeout during the load: which initialization is still owed, and the
+    // plan whose view is on display (its generated ids are reused).
     pendingInit: null,
     pendingPlan: null,
-    // The page failed closed while an initialization was still owed (A1-6, m7): its sign-out is
+    // The page failed closed while an initialization was still owed: its sign-out is
     // refused, since that initialization will never be written.
     initAbandoned: false,
   };
@@ -193,17 +194,17 @@
     }
   }
 
-  // Loads during which the write entry points may run (addendum A "unified predicate"):
+  // Loads during which the write entry points may run:
   // 'initializing' too, because they complete the pending initialization under their lock.
   const WRITABLE_LOADS = Object.freeze(['fresh', 'ok', 'initializing']);
 
   // load: 'loading' | 'initializing' | 'fresh' | 'ok' | 'read-failed' | 'lock-unavailable'
-  //   | 'unsupported-schema'. 'fresh' is the load-time classification (ruling F4): it does NOT
+  //   | 'unsupported-schema'. 'fresh' is the load-time classification (a load-time result): it does NOT
   //   flip to 'ok' after the first commit, only a new load() changes it.
   // readOnlyReason: null | 'read-failed' | 'page-failed' | 'lock-unavailable' | 'unsupported-schema'
-  //   ('page-failed' with load 'read-failed', see failClosed; spec §17 row 28).
+  //   ('page-failed' with load 'read-failed', see failClosed).
   // pendingInit: null | 'fresh' | 'migration' | 'lossy' | 'shell' | 'complete' — set while the load's
-  //   initialization waits for the data lock (lock-timeout); not read-only (review B1, D26).
+  //   initialization waits for the data lock (lock-timeout); not read-only.
   // canWrite: derived, !readOnly && load is fresh / ok / initializing.
   function status() {
     return {
@@ -232,15 +233,15 @@
     return !!v && typeof v === 'object' && !Array.isArray(v);
   }
 
-  // ---- quarantine (§6.7, D12; overview P11) -----------------------------------
+  // ---- quarantine ---------------------------------------------------------------
 
   const MAX_CLOUD_BACKUP_KEYS = 3;
 
   // Reads a stored `lithium_quarantine` value into the public record shape.
   // Fail closed: a malformed record still quarantines (consent stays null)
   // instead of silently lifting the pause. A consent with rawHash null is
-  // only accepted for a record without a backup key (spec §17 row 29), so a
-  // broken record can still be resolved. cloudBackupKeys (spec §17 row 31):
+  // only accepted for a record without a backup key, so a
+  // broken record can still be resolved. cloudBackupKeys:
   // non-array -> [], non-strings dropped, the last 3 kept.
   function parseQuarantine(value) {
     if (value === undefined || value === null) return null;
@@ -307,7 +308,7 @@
     return lastBackupMs;
   }
 
-  // SHA-256 hex of the canonical JSON of a backup's raw content (P11; the digest firebase.js's
+  // SHA-256 hex of the canonical JSON of a backup's raw content (the digest firebase.js's
   // payloadHash shares).
   function rawHashOf(raw) {
     return LithiumNormalize.sha256Canonical(raw);
@@ -325,8 +326,8 @@
     return out.status === 'aborted' ? 'lock-unavailable' : out.status;
   }
 
-  // All writes hold the data lock (addendum A "隔离 API 进入数据锁"); they skip the lithium_data
-  // record check and never return 'aborted' (review I5).
+  // All writes hold the data lock; they skip the lithium_data
+  // record check and never return 'aborted'.
   const quarantine = Object.freeze({
     get() {
       return state.quarantineRecord;
@@ -336,7 +337,7 @@
     // writes nothing and only notifies (the UI hides its prompt; quarantine and sync pause stay).
     // `prompted`: the record quarantine.get() returned when the prompt was shown. If the locked
     // re-read differs from it in at, backupKey or cloudBackupKeys, nothing is written and
-    // 'record-changed' tells the UI to ask again (spec §17 row 31). Omitted: no comparison.
+    // 'record-changed' tells the UI to ask again. Omitted: no comparison.
     // Resolves 'ok' | 'record-changed' | 'read-only' | 'lock-unavailable' | 'lock-timeout'
     //   | 'lock-lost' | 'write-failed'.
     async resolve(choice, { prompted } = {}) {
@@ -353,7 +354,7 @@
       return quarantineStatus(out);
     },
 
-    // Conflict path (firebase.js): a lossy cloud that is not landed is still backed up (§6.7),
+    // Conflict path (firebase.js): a lossy cloud that is not landed is still backed up,
     // with no quarantine record (the local data is intact). `syncGrant` as for replace().
     // Resolves { status: 'ok', backupKey } | { status: 'read-only' | 'lock-unavailable'
     //   | 'lock-timeout' | 'lock-lost' | 'write-failed' }.
@@ -370,7 +371,7 @@
     },
   });
 
-  // The record the prompt showed differs from the locked re-read (spec §17 row 31): compared by
+  // The record the prompt showed differs from the locked re-read: compared by
   // content, since an append at the cap of 3 keeps the length.
   function changedSincePrompt(record, prompted) {
     const N = LithiumNormalize;
@@ -385,8 +386,8 @@
     const events = adoptQuarantineRead(record);
     if (!record || record.consent !== null) return { status: 'ok', events }; // nothing pending
     if (isPlainObject(prompted) && changedSincePrompt(record, prompted)) return { status: 'record-changed', events };
-    // rawHash: of the stored backup, whatever its shape (spec §17 row 30); null for a record
-    // without a backup key (row 29).
+    // rawHash: of the stored backup, whatever its shape; null for a record
+    // without a backup key.
     let rawHash = null;
     if (record.backupKey !== null) {
       const stored = await area.get([record.backupKey]);
@@ -400,9 +401,8 @@
     const w = await storeWriters.settleUncertain(
       await storeWriters.writeLocked([grant], () => area.set({ [KEYS.quarantine]: next })), area, { [KEYS.quarantine]: next });
     if (w !== 'ok') return { ...storeWriters.writeStatus(w), events };
-    // source 'self': this page wrote the consent (firebase.js uploads what it held back only here,
-    // ruling R-T13e; other pages adopt the same record through the storage listener). Always sent
-    // (ruling R-FIN6): an unlocked refresh that ran while the write settled may have adopted the
+    // source 'self': this page wrote the consent (firebase.js uploads what it held back only here;
+    // other pages adopt the same record through the storage listener). Always sent: an unlocked refresh that ran while the write settled may have adopted the
     // record already, which leaves nothing to adopt here and its own event untagged.
     const consented = adoptQuarantineRead(parseQuarantine(next)).map((e) => ({ ...e, source: 'self' }));
     if (!consented.some((e) => e.type === 'quarantine')) consented.push({ type: 'quarantine', source: 'self' });
@@ -413,14 +413,14 @@
     for (const event of events) emit(event);
   }
 
-  // ---- lock client (ruling F3) --------------------------------------------------
+  // ---- lock client --------------------------------------------------------------
 
   const PAGE_ID = LithiumRecords.newId();
   let lockClient = BOOT.lockClient || null;
 
-  // Production builds the real client on first use from the page's runtime
-  // (ruling F3); tests inject a double through the loader. Without a runtime
-  // (page opened outside the extension) the client reports lock-unavailable.
+  // Production builds the real client on first use from the page's runtime; tests inject a
+  // double through the loader. Without a runtime (page opened outside the extension) the client
+  // reports lock-unavailable.
   function getLockClient() {
     if (!lockClient) {
       const api = globalThis.browser ?? globalThis.chrome;
@@ -442,9 +442,8 @@
     return getLockClient().acquire('data', { holderId: LithiumRecords.newId() });
   }
 
-  // The sync lock for one sync task (spec §4.4; the restricted form of §4.3
-  // withLock: the data lock stays inside the store's write frame, D15). `body(syncGrant)` runs while
-  // the grant is held, with a fresh holderId 'sync-' + id; the grant is given back once the body
+  // The sync lock for one sync task (the data lock is not exposed: it stays inside the store's
+  // write frame). `body(syncGrant)` runs while the grant is held, with a fresh holderId 'sync-' + id; the grant is given back once the body
   // ended (returned or threw) and every write issued under it has settled. `signal` aborts the
   // wait only, never a grant already held. Resolves { status: 'ok', value } (the body's value) |
   // { status: 'lock-timeout' | 'lock-unavailable' | 'aborted' } (the body did not run); a throwing
@@ -472,9 +471,9 @@
     return !!err && err.name === 'LockError' && (code === undefined || err.code === code);
   }
 
-  // F16: the one allocator of backup keys. Call only while holding the data lock: the key
+  // The one allocator of backup keys. Call only while holding the data lock: the key
   // `lithium_backup_<ms>` is checked against storage in the same lock and moved one ms on
-  // while taken (another page may have used the same ms, review m10 / m14).
+  // while taken (another page may have used the same ms).
   async function allocBackupKeyLocked(area) {
     let ms = nextBackupStamp();
     for (;;) {
@@ -490,10 +489,10 @@
 
   // ---- records and cids shared by the parts --------------------------------------
 
-  // Cids this page wrote (review I10, T4): registered BEFORE the `set` is issued, since its
-  // storage event may arrive before the `set` resolves. Read by the event classification (Task 9).
+  // Cids this page wrote: registered BEFORE the `set` is issued, since its
+  // storage event may arrive before the `set` resolves. Read by the event classification.
   const ownCids = new Set();
-  // Own cids a fork event reported overwritten (D29). The onChanged listener fills it (Task 9);
+  // Own cids a fork event reported overwritten (another page's write landed over ours). The onChanged listener fills it;
   // the verdict of a write whose grant was lost after it was issued reads it.
   const forkedCids = new Set();
 
@@ -505,7 +504,7 @@
     return { pageId: PAGE_ID, grant, params: LITHIUM_LOCK_PARAMS, wallNow: () => Date.now() };
   }
 
-  // I3: a write never runs over a record it cannot chain on (D11: no mutator over defaults); the
+  // A write never runs over a record it cannot chain on (a mutator never runs over defaults); the
   // entry returns aborted with zero writes and the store reloads after the release.
   function recordProblem(raw) {
     if (!LithiumRecords.isValidDataRecord(raw)) return 'record-invalid';
@@ -531,7 +530,7 @@
     return [{ type: 'quarantine' }];
   }
 
-  // ---- prefs (P-L3): independent of the data status ----------------------------
+  // ---- prefs: independent of the data status ----------------------------
 
   function clampPref(value, max) {
     return Number.isFinite(value) ? Math.max(0, Math.min(max, value)) : 0;
@@ -539,7 +538,7 @@
 
   const prefs = Object.freeze({
     // { wallpaper, blur, dim, readFailed }: a failed read shows 0 / null but says so, so the page
-    // can keep its sliders from committing the zeros (addendum C prefs row).
+    // can keep its sliders from committing the zeros.
     async get() {
       const out = { wallpaper: null, blur: 0, dim: 0, readFailed: false };
       try {
@@ -555,7 +554,7 @@
     },
 
     // Writes only the keys present in `partial`, under the data lock through guardedWrite. Not
-    // gated on the data status (P-L3; addendum A "unified predicate"): a read-only page can still
+    // gated on the data status: a read-only page can still
     // change its wallpaper. Resolves 'ok' | 'lock-unavailable' | 'lock-timeout' | 'lock-lost'
     // | 'write-failed'.
     async set(partial) {
@@ -572,7 +571,7 @@
       if (Object.keys(writes).length === 0 && !removeWallpaper) return 'ok';
       const out = await storeWriters.withWriteLock({ gated: false }, async (grant, area) => {
         // The set and the removal touch disjoint keys and are issued together under one lease
-        // check, so a lost grant cannot split them (Task 8 review Minor 3).
+        // check, so a lost grant cannot split them.
         const ops = [];
         if (Object.keys(writes).length > 0) ops.push(() => area.set(writes));
         if (removeWallpaper) ops.push(() => area.remove(WALLPAPER_KEY));
@@ -585,7 +584,7 @@
     },
   });
 
-  // Review I1, page-side backstop (spec §17 row 28): the page could not adopt
+  // Page-side backstop: the page could not adopt
   // the loaded data (its mapping threw), so the store must not accept writes
   // or let sync run against globals that do not hold the real data.
   // load 'read-failed' with reason 'page-failed', read-only until reload (no
@@ -623,11 +622,11 @@
 
   // ---- context ------------------------------------------------------------------
   //
-  // What the store's parts share (Task 11c): the state, the storage area, the lock client, the
+  // What the store's parts share: the state, the storage area, the lock client, the
   // emitter and the record / quarantine helpers. The parts reach each other through it at call
   // time (ctx.load, ctx.events), so the order they are created in does not matter. Every
   // storage access stays in this file (getArea, listenLocalChanges), so the parts never touch the
-  // storage API themselves (D1 writer funnel, test/store.writers.test.js).
+  // storage API themselves (the writer funnel, see test/store.writers.test.js).
 
   const ctx = {
     KEYS, state, PAGE_ID, PREF_KEYS, LEGACY_LOCAL_STORAGE_KEYS, MAX_CLOUD_BACKUP_KEYS,

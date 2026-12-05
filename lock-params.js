@@ -1,6 +1,5 @@
-// Lock-proxy parameters (spec 4.4 rule 8), shared by background.js and the page-side lock client.
-// Values confirmed by the stage-0 probe (spec section 16), results in
-// ~/projectNotes/lithium/docs/2026-12-02-stage0-probe/results/ (chrome, firefox; exported 2026-12-02).
+// Lock-proxy parameters, shared by background.js and the page-side lock client.
+// Values were confirmed by a timing probe run in Chrome and Firefox (2026-12-02).
 // H 5s, L 20s, delta 3s, Q 3s, U 20s (= L), W 5s, M 3. To change any value, re-run the probe first.
 (function (root) {
   'use strict';
@@ -21,8 +20,8 @@
     W_MS,
     M_MISSES: 3,                                  // consecutive missing acks before the page gives up the lease
     WAIT_TIMEOUT_MS: L_MS + Q_MS + U_MS + W_MS + 2000,
-    WRITE_ESTIMATE_MS: 500,                       // rule 3 "expected write time"
-    CHECK_WALL_CLOCK: true,                       // n2: page lease check also compares wall clock
+    WRITE_ESTIMATE_MS: 500,                       // expected time of one write; margin in the page-side lease check
+    CHECK_WALL_CLOCK: true,                       // the page-side lease check also compares the wall clock
     COMMIT_REDO_MAX: 2,
     ANC_K: 16,                                    // ancestor window length
     ANC_MAX: 256,
@@ -30,7 +29,7 @@
     RECONNECT_BACKOFF_MS: Object.freeze([1000, 2000, 5000, 10000, 30000]),
   });
 
-  // Returns the violations of spec 4.4 rule 8 as strings; an empty array means the params are valid.
+  // Returns the violations of the parameter constraints below as strings; an empty array means the params are valid.
   function validateLockParams(p) {
     const problems = [];
     if (!(p.H_MS <= (p.L_MS - p.DELTA_MS) / 3)) {

@@ -1,5 +1,5 @@
-// Lithium data store: the writes that put lithium_data and the sync view into ONE `set` (spec §4.3
-// landing and reset rows; D5a, D8, D10). Split out of
+// Lithium data store: the writes that put lithium_data and the sync view into ONE `set` (landing
+// and reset). Split out of
 // store-writers.js; also owns the re-land mark of a consented cloud quarantine (markCloudReland)
 // and settling this page's own sync writes.
 //
@@ -21,7 +21,7 @@
       noteOwnQuarantineWrite,
     } = ctx;
 
-    // A cloud lossy landing's quarantine record (spec §17 rows 24, 31): over a pending record
+    // A cloud lossy landing's quarantine record: over a pending record
     // (consent null) only the new cloud backup reference is appended, the last 3 kept; otherwise
     // a new cloud-origin record.
     function cloudLossyQuarantine(existing, backupKey, at, droppedCount) {
@@ -49,8 +49,8 @@
       const prev = read[KEYS.data];
       const problem = recordProblem(prev);
       if (problem) return ctx.writers.abortForRecord(problem);
-      if (ctx.writers.lockedSessionId(read[KEYS.auth]) !== sessionId) return { status: 'session-changed' }; // D8
-      if (prev.cid !== expectedCid) return { status: 'local-changed', cid: prev.cid }; // D10
+      if (ctx.writers.lockedSessionId(read[KEYS.auth]) !== sessionId) return { status: 'session-changed' }; // the session changed: zero writes
+      if (prev.cid !== expectedCid) return { status: 'local-changed', cid: prev.cid }; // a landing only replaces the cid it expected
       const prevView = M.syncViewFromRead(read);
       const { record, syntheticCid } = R.nextDataRecord(prev, {
         ...recordOptions(grant), kind: 'landing', fields: LithiumNormalize.normalize(fields, 'local').fields,
@@ -59,7 +59,7 @@
       let set;
       try {
         const next = sync(deepFreeze(LithiumNormalize.deepClone(prevView)));
-        // §4.6 落地行: syncedCid is the new cid, or the synthetic one (a dirty descendant).
+        // syncedCid is the new cid, or the synthetic one (a dirty descendant).
         // Merged over the read view: a field left out keeps its value.
         // A result that is not a plain object comes back as is, for syncViewWrites to refuse.
         // A pending of another session is written as null (LithiumMigrate.withOwnPending).
@@ -120,9 +120,9 @@
       }
     }
 
-    // A landing (D5a, D10): lithium_data (kind 'landing') and the sync view in one `set`, only while
+    // A landing: lithium_data (kind 'landing') and the sync view in one `set`, only while
     // the cid read under the lock is `expectedCid` and the sessionId of the lithium_auth read there
-    // is `sessionId` (D8; required: the session the caller's task began in, or null).
+    // is `sessionId` (required: the session the caller's task began in, or null).
     // `sync(prevView) -> nextView`; the store sets its syncedCid. `quarantine`: { droppedCount, raw }
     // for a cloud lossy landing. `syncGrant`: the caller's sync lock grant, required
     // (a TypeError without it).
@@ -156,7 +156,7 @@
     // Then ONE set: the read record whole as a backup (no quarantine reference; no upload
     // reads it), a pristine default record that chains on it (kind 'reset'), the sync view
     // { baseline, baseUid: uid, syncedCid: null } and lithium_quarantine null (what it asked about
-    // is discarded; earlier backups stay, Q13).
+    // is discarded; earlier backups stay).
     // The order session -> record -> cid -> view differs on purpose from replace (record -> session
     // -> cid) and updateSync (record -> session; it has no cid check): here the session check
     // comes first. When both the record and the session changed, this reports
