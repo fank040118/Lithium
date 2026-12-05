@@ -215,6 +215,8 @@
     // reads its view from), no lock, never from a cache; it updates no cache and dispatches
     // no event. Rejects when the read does (callers fail closed). Resolves (frozen):
     //   data: the lithium_data record, null when unusable (recordProblem);
+    //   writer: the pageId of the page that wrote that record (its last commit, landing or reset),
+    //   null when the record is unusable or names none;
     //   sync: the SyncView;
     //   auth: { state: 'signed-in' | 'signed-out', uid, sessionId } (no token);
     //   authPresent, authSessionId: as readSyncView;
@@ -237,6 +239,7 @@
       const clean = !!data && (data.pristine === true || (sync.syncedCid !== null && data.cid === sync.syncedCid));
       return deepFreeze({
         data,
+        writer: data && typeof data.writer === 'string' ? data.writer : null,
         sync,
         auth: { state: authPresent ? 'signed-in' : 'signed-out', uid, sessionId: authSessionId },
         authPresent,

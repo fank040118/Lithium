@@ -241,6 +241,13 @@ describe('readConsistent (A1-3)', () => {
     expect(c).toMatchObject({ data: null, clean: false, descends: false });
   });
 
+  it('readConsistent names the page that wrote the record (writer), null when the record is unusable', async () => {
+    const store = await loaded({ lithium_data: record({ cid: 'c3', anc: ['c3', 'c2'], writer: 'page-a' }) });
+    expect((await store.readConsistent()).writer).toBe('page-a');
+    h.cs._data.lithium_data = record({ schema: 2, cid: 'c2', anc: ['c2'], writer: 'page-a' });
+    expect((await store.readConsistent()).writer).toBeNull();
+  });
+
   it('pristine data reads as clean', async () => {
     const store = await loaded({ lithium_data: record({ pristine: true, cid: 'p1', anc: ['p1'] }), lithium_sync: syncRecord({ syncedCid: null }) });
     const c = await store.readConsistent();

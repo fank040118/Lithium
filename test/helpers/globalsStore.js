@@ -256,6 +256,7 @@ export function installGlobalsStore() {
       const data = store.snapshot();
       return {
         data,
+        writer: typeof data.writer === 'string' ? data.writer : null,
         sync,
         quarantine: store.quarantineRecord,
         auth: { state: authPresent ? 'signed-in' : 'signed-out', uid: authUid, sessionId: authSessionId },
