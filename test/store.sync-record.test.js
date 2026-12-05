@@ -395,8 +395,9 @@ describe('updateAuth writes lithium_sync in the same set', () => {
   });
 
   it('an inflight of another uid never matches', async () => {
-    // An inflight entry matches only entries with entry.uid === the signed-in uid: after a switch the kept entries
-    // still name the account they were sent for, so the in-lock read never pairs them with the new one.
+    // The in-flight hit rule only accepts entries whose uid equals the signed-in uid: after a switch the
+    // kept entries still name the account they were sent for, so a pull's in-lock read never pairs them
+    // with the new one.
     const store = await loaded({ lithium_sync: syncRecord({ inflight: [ENTRY] }) });
     await store.updateAuth(
       { uid: 'u2', refresh: 'fake-refresh-2', email: 'b@example.test', emailVerified: true },

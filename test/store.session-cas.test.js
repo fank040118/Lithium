@@ -160,7 +160,7 @@ describe('resetToDefaults: sessionId CAS', () => {
   });
 });
 
-describe('sessionId is required (D row 13)', () => {
+describe('sessionId is required', () => {
   it('replace, updateSync and resetToDefaults reject a missing or empty sessionId', async () => {
     const store = await loaded(signedIn('s1'));
     for (const sessionId of [undefined, '', 5]) {

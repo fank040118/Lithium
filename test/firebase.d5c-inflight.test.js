@@ -2,8 +2,8 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import { seedStoreRecords } from './helpers/seedStoreRecords.js';
 import * as S from './characterization/support.js';
 
-// The adoption rule (another page's sync record is adopted only when no pending, hold or quarantine
-// exists, the baseline is valid and the record descends from the synced one) judged on the upload's
+// The adoption rule (another page's sync record is adopted only when no pending of this session, hold or
+// quarantine exists, the baseline is valid and the record is the synced one or descends from it) judged on the upload's
 // in-lock re-read right before its payload, and the
 // persisted in-flight list lithium_sync.inflight = null | [{ uid, payloadHash, cidAtStart }] (at most
 // three, appended before each PATCH, recognition only). Pages of one profile against the cloud double

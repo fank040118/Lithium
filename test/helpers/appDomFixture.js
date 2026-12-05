@@ -3,7 +3,7 @@
 // <script> tags, which are irrelevant when assigned via innerHTML anyway),
 // used so every app.js DOM-touching function under test finds the same
 // element ids/classes it expects in production. Reused by all render/
-// dom-light batch tasks (batch 3) so the DOM shape stays a single source
+// DOM-light tests so the DOM shape stays a single source
 // of truth instead of being hand-rebuilt per test file.
 export function installAppDomFixture() {
   document.body.innerHTML = `

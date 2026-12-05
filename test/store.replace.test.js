@@ -38,7 +38,8 @@ async function loaded(initial, options) {
 
 const cloudFields = () => ({ ...defaults(), items: [link({ id: 'k1', name: 'Cloud' })], grid_columns: 7 });
 const known = (raw = RAW) => ({ kind: 'known', raw });
-// The sync record lithium_sync and a full SyncView over the legacy fields.
+// The sync record lithium_sync, and a full SyncView: baseline, baseUid and syncedCid as given,
+// pending / hold / inflight defaulted to null.
 const syncRec = (over = {}) => ({
   schema: 1, inc: 'si', seq: 1, baseUid: null, baseline: { kind: 'unknown' }, syncedCid: null,
   pending: null, hold: null, inflight: null, writer: 'p', ...over,
@@ -261,7 +262,7 @@ describe('updateSync and readSyncView', () => {
     expect(await granted(store).updateSync((v) => v, { sessionId: null })).toEqual({ status: 'write-failed' });
   });
 
-  it('readSyncView reads once, with the baseline validity check and authPresent', async () => {
+  it('readSyncView reads once, with baseline validation (raw must parse) and authPresent', async () => {
     const store = await loaded({ ...syncKeys({ baseline: known('2024-06-01T00:00:00'), baseUid: 'u1' }), lithium_auth: authRecord({ sessionId: 's1' }) });
     const getSpy = vi.spyOn(h.cs.storage.local, 'get');
     expect(await store.readSyncView()).toEqual({
@@ -274,7 +275,7 @@ describe('updateSync and readSyncView', () => {
     expect((await store.readSyncView()).view.baseline).toEqual(known(RAW)); // never from a cache
   });
 
-  it('below level 3 readSyncView reads the legacy keys with the baseline validity check (the stored ms must match the raw)', async () => {
+  it('below level 3 readSyncView reads the legacy keys with baseline validation (legacy keys: stored ms must match raw)', async () => {
     const store = await loaded({ lithium_auth: authRecord({ sessionId: 's1' }) });
     Object.assign(h.cs._data, {
       lithium_migration: { from: 'v1', to: 2, at: 1 }, _fb_cloud_update_time: RAW, _fb_cloud_sync_ts: RAW_MS + 1, _fb_sync_baseline_uid: 'u1',

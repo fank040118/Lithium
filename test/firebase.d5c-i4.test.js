@@ -20,11 +20,12 @@ import { canonLink } from './helpers/canonicalItems.js';
 // Against the globals store double (single page, no storage events: this page never hears another
 // page's sync write, i.e. the lock-free adoption on sync events is out of the picture):
 //  - the adoption rule on the upload's in-lock re-read right before its payload is taken: a stored
-//    sync view other than memory is adopted when the rule holds (no pending, hold or quarantine, a
-//    valid baseline, a descendant of the synced record), else the upload goes to its recovery pull
+//    sync view other than memory is adopted when the rule holds (no pending of this session, no hold or
+//    quarantine, a valid baseline, the synced record or a descendant of it), else the upload goes to its recovery pull
 //    (recovery-needed, recoveryGet budget);
 //  - the in-flight append that ends the upload's pre-send part, and its failure modes;
-//  - the hit rule of the persisted in-flight list and its exception for a lossy cloud;
+//  - the hit rule of the persisted in-flight list (a lossy cloud hits it only with a cloud-origin
+//    consent whose rawHash equals the cloud raw);
 //  - the payloadHash digest;
 //  - clear points written in the same set.
 // The cross-page scenarios run in a world: test/firebase.d5c-inflight.test.js.
@@ -53,7 +54,7 @@ function cloudDoc(fb, items, updateTime = CLOUD_V2) {
 }
 
 // GET / PATCH through replaceable responders; `onToken` runs (awaited) inside the next token refresh,
-// i.e. between an upload's early guard re-read and its in-lock payload re-read.
+// i.e. between an upload's early guard re-read and its in-lock re-read right before the payload.
 function network() {
   const net = { get: async () => jsonResponse(404, {}), patch: okPatch, log: [], patches: [], onToken: null };
   const token = tokenRoute();
@@ -408,7 +409,7 @@ describe('the hit rule of the persisted in-flight list', () => {
     expect(r.outcome).toBe('applied');
   });
 
-  describe('a lossy cloud', () => {
+  describe('a lossy cloud hits the in-flight list only with a cloud-origin consent whose rawHash equals the cloud raw', () => {
     async function lossySetup(quarantineRecord) {
       const ctx = await setup();
       const doc = cloudDoc(ctx.fb, LOSSY);

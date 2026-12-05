@@ -139,9 +139,10 @@ describe('cross-page descendant fast-forward', () => {
     expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
   });
 
-  // The guard's early re-read no longer sends a stale memory to a recovery pull; the upload's
-  // in-lock re-read before the payload adopts the stored view (the adoption rule: no pending, hold or
-  // quarantine, a valid baseline, a descendant of the synced record) and PATCHes against it, with no GET.
+  // The early guard re-read no longer sends a stale memory to a recovery pull; the upload's
+  // in-lock re-read right before the payload adopts the stored view (the adoption rule: no pending of
+  // this session, no hold or quarantine, a valid baseline, the synced record or a descendant of it)
+  // and PATCHes against it, with no GET.
   it('stale in-memory baseline (sync events missed): the stored view is adopted and the PATCH succeeds', async () => {
     const { world, pages: [a, b] } = await signedInPages(2);
     // A misses B's storage events, so its memory keeps the old baseline and synced cid.

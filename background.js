@@ -56,7 +56,7 @@ const LithiumLockBroker = (() => {
     const UNKNOWN = Symbol('unknown');
     let previousLease = null;
 
-    // Persisted state (a data grant is sent only after its lease is stored). `currentLease` is what this instance last asked to be in
+    // Persisted state (a data grant, and an ack that extends one, is sent only after its lease is stored). `currentLease` is what this instance last asked to be in
     // session storage; writes are chained so they land in that order. `leaseStored`: session storage
     // may hold a non-null dataLease (ours, or the previous instance's until we overwrite or clear it).
     let currentLease = null;

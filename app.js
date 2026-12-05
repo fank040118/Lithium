@@ -294,8 +294,9 @@ function hideStoreDialog() {
 }
 
 // ---- Write outcome unknown and data forks ----
-// A write whose outcome is unknown may have been overwritten by another tab's edit; the page can
-// only detect that and tell the user, not restore it.
+// A write whose outcome is unknown may not have been saved, or may have been overwritten by another
+// tab's late write. The user can save the change again; once a fork is seen for it, the page can only
+// tell the user that the other write won — the overwritten write is not recoverable.
 // cids this page already asked about, and writes it already told of a fork of: one notice each.
 const _writeUnknownCids = new Set();
 const _forkNoticeCids = new Set();

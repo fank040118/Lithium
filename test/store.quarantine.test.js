@@ -339,7 +339,9 @@ describe('quarantine prompt (app.js)', () => {
   });
 
   // ---- The quarantine dialog (no icon; 「暂不同步」 secondary +
-  // 「继续同步」 primary) and focus returns to where it was before the dialog opened. ----
+  // 「继续同步」 primary) and its focus return: when it closes with the focus inside it or lost, the
+  // focus goes back to where it was before the dialog opened (else the sidebar handle); a focus
+  // the user moved elsewhere is not taken. ----
 
   const handle = () => document.getElementById('left-sidebar-handle');
   function addProbe() {

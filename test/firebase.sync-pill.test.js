@@ -1,5 +1,8 @@
 // The pending pill at the bottom right, left of the language toggle, and the conflict dialog's
-// focus return rule (focus goes back to the element the dialog was opened from).
+// focus return rule: handled once, when the dialog goes from visible to hidden. If the focus was in
+// the dialog at that moment (or was recorded there earlier) or has been lost, it goes back to the
+// element the dialog was opened from; a focus the user already moved elsewhere is left alone; an
+// unusable target, or a focus() that does not take, falls back to the sidebar handle.
 // The page mirror is installAppDomFixture (newtab.html's body); fbGetSyncConflict is a mutable
 // stub, so clearing `current` and following a stored `pending: null` (_followStoredPending) runs
 // the passive close (_updateSyncUI closes the dialog and hides the pill).

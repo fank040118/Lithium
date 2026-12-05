@@ -199,7 +199,7 @@
   const WRITABLE_LOADS = Object.freeze(['fresh', 'ok', 'initializing']);
 
   // load: 'loading' | 'initializing' | 'fresh' | 'ok' | 'read-failed' | 'lock-unavailable'
-  //   | 'unsupported-schema'. 'fresh' is the load-time classification (a load-time result): it does NOT
+  //   | 'unsupported-schema'. 'fresh' is the load-time classification: it does NOT
   //   flip to 'ok' after the first commit, only a new load() changes it.
   // readOnlyReason: null | 'read-failed' | 'page-failed' | 'lock-unavailable' | 'unsupported-schema'
   //   ('page-failed' with load 'read-failed', see failClosed).

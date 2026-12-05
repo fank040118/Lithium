@@ -323,8 +323,8 @@ describe('the sync grant on every in-task write', () => {
   });
 });
 
-describe('the payload re-check reads readConsistent and rechecks the grant', () => {
-  it('the payload re-check uses the last readConsistent result and rechecks the grant', async () => {
+describe('the in-lock re-read right before the payload reads readConsistent and rechecks the grant', () => {
+  it('the in-lock re-read right before the payload uses the last readConsistent result and rechecks the grant', async () => {
     let b;
     const edited = [canonLink('edited-elsewhere')];
     b = await boot({
@@ -481,7 +481,7 @@ describe('the landing reads one readConsistent', () => {
   });
 });
 
-describe('a start-blank reset with an unknown write outcome', () => {
+describe('start-blank with an unknown write outcome, and token adoption without an auth store', () => {
   it('a start-blank reset that landed despite write-unknown is adopted, not asked again', async () => {
     const b = await boot({ seed: seedStoreRecords(fields(LOCAL_ITEMS), { syncedCid: true, baseUid: 'old-uid', baseline: 'absent' }) });
     await b.fb._runPullTask({ mode: 'forced', trigger: 'sign-in' });

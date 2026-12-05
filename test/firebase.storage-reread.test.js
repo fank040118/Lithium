@@ -157,7 +157,7 @@ describe('_decideUploadStorage: the re-read decision table', () => {
     ['keys missing', MISSING, UNKNOWN, 'baseline-pull', 'proceed'],
     ['valid stored', read(), UNKNOWN, 'baseline-pull', 'proceed'],
     ['invalid stored', INVALID, UNKNOWN, 'baseline-pull', 'proceed'],
-    // A differing stored value proceeds; the upload's in-lock re-read before its payload judges whether
+    // A differing stored value proceeds; the upload's in-lock re-read right before its payload judges whether
     // to adopt it.
     ['differs', read({ stored: KNOWN_OTHER }), KNOWN, 'proceed', 'proceed'],
     ['absent vs known', read({ stored: ABSENT }), KNOWN, 'proceed', 'proceed'],
@@ -320,8 +320,9 @@ describe('re-read in the upload body', () => {
 
 // The table's "differing stored baseline" rows end to end: a differing stored baseline does not
 // pre-empt the upload with a recovery pull; the upload's in-lock re-read adopts it (the adoption rule:
-// no pending, hold or quarantine, a valid baseline, a descendant of the synced record) or, when the
-// rule does not hold, sends the upload to its recovery pull.
+// no pending of this session, no hold or quarantine, a valid baseline, the synced record or a
+// descendant of it) or, when the rule
+// does not hold, sends the upload to its recovery pull.
 describe('differing stored baseline end to end', () => {
   it('an invalid stored sync record with a Known memory stops as baseline-cleared, with no request', async () => {
     const fb = loadFirebaseModule();

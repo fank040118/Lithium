@@ -20,8 +20,9 @@
   'use strict';
 
   const SCHEMA = 1;
-  // The migration level written to lithium_migration.to: a separate number from the data schema
-  // (which stays 1; raising it would make older builds read new records as unsupported-schema).
+  // The migration level written to lithium_migration.to: a separate number from SCHEMA (the shape
+  // version of lithium_data): the level counts completed migration steps, the schema changes only
+  // when the record shape does.
   // 2 = the auth record exists; 3 = lithium_sync is written, or not needed (a fresh store).
   const MIGRATION_LEVEL = 3;
   // The lithium_auth schema this code reads and writes; a higher one is 'unsupported'.

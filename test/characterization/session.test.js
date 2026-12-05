@@ -367,9 +367,9 @@ describe('account switch to an empty cloud', () => {
     expect(world.cloud.getDoc('uid-b').fields.grid_columns).toBe(10);
   });
 
-  // Final fix 3: an Absent baseline of this account (its cloud has no document) says so instead of
+  // An Absent baseline of this account (its cloud has no document) says so instead of
   // "Syncing..." forever, without a made-up time; the first upload shows the synced time.
-  describe('the status of an account whose cloud is empty (final fix 3)', () => {
+  describe('the status of an account whose cloud is empty', () => {
     const status = (page) => $(page, 'sync-status-text').textContent;
     const cloudEmptyShown = (page) => {
       expect(json(page, '_getCloudBaseline().baseline')).toEqual({ kind: 'absent' });

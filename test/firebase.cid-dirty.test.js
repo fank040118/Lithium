@@ -156,8 +156,8 @@ afterEach(() => {
 });
 
 
-// The store's readConsistent with the stored record's cid replaced by `cid` (the payload
-// re-read after the token await).
+// The store's readConsistent with the stored record's cid replaced by `cid` (what the
+// in-lock re-read right before the payload sees, after the token await).
 function withConsistentCid(cid, real = globalThis.LithiumStore) {
   globalThis.LithiumStore = {
     ...real,
@@ -458,7 +458,7 @@ describe('the non-descendant / fork check is repeated at the payload', () => {
   });
 });
 
-// The payload re-check is unconditional, and what counts as judged is what the
+// The descent / fork check at the in-lock re-read right before the payload is unconditional, and what counts as judged is what the
 // internal pull itself judged (not a snapshot read after it returned); a fork seen after the pull's
 // snapshot is not covered by its compare.
 describe('the non-descendant / fork check after an internal pull', () => {
@@ -610,7 +610,7 @@ describe('store state re-checked at the payload', () => {
   });
 
   // Defensive: a writable, settled store whose payload record has no cid is never uploaded (the
-  // payload is the consistent re-read after the token await).
+  // payload record comes from the in-lock re-read right before the payload, after the token await).
   it('a payload snapshot without a string cid is not PATCHed', async () => {
     let booted;
     booted = await boot({
@@ -653,7 +653,8 @@ describe('store state re-checked at the payload', () => {
 // only at their start, then await (storage re-read, token, choose-local's recovery pull). A reload
 // finishing inside those awaits into a pending initialization (cid null, lossy or default fields)
 // or an unsupported-schema read-only view (non-null fields) must not be PATCHed over the cloud
-// (an initializing or read-only store never uploads): _pushCore re-checks the store state on its payload snapshot for every caller. Once
+// (an initializing, read-only or quarantined store, or a record without a usable cid, never
+// uploads): _pushCore re-checks the store state on its payload snapshot for every caller. Once
 // the store recovers, a retry uploads.
 describe('store state re-checked at the payload for choose-local and the import', () => {
   // A dirty local record and a different cloud version: the pull ends in a pending conflict.
@@ -775,7 +776,7 @@ describe('store state re-checked at the payload for choose-local and the import'
     expect(fb.fbGetSyncConflict()).toBeNull();
   });
 
-  // The payload re-check reports quarantined, and the dialog's handler asks the
+  // The in-lock re-read right before the payload reports quarantined, and the dialog's handler asks the
   // quarantine question again; the conflict stays pending for after the answer.
   it('choose-local reload into quarantine re-asks the quarantine prompt', async () => {
     const booted = await bootConflict();

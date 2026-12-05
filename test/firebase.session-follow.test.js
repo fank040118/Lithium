@@ -1038,8 +1038,8 @@ describe('sign-in and token refresh against the stored session', () => {
     expect(globalThis.LithiumStore.calls.updateAuth).toEqual([]);
   });
 
-  // The compare-and-swap half of the late-refresh case above: another page's sign-out stored, its
-  // event not seen yet.
+  // The compare-and-swap half of 'late token refresh after another page signed out writes nothing'
+  // (top of this file): another page's sign-out stored, its event not seen yet.
   it('a rotated refresh token is discarded when the stored session changed meanwhile', async () => {
     const fb = loadFirebaseModule();
     const gate = deferred();
@@ -1138,8 +1138,8 @@ describe('sign-in and token refresh against the stored session', () => {
     expect(document.getElementById('login-error').textContent).toBe('');
   });
 
-  // The early re-read of a task compares the task's session, not the page's.
-  it('a task whose stored session changed stops at the early re-read', async () => {
+  // The early guard re-read of a task compares the task's session, not the page's.
+  it('a task whose stored session changed stops at the early guard re-read', async () => {
     const fb = loadFirebaseModule();
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: [firestoreGetRoute(async () => jsonResponse(200, {}))] });
     globalThis.items = [{ id: 'edit' }];

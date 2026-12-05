@@ -961,7 +961,7 @@ function _clearSyncViewRetry() {
 
 // Bumped by every write of the in-memory sync view (_adoptSyncView, and the
 // synced cid of _refreshSyncView). An adoption driven by a store event without
-// the sync lock (it mirrors the pending conflict) reads the view first and
+// the sync lock (as the pending conflict's mirror also does) reads the view first and
 // gives up when anything else wrote memory meanwhile: its read may be older.
 let _syncViewSeq = 0;
 
@@ -988,8 +988,9 @@ async function _refreshSyncedCid() {
   return r ? r.view.syncedCid || null : null;
 }
 
-// Descendant fast-forward precondition: the stored sync view is a Known baseline of the
-// signed-in account with a synced cid. `raw`, when given, must be that very
+// Precondition for adopting the stored sync view without the sync lock (the descendant
+// fast-forward of _pullCore and the sync-event adoption of _afterSyncEvent): the stored
+// sync view is a Known baseline of the signed-in account with a synced cid. `raw`, when given, must be that very
 // version (a GET's updateTime, string-equal). The pair is not always exact:
 // _adoptCloudVersion without a syncedCid (the auto "unchanged" path,
 // cloudEmpty) keeps the stored synced cid, and a cross-page race can store a
@@ -3051,9 +3052,9 @@ async function _pushCore(ctx, { precondition, requireDescent = false, manual = f
   }
   // The end of segment 1 appends this upload's in-flight entry
   // in one updateSync. That write goes through guardedWrite with the sync
-  // grant: it is also the pre-check of that grant (never
-  // isValid(): a long-queued grant would be judged lost before its first
-  // heartbeat). Not ok: no PATCH. session-changed ends
+  // grant: it is also the lease check of that grant
+  // (guardedWrite renews an old grant with a heartbeat first; never isValid(): a long-queued grant
+  // would be judged lost before its first heartbeat). Not ok: no PATCH. session-changed ends
   // silently (no error shown); lock-lost is re-armed.
   const entry = { uid, payloadHash: _payloadHashOf(JSON.parse(body).fields), cidAtStart };
   const w = await LithiumStore.updateSync((view) => ({ ...view, inflight: _appendInflight(view.inflight, entry) }), {
@@ -3261,8 +3262,8 @@ async function _pullCore(ctx, {
   // synced: baseUid null), an empty cloud is never cloudEmpty's "adopt, upload,
   // importable" in any mode: the local data goes into this account only through
   // the user's choice (the import ask).
-//  - "start blank" re-judging its own switch-empty conflict (mode 'blank'):
-//    blank-ready with this baseline and the sync view this pull read
+  //  - "start blank" re-judging its own switch-empty conflict (mode 'blank'):
+  //    blank-ready with this baseline and the sync view this pull read
   //    (the resetToDefaults CAS), whatever the local record;
   //  - a quarantine: nothing is asked and
   //    nothing adopted, the forced switch first pull included ('quarantined');
@@ -3852,9 +3853,9 @@ function _onStoreEvent(event) {
 //    import, its "start blank", a landing for this account) that resolved this
 //    page's account switch leaves a view naming this account, which memory
 //    does not yet: it is adopted.
-//  - Adoption of another page's upload: with no pending, the store not quarantined
-//    (the adoption check), a view describing this account's cloud version and the local
-//    record the synced one or a descendant, the stored baseline is adopted
+//  - Adoption of another page's upload: under a narrow, lock-free form of the adoption
+//    check (no pending, the store not quarantined, a view describing this account's cloud
+//    version and the local record the synced one or a descendant), the stored baseline is adopted
 //    into memory with the synced cid, so this page's next upload proceeds
 //    instead of a recovery pull. Without the sync lock this may race another
 //    write; the cloud side is still guarded by the PATCH precondition, and a
@@ -5490,8 +5491,8 @@ async function _handleConflictChoice(choice, options = {}) {
       _renderSyncConflictDialog(_conflictInfo);
       _setConflictError(r.code);
     } else if (r?.code === 'payload-too-large' && _conflictInfo) {
-      // The local data grew past the limit after the dialog opened (a fallback
-      // for the early size check). Re-render so the size is rechecked: when it now reads too
+      // The local data grew past the limit after the dialog opened (a fallback: the render-time size check,
+      // _conflictLocalTooLarge, did not catch it; rarely reached). Re-render so the size is rechecked: when it now reads too
       // large, the persistent note explains and use-local turns disabled;
       // otherwise the inline error does, so the failure is never silent.
       _renderSyncConflictDialog(_conflictInfo);

@@ -955,11 +955,14 @@ describe('quarantine prompt', () => {
 
 // ---- The store dialog ----
 // Write Unknown 「忽略 / 重新保存」, Clocks Changed 「放弃 / 覆盖」: static markup, the secondary
-// button first and focused, Escape = the secondary button, focus returns to where it was on close.
+// button first and focused, Escape = the secondary button. On the visible -> hidden change the
+// focus goes back to where it was before the dialog opened, but only if it was inside the dialog
+// (or recorded there earlier) or is lost; a focus the user moved elsewhere is not taken, and an
+// unusable target (or a focus() that does not take) falls back to the sidebar handle.
 
 const NEWTAB_BODY = /<body[^>]*>([\s\S]*)<\/body>/i.exec(readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../newtab.html'), 'utf8'))[1];
 
-describe('the store dialog (focus returns to where it was before the dialog opened)', () => {
+describe('the store dialog (focus return rule)', () => {
   afterEach(() => {
     document.body.innerHTML = '';
     delete globalThis.chrome;
