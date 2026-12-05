@@ -62,7 +62,7 @@ Lithium（Custom Start Page）是一个开源浏览器扩展。本政策说明�
 
 ### 项目性质声明
 
-本扩展为**个人经验展示项目**。云同步服务由作者个人 Firebase 项目托管，受免费额度限制，**不提供任何 SLA 保证**。服务可能随时调整、限流或停止。强烈建议你定期使用扩展的本地导出功能备份数据。
+本扩展为**个人经验展示项目**。云同步服务由作者个人 Firebase 项目托管，受免费额度限制，**不提供任何 SLA 保证**。服务可能随时调整、限流或停止。云同步可能随时中断，建议你自行留意同步状态，并妥善备份重要的快捷方式。
 
 ### 联系方式
 
@@ -127,7 +127,7 @@ All related data will be permanently deleted within 30 days of a deletion reques
 
 ### Project Nature
 
-This is a **personal showcase project**. Cloud sync is hosted on the author's personal Firebase project under free-tier quotas, with **no SLA guarantees**. Service may be modified, throttled, or terminated at any time. You are strongly encouraged to use the extension's local export feature to back up your data.
+This is a **personal showcase project**. Cloud sync is hosted on the author's personal Firebase project under free-tier quotas, with **no SLA guarantees**. Service may be modified, throttled, or terminated at any time. Cloud sync may be interrupted at any time, so you are encouraged to keep an eye on the sync status and keep your own backup of any shortcuts that matter to you.
 
 ### Contact
 
