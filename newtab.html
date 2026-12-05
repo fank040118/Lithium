@@ -288,13 +288,13 @@
     </div>
   </div>
 
-  <div id="store-quarantine-overlay" class="overlay overlay-mid hidden" role="alertdialog" aria-modal="true" aria-labelledby="store-quarantine-title">
+  <div id="store-quarantine-overlay" class="overlay overlay-mid hidden" role="alertdialog" aria-modal="true" aria-labelledby="store-quarantine-title" aria-describedby="store-quarantine-body">
     <div class="dialog-card">
       <h2 id="store-quarantine-title" class="dialog-title" data-i18n="store.quarantine.title">有数据无法识别</h2>
       <p id="store-quarantine-body" class="dialog-text"></p>
       <div class="dialog-actions">
         <button type="button" id="store-quarantine-not-now" class="btn-secondary" data-i18n="store.quarantine.notNow">暂不同步</button>
-        <button type="button" id="store-quarantine-continue" class="btn-secondary" data-i18n="store.quarantine.continue">继续同步</button>
+        <button type="button" id="store-quarantine-continue" class="btn-primary" data-i18n="store.quarantine.continue">继续同步</button>
       </div>
     </div>
   </div>
@@ -425,6 +425,17 @@
       </div>
 
       <button id="login-skip-btn" class="btn-secondary login-skip-btn" type="button" data-i18n="dialog.login.skip">暂不登录</button>
+    </div>
+  </div>
+
+  <div id="store-dialog-overlay" class="overlay overlay-mid hidden" role="alertdialog" aria-modal="true" aria-labelledby="store-dialog-title" aria-describedby="store-dialog-body">
+    <div class="dialog-card">
+      <h2 id="store-dialog-title" class="dialog-title"></h2>
+      <p id="store-dialog-body" class="dialog-text"></p>
+      <div id="store-dialog-actions" class="dialog-actions">
+        <button type="button" id="store-dialog-secondary" class="btn-secondary"></button>
+        <button type="button" id="store-dialog-primary" class="btn-primary hidden"></button>
+      </div>
     </div>
   </div>
 

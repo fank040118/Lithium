@@ -171,7 +171,7 @@ describe('.main-content 层叠上下文', () => {
     const main = document.querySelector('.main-content');
     const ids = ['context-menu', 'app-toast', 'signin-notice', 'corner-pills', 'folder-overlay', 'login-overlay',
       'edit-overlay', 'clock-overlay', 'delete-overlay', 'delete-account-overlay', 'login-consent-overlay',
-      'icon-crop-overlay', 'sync-conflict-overlay', 'left-sidebar'];
+      'icon-crop-overlay', 'sync-conflict-overlay', 'store-dialog-overlay', 'left-sidebar'];
     for (const id of ids) {
       const el = document.getElementById(id);
       expect(el, id).not.toBeNull();

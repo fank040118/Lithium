@@ -97,6 +97,8 @@ const EXPORTED_NAMES = [
   'runCommit', 'reportCommitResult',
   // Stage 2 Task 11b: store dialog, write-unknown / fork notices, clocks question.
   'showStoreDialog', 'hideStoreDialog', 'showWriteUnknownDialog', 'handleForkEvent', 'commitClocks',
+  // Stage 4 Task 3: the static store dialog (Escape, language re-render).
+  'dismissStoreDialog', 'rerenderStoreDialog',
 ];
 
 // app.js is a classic (non-module) script: its top-level `function`
