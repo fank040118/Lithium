@@ -62,9 +62,10 @@
         // §4.6 落地行: syncedCid is the new cid, or the synthetic one (a dirty descendant).
         // Merged over the read view: a field left out keeps its value.
         // A result that is not a plain object comes back as is, for syncViewWrites to refuse.
+        // A pending of another session is written as null (LithiumMigrate.withOwnPending).
         const merged = M.mergeSyncView(prevView, next);
         const view = merged === next ? next : { ...merged, syncedCid: syntheticCid || record.cid };
-        set = M.syncViewWrites(view, read[KEYS.sync], { pageId: PAGE_ID });
+        set = M.syncViewWrites(M.withOwnPending(view, read[KEYS.auth]), read[KEYS.sync], { pageId: PAGE_ID });
       } catch (err) {
         console.warn('[Lithium] replace: the sync view callback failed, nothing written:', err);
         return { status: 'aborted', reason: 'sync-view-invalid' };

@@ -1225,7 +1225,12 @@ describe('fbGetSyncConflict copy semantics', () => {
 });
 
 describe('startup re-popup', () => {
-  it('re-detects a pending conflict on startup and re-notifies the hook', async () => {
+  // Stage 4 (A1-3 step 2, A1-7): the pending is stored, so the reloaded page reads it (the sidebar
+  // and the badge show it) and its startup pull, on the same cloud version, keeps it as it is: the
+  // same id, no write and no hook (an automatic trigger re-opens nothing; the badge or the Upload
+  // button opens the dialog). Before stage 4 the page-private pending died with the page and the
+  // startup pull re-detected it and re-notified the hook.
+  it('a reload keeps the stored pending conflict without re-notifying the hook', async () => {
     vi.useFakeTimers();
     try {
       const fb = loadFirebaseModule();
@@ -1250,18 +1255,18 @@ describe('startup re-popup', () => {
       await fb.syncFromCloud();
       expect(fb.fbGetSyncConflict()).not.toBeNull();
       expect(conflictHook).toHaveBeenCalledTimes(1);
+      const stored = fb.fbGetSyncConflict();
       conflictHook.mockClear();
 
-      // "reload": re-eval the module against the same storage, then re-init.
-      // The pending state is re-derived by the startup pull from persisted
-      // dirty/baseline, not carried over from the previous closure.
+      // "reload": re-eval the module against the same storage, then re-init. A reloaded page is a
+      // new page (a new pageId): it is not the pending's initiator.
       const fb2 = loadFirebaseModule();
+      globalThis.LithiumStore.pageId = () => 'reloaded-page';
       globalThis.onSyncConflict = conflictHook;
       await fb2.fbInit();
 
-      expect(conflictHook).toHaveBeenCalledTimes(1);
-      expect(conflictHook).toHaveBeenCalledWith(expect.objectContaining({ trigger: 'startup' }));
-      expect(fb2.fbGetSyncConflict()).not.toBeNull();
+      expect(conflictHook).not.toHaveBeenCalled();
+      expect(fb2.fbGetSyncConflict()).toEqual(stored);
       expect(globalThis.items).toEqual([canonLink('local-only')]);
       expect(patchCalls).toBe(0);
       expect(vi.getTimerCount()).toBe(0);

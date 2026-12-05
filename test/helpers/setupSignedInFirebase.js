@@ -166,6 +166,15 @@ export function patchStoredSync(storage, patch) {
   storage._data.lithium_sync = { ...prev, seq: prev.seq + 1, ...patch };
 }
 
+// A pending of the stage 4 shape (plan addendum A1-2, B-1) of the stored lithium_auth's session, as
+// another page would record it; `over` replaces fields.
+export function storedSessionPending(storage, over = {}) {
+  const auth = storage._data.lithium_auth || {};
+  return {
+    id: 'pending-1', kind: 'conflict', uid: auth.uid, sessionId: auth.sessionId, initiator: 'other-page', at: 1, info: {}, ...over,
+  };
+}
+
 // Sets the stored baseline: a raw (Known), 'absent', or null (Unknown).
 export function storeBaseline(storage, raw) {
   let baseline = { kind: 'known', raw };

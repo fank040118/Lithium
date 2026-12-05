@@ -103,7 +103,7 @@ async function boot({ seed, baseline = SEED_UPDATE_TIME, onToken = null, lockOpt
     });
   }
   const { storage } = await setupSignedInFirebase(fb, { store: false, baseline, extraRoutes: routes });
-  assignSeed(storage._data, seed);
+  assignSeed(storage._data, seed, { keepSignedInBaseline: true });
   const lockClient = createInProcessLockClient({ setTimeout: realSetTimeout, clearTimeout: realClearTimeout, ...lockOptions });
   const store = loadStoreModule({ storage: storage.storage, lockClient });
   await store.load();
@@ -745,8 +745,11 @@ describe('store state re-checked at the payload for choose-local and the import 
 
   // The cloud document was deleted since the conflict: choose-local's PATCH (on the captured
   // version) is rejected, and its recovery pull's GET (the window of up to its fetch timeout) is
-  // where the reload finishes. The pull marks the pending cloud-absent and the retry (the import,
-  // exists=false) is refused on its payload snapshot.
+  // where the reload finishes. Stage 4 (plan addendum A1-3 step 3): the pull's write of the
+  // cloud-absent mark is refused by the reloading store, so nothing is recorded and nothing is sent
+  // (storage-unavailable; before stage 4 the mark lived in memory and the retry was refused on its
+  // payload snapshot). The stored pending is still the one the dialog showed; once the store has
+  // recovered, the same choice is rejected on that version, marks the cloud absent and imports.
   it.each(Object.keys(reloads))('choose-local reload during the precondition recovery pull window (%s)', async (kind) => {
     const booted = await bootConflict({ lockOptions: { waitTimeout: 20 } });
     const { fb, net, store } = booted;
@@ -756,18 +759,20 @@ describe('store state re-checked at the payload for choose-local and the import 
       recover = await reloads[kind](booted);
       net.patches.length = 0; // the rejected first PATCH came before the reload
     };
+    const before = fb.fbGetSyncConflict();
 
-    await expect(fb.fbResolveSyncConflict('local')).resolves.toEqual({ ok: false, code: reasons[kind] });
+    await expect(fb.fbResolveSyncConflict('local')).resolves.toEqual({ ok: false, code: 'storage-unavailable' });
 
     expect(net.log).toEqual(['PATCH', 'GET']);
     expect(net.patches).toEqual([]);
-    expect(fb.fbGetSyncConflict()).toMatchObject({ cloudState: 'not-found' });
+    expect(fb.fbGetSyncConflict()).toEqual(before);
     expect(fb._getSyncDebugState().syncBusy).toBe(false);
 
     await recover();
     await until(() => settled(store), 'the store to recover');
     await expect(fb.fbResolveSyncConflict('local')).resolves.toEqual({ ok: true });
-    expect(net.patches).toHaveLength(1);
+    expect(net.log.slice(2)).toEqual(['PATCH', 'GET', 'PATCH']); // rejected, marked absent, imported
+    expect(net.patches).toHaveLength(2);
     expect(fb.fbGetSyncConflict()).toBeNull();
   });
 

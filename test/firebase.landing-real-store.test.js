@@ -61,7 +61,7 @@ async function boot(fb, { docFields = fields(CLOUD_ITEMS), onGet = () => {}, onD
       }),
     ],
   });
-  const store = await bootRealStore(storage, fields(LOCAL_ITEMS), { syncedCid: true }, { lockClient });
+  const store = await bootRealStore(storage, fields(LOCAL_ITEMS), { syncedCid: true, keepSignedInBaseline: true }, { lockClient });
   await fb._loadCloudBaseline();
   if (onDecide) {
     const local = storage.storage.local;

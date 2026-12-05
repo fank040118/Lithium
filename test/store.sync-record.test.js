@@ -40,6 +40,8 @@ const syncRecord = (over = {}) => ({
   schema: 1, inc: 'si', seq: 4, baseUid: 'u1', baseline: { kind: 'known', raw: RAW }, syncedCid: 'c2',
   pending: null, hold: null, inflight: null, writer: 'p', ...over,
 });
+// A pending of the stage 4 shape of the stored session (u1, s1).
+const PENDING = Object.freeze({ id: 'p1', kind: 'conflict', uid: 'u1', sessionId: 's1', initiator: 'pg', at: 1, info: {} });
 const VIEW = Object.freeze({
   baseline: { kind: 'known', raw: RAW }, baseUid: 'u1', syncedCid: 'c2', pending: null, hold: null, inflight: null,
 });
@@ -239,6 +241,13 @@ describe('readConsistent (A1-3)', () => {
     expect(c).toMatchObject({ data: null, clean: false, descends: false });
   });
 
+  it('readConsistent names the page that wrote the record (writer), null when the record is unusable', async () => {
+    const store = await loaded({ lithium_data: record({ cid: 'c3', anc: ['c3', 'c2'], writer: 'page-a' }) });
+    expect((await store.readConsistent()).writer).toBe('page-a');
+    h.cs._data.lithium_data = record({ schema: 2, cid: 'c2', anc: ['c2'], writer: 'page-a' });
+    expect((await store.readConsistent()).writer).toBeNull();
+  });
+
   it('pristine data reads as clean', async () => {
     const store = await loaded({ lithium_data: record({ pristine: true, cid: 'p1', anc: ['p1'] }), lithium_sync: syncRecord({ syncedCid: null }) });
     const c = await store.readConsistent();
@@ -357,7 +366,7 @@ describe('the sync view over lithium_sync (A1-1b, m5)', () => {
 
 describe('updateAuth writes lithium_sync in the same set (A0-3, A1-4)', () => {
   it('sign-out clears pending, hold and inflight in the same set and keeps baseUid and syncedCid', async () => {
-    const store = await loaded({ lithium_sync: syncRecord({ pending: {}, hold: {}, inflight: [ENTRY] }) });
+    const store = await loaded({ lithium_sync: syncRecord({ pending: PENDING, hold: {}, inflight: [ENTRY] }) });
     expect((await store.updateAuth({ signedOut: true }, { expectSessionId: 's1', newSession: true })).status).toBe('ok');
     expect(h.setSpy).toHaveBeenCalledTimes(1);
     expect(h.cs._data.lithium_sync).toEqual({
@@ -557,19 +566,19 @@ describe('a pending completion wakes on another page\'s sync write (review 1 m1)
 
 describe('mutators merge over the read view (review 1 m3)', () => {
   it('an updateSync mutator that omits inflight keeps it; an explicit null clears it', async () => {
-    const store = await loaded({ lithium_sync: syncRecord({ inflight: [ENTRY], pending: { k: 1 } }) });
+    const store = await loaded({ lithium_sync: syncRecord({ inflight: [ENTRY], pending: PENDING }) });
     expect((await granted(store).updateSync(() => ({ baseline: { kind: 'absent' } }), { sessionId: 's1' })).status).toBe('ok');
-    expect(h.cs._data.lithium_sync).toMatchObject({ baseline: { kind: 'absent' }, baseUid: 'u1', syncedCid: 'c2', inflight: [ENTRY], pending: { k: 1 } });
+    expect(h.cs._data.lithium_sync).toMatchObject({ baseline: { kind: 'absent' }, baseUid: 'u1', syncedCid: 'c2', inflight: [ENTRY], pending: PENDING });
     expect((await granted(store).updateSync(() => ({ inflight: null }), { sessionId: 's1' })).status).toBe('ok');
-    expect(h.cs._data.lithium_sync).toMatchObject({ inflight: null, pending: { k: 1 } });
+    expect(h.cs._data.lithium_sync).toMatchObject({ inflight: null, pending: PENDING });
   });
 
   it('a field set to undefined is kept like an omitted one; only null clears', async () => {
-    const store = await loaded({ lithium_sync: syncRecord({ inflight: [ENTRY], pending: { k: 1 } }) });
+    const store = await loaded({ lithium_sync: syncRecord({ inflight: [ENTRY], pending: PENDING }) });
     const { baseline } = h.cs._data.lithium_sync;
     const r = await granted(store).updateSync((v) => ({ ...v, syncedCid: undefined, baseUid: undefined, inflight: undefined, baseline: undefined }), { sessionId: 's1' });
     expect(r.status).toBe('ok');
-    expect(h.cs._data.lithium_sync).toMatchObject({ baseline, baseUid: 'u1', syncedCid: 'c2', inflight: [ENTRY], pending: { k: 1 } });
+    expect(h.cs._data.lithium_sync).toMatchObject({ baseline, baseUid: 'u1', syncedCid: 'c2', inflight: [ENTRY], pending: PENDING });
     expect(globalThis.LithiumMigrate.mergeSyncView({ a: 1, b: 2 }, { a: undefined, b: null })).toEqual({ a: 1, b: null });
   });
 
@@ -602,5 +611,59 @@ describe('a stored lithium_sync: null below level 3 reads as absent (review 1 m4
     await h.store.load();
     expect(h.cs._data.lithium_migration.to).toBe(3);
     expect(h.cs._data.lithium_sync).toMatchObject({ schema: 1, ...VIEW });
+  });
+});
+
+// store-s3b-minors.md item 1 (stage 4 Task 0, plan addendum B-6): updateSync's uncertain-sync path,
+// a write that was issued and resolved after the sync grant was lost. The re-read decides.
+describe('updateSync settles a write issued before the sync grant was lost (uncertain-sync)', () => {
+  // The lithium_sync set lands without a storage event (fired by hand below), `meanwhile` then
+  // runs (another page's write), and the sync grant is invalidated before the set resolves.
+  async function uncertainUpdate({ meanwhile = () => {} } = {}) {
+    let syncGrant = null;
+    const store = await loaded({}, {
+      failures: {
+        set: async (obj, realSet) => {
+          if (!obj.lithium_sync || !syncGrant) return realSet(obj);
+          Object.assign(h.cs._data, JSON.parse(JSON.stringify(obj)));
+          meanwhile();
+          h.client.forceInvalidate(syncGrant.grantId);
+          return undefined;
+        },
+      },
+    });
+    const prev = h.cs._data.lithium_sync;
+    const out = await store.withSyncLock((g) => {
+      syncGrant = g;
+      return store.updateSync(() => ({ syncedCid: 'c3' }), { sessionId: 's1', syncGrant: g });
+    });
+    expect(out.status).toBe('ok');
+    return { result: out.value, prev, written: { ...prev, seq: prev.seq + 1, syncedCid: 'c3', writer: expect.any(String) } };
+  }
+
+  it('a re-read showing the written view is ok and keeps the own-write key', async () => {
+    const { result, prev, written } = await uncertainUpdate();
+    expect(result).toEqual({ status: 'ok', view: { ...VIEW, syncedCid: 'c3' } });
+    expect(h.cs._data.lithium_sync).toEqual(written);
+    h.hub.fire({ lithium_sync: { oldValue: prev, newValue: h.cs._data.lithium_sync } });
+    await flush();
+    expect(h.eventNames()).toEqual(['sync:self']);
+  });
+
+  it('a re-read showing another view is write-unknown and revokes the own-write key', async () => {
+    const other = syncRecord({ seq: 9, syncedCid: 'c9' });
+    let landed = null;
+    const { result } = await uncertainUpdate({
+      meanwhile: () => {
+        landed = h.cs._data.lithium_sync;
+        h.cs._data.lithium_sync = other;
+      },
+    });
+    expect(result).toEqual({ status: 'write-unknown' });
+    expect(h.cs._data.lithium_sync).toEqual(other);
+    // The event of the set that landed is no longer taken for this page's own.
+    h.hub.fire({ lithium_sync: { oldValue: syncRecord(), newValue: landed } });
+    await flush();
+    expect(h.eventNames()).toEqual(['sync:other-page']);
   });
 });

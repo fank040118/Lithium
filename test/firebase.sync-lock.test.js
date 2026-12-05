@@ -75,6 +75,22 @@ describe('the executor holds the sync lock (A0-5, A2-1)', () => {
     other.release();
   });
 
+  // Stage 4 Task 2 (A2-7, store-s3b-minors item 10): the lock wait has its own status line, not
+  // the toast's wording.
+  it('a task waiting for another page\'s sync lock shows the sync-busy status line', async () => {
+    const b = await boot();
+    document.body.insertAdjacentHTML('beforeend', '<div id="sync-status-text"></div>'
+      + '<div id="sync-login-section"></div><div id="sync-logged-section"></div>');
+    const other = await holdSyncLock(b);
+    const task = b.fb.syncToCloud({ force: true });
+    await until(() => b.fb._getSyncDebugState().syncLockWaiting, 'the lock wait');
+    await tick(1200); // past FB_SYNC_BUSY_HINT_MS
+
+    expect(document.getElementById('sync-status-text').textContent).toBe('等待其他标签页完成同步…');
+    other.release();
+    await task;
+  });
+
   it('an auto upload hitting sync-busy is re-armed once while dirty', async () => {
     const b = await boot({ lockOptions: { waitTimeout: 30 } });
     const other = await holdSyncLock(b);

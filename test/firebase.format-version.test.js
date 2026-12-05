@@ -239,6 +239,8 @@ describe('a cloud format_version higher than this build pauses sync (D25, §6.5)
     expect(statusText(a)).toBe(a.run("t('sidebar.sync.status.formatTooNew')"));
     expect(statusEl.classList.contains('is-conflict')).toBe(false);
     expect(hint.classList.contains('hidden')).toBe(true);
+    // Stage 4 Task 2 (A2-7, Task 1 review ruling): the badge follows the hint.
+    expect(a.document.getElementById('sync-alert-badge').classList.contains('hidden')).toBe(true);
 
     // Lifted (a supported version read again): the conflict shows as before.
     otherDeviceWrites(world, [L1, L2, L3]);
@@ -248,6 +250,7 @@ describe('a cloud format_version higher than this build pauses sync (D25, §6.5)
     expect(statusText(a)).toBe(a.run("t('sidebar.sync.status.conflict')"));
     expect(statusEl.classList.contains('is-conflict')).toBe(true);
     expect(hint.classList.contains('hidden')).toBe(false);
+    expect(a.document.getElementById('sync-alert-badge').classList.contains('hidden')).toBe(false);
   });
 
   // Task 5 review m2: the pause is lifted only by a read that shows a supported version or no document.

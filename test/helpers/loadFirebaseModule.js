@@ -46,6 +46,7 @@ const EXPORTED_NAMES = [
   'syncToCloud',
   'syncFromCloud',
   '_pullAfterSignIn',
+  '_adoptCloudVersion',
   '_needsSwitchPull',
   'scheduleSyncToCloud',
   'fbGetSyncConflict',
@@ -112,6 +113,10 @@ const EXPORTED_NAMES = [
   '_deferSyncConflictDialog',
   '_handleFirebaseDialogsEscape',
   'fbInit',
+  // The D19 filter and its readers (the mirror, D5c).
+  '_ownPending',
+  '_mirrorOwnPending',
+  '_d5cHolds',
 ];
 
 // firebase.js is a classic (non-module) script: its top-level `function`

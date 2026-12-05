@@ -306,7 +306,10 @@ describe('a conflict choice refused during initialization (0.5)', () => {
   // task began on a switch: no re-arm) is reached here through a pull stubbed to cloud-empty.
   it('a switch import refused during initialization is not replayed automatically', async () => {
     const { fb, net, store, storage } = await bootConflict();
-    patchStoredSync(storage, { baseUid: 'account-a' });
+    // The conflict becomes a switch one: another baseline account, and the stored pending dropped
+    // (stage 4: a pull on the same cloud version keeps a stored pending as it is, A1-3 step 2; in a
+    // real switch the new session starts without one, B-4).
+    patchStoredSync(storage, { baseUid: 'account-a', pending: null });
     await fb._loadCloudBaseline();
     await fb._runPullTask({ mode: 'forced' });
     expect(fb.fbGetSyncConflict()).toMatchObject({ isAccountSwitch: true, cloudState: 'doc' });
@@ -366,7 +369,7 @@ describe('D12: a lossy pendingInit never uploads (real store)', () => {
     const fb = loadFirebaseModule();
     const net = cloud();
     const { storage } = await setupSignedInFirebase(fb, { store: false, extraRoutes: net.routes });
-    assignSeed(storage._data, seedStoreRecords(fields([canonLink('a'), { id: 'x', type: 'mystery', name: 'Future' }]), { dirty: true }));
+    assignSeed(storage._data, seedStoreRecords(fields([canonLink('a'), { id: 'x', type: 'mystery', name: 'Future' }]), { dirty: true }), { keepSignedInBaseline: true });
     // Another page holds the data lock: the load's lossy initialization times out and waits.
     const lockClient = createInProcessLockClient({ setTimeout: realSetTimeout, clearTimeout: realClearTimeout, waitTimeout: 30 });
     await lockClient.acquire('data', { holderId: 'other-page' });
@@ -390,7 +393,7 @@ describe('ruling F7, the sync part', () => {
     // Signed in from a store that read lithium_auth (the globals double); the real store module
     // replaces it below, not loaded yet.
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: net.routes });
-    assignSeed(storage._data, seedStoreRecords(fields([canonLink('a')]), { dirty: true }));
+    assignSeed(storage._data, seedStoreRecords(fields([canonLink('a')]), { dirty: true }), { keepSignedInBaseline: true });
     const store = loadStoreModule({ storage: storage.storage, lockClient: createInProcessLockClient({ setTimeout: realSetTimeout, clearTimeout: realClearTimeout }) });
     expect(store.status().canWrite).toBe(false);
 

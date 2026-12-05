@@ -250,12 +250,13 @@ describe('K3: the fast path judges the synced cid from one read, a non-descendan
   });
 });
 
-// Spec §9 stage 3b, D6 / S6: a pending conflict is per page in 3b. Another page never PATCHes over
-// the cloud it is pending on; it finds the conflict itself, through its own rejected PATCH and
-// compare GET (Task 4 review m4: every visible page with the dirty record pays one GET and holds its
-// own conflict; a hidden one nothing until it is shown).
-describe('pending conflicts are per page (S6, plan m11, Task 4 m4)', () => {
-  it('a pending conflict on page A does not let page B overwrite the cloud; B detects its own conflict', async () => {
+// Spec §9, D6 / S6, stage 4 (plan addendum A1): the pending is stored and shared by every page of
+// the profile. Once one page has recorded it no page uploads (each one's upload stops at its dequeue
+// guard, conflict-pending, with no request), and only the page that recorded it opened the dialog
+// (A1-7). Before stage 4 (3b) the pending was per page: every visible page paid its own rejected
+// PATCH and compare GET and held and showed its own conflict.
+describe('the pending is shared by every page (S6, stage 4 A1)', () => {
+  it('a pending recorded on page A stops page B\'s upload without a request', async () => {
     const { world, pages: [a, b], net } = await signedInPages(2);
     b.hide();
     world.cloud.setDoc(S.UID, S.docFields([L1, L2, L3])); // another device
@@ -263,9 +264,10 @@ describe('pending conflicts are per page (S6, plan m11, Task 4 m4)', () => {
     await S.runSettled(world, a, editItem('l1', { name: 'FromA' }));
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     await idle(world, [a]);
-    expect(conflictOf(a)).toMatchObject({ trigger: 'upload-precondition' });
-    expect(storedSync(world).pending).toBeNull(); // not shared in 3b
-    expect(conflictOf(b)).toBeNull();
+    const pending = conflictOf(a);
+    expect(pending).toMatchObject({ trigger: 'upload-precondition' });
+    expect(storedSync(world).pending).toMatchObject({ id: pending.id, initiator: expect.any(String) });
+    expect(conflictOf(b)).toEqual(pending); // mirrored while hidden
     const n0 = net.log.length;
 
     b.show();
@@ -274,12 +276,12 @@ describe('pending conflicts are per page (S6, plan m11, Task 4 m4)', () => {
     await idle(world, [a, b]);
 
     expect(world.cloud.getDoc(S.UID)).toEqual(cloudBefore);
-    expect(conflictOf(b)).toMatchObject({ trigger: 'upload-precondition' });
-    expect(net.log.slice(n0).map((e) => [e.page, e.op, e.status])).toEqual([[b.id, 'PATCH', 400], [b.id, 'GET', 200]]);
+    expect(net.log.slice(n0).filter((e) => e.op === 'PATCH' || e.op === 'GET')).toEqual([]);
+    expect(conflictOf(b)).toEqual(pending);
     expect(localNames(world)).toEqual(['FromA', 'FromB']);
   });
 
-  it('after another device\'s write, each visible page compares on its own and holds its own conflict; a hidden page waits', async () => {
+  it('after another device\'s write, the visible pages pay one PATCH, one GET and one dialog; a hidden page mirrors it', async () => {
     const { world, pages: [a, b, c], net } = await signedInPages(3);
     c.hide();
     world.cloud.setDoc(S.UID, S.docFields([L1, L2, L3]));
@@ -290,22 +292,22 @@ describe('pending conflicts are per page (S6, plan m11, Task 4 m4)', () => {
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     await idle(world, [a, b]);
 
-    // N visible pages pay N rejected PATCHes, N GETs and N dialogs (S6: pending is shared in stage 4).
-    // Noted for the final review: choose-cloud on one page then leaves the others' conflicts stale
-    // until used (harmless: their choose-local PATCHes the same content); choose-local clears them.
-    for (const page of [a, b]) {
-      expect(net.ops(page.id, n0)).toEqual(['PATCH', 'GET']);
-      expect(conflictOf(page)).toMatchObject({ trigger: 'upload-precondition' });
-    }
-    expect(net.ops(c.id, n0)).toEqual([]);
-    expect(conflictOf(c)).toBeNull();
+    const ops = net.log.slice(n0).filter((e) => e.op === 'PATCH' || e.op === 'GET');
+    expect(ops.map((e) => e.op)).toEqual(['PATCH', 'GET']);
+    expect(ops[0].page).toBe(ops[1].page);
+    const pending = conflictOf(a);
+    expect(pending).toMatchObject({ trigger: 'upload-precondition' });
+    for (const page of [b, c]) expect(conflictOf(page)).toEqual(pending);
+    const opened = [a, b, c].filter((page) => !page.document.getElementById('sync-conflict-overlay').classList.contains('hidden'));
+    // On the editing page, whichever page's upload met the 412.
+    expect(opened.map((page) => page.id)).toEqual([a.id]);
     expect(net.maxConcurrentPatches).toBe(1);
 
     c.show();
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     await idle(world, [a, b, c]);
-    expect(net.ops(c.id, n0)).toEqual(['PATCH', 'GET']);
-    expect(conflictOf(c)).toMatchObject({ trigger: 'upload-precondition' });
+    expect(net.log.slice(n0).filter((e) => e.op === 'PATCH' || e.op === 'GET')).toHaveLength(2);
+    expect(conflictOf(c)).toEqual(pending);
     expect(world.cloud.getDoc(S.UID)).toEqual(cloudBefore);
   });
 });
@@ -373,7 +375,7 @@ describe('§10.3: the session changes on another page while a task waits for the
       await S.runSettled(world, b, 'fbSignOut()');
       await S.signInThroughForm(world, b, 'b@example.com');
     }],
-  ])('%s on page B while page A\'s upload waits for the sync lock: A ends session-changed, no request, no write', async (_, change) => {
+  ])('%s on page B while page A\'s upload waits for the sync lock: A ends session-changed, no request, no write', async (name, change) => {
     const accounts = { 'user@example.com': { password: 'pw', uid: S.UID }, 'b@example.com': { password: 'pw', uid: 'uid-b' } };
     const { world, pages: [a, b], net } = await signedInPages(2, { accounts });
     await S.runSettled(world, a, editItem('l1', { name: 'FromA' }));
@@ -392,7 +394,25 @@ describe('§10.3: the session changes on another page while a task waits for the
 
     expect(result().r).toMatchObject({ skipped: true, reason: 'session-changed' });
     expect(net.log.slice(n0).filter((e) => e.page === a.id && e.op === 'PATCH')).toEqual([]);
-    expect(writesBy(world, a, w0).filter((w) => w.keys.some((k) => k === 'lithium_data' || k === 'lithium_sync'))).toEqual([]);
+    expect(writesBy(world, a, w0).filter((w) => w.keys.includes('lithium_data'))).toEqual([]);
+    // Stage 4: the old session's task wrote nothing. Every lithium_sync write of A comes after the
+    // last auth write (B's sign-out, or its sign-in to uid-b): after the switch, A's follow pull of
+    // the new session records the switch pending in the sync record (A1-3; before stage 4 it lived
+    // in A's memory); after a sign-out A has no session to write for.
+    const after = world.storage.writes.slice(w0);
+    const lastAuth = after.findLastIndex((w) => w.area === 'local' && w.keys.includes('lithium_auth'));
+    expect(lastAuth).toBeGreaterThanOrEqual(0);
+    const syncWriteAt = after.flatMap((w, i) => (w.ctxId === a.id && w.area === 'local' && w.keys.includes('lithium_sync') ? [i] : []));
+    expect(syncWriteAt.every((i) => i > lastAuth)).toBe(true);
+    if (name === 'sign-out') {
+      expect(syncWriteAt).toEqual([]);
+      expect(storedSync(world).pending).toBeNull();
+    } else {
+      expect(syncWriteAt.length).toBeGreaterThan(0);
+      expect(storedSync(world).pending).toMatchObject({
+        uid: 'uid-b', sessionId: stored(world).lithium_auth.sessionId, info: { isAccountSwitch: true },
+      });
+    }
     expect(world.cloud.getDoc(S.UID)).toEqual(cloudBefore);
   });
 

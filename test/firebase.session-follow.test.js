@@ -248,14 +248,19 @@ describe('following another page (D9)', () => {
     const a = await world.openPage();
     const b = await world.openPage();
     await world.clock.advance(S.DEBOUNCE_MS * 3);
+    // Stage 4 (A1-7): one stored pending, both pages mirror it, only the page whose task wrote it
+    // opened the dialog (before stage 4 each page held and showed its own).
     expect(b.run('fbGetSyncConflict()')).not.toBeNull();
-    expect(dialogOpen(b)).toBe(true);
+    expect(a.run('fbGetSyncConflict()')).toEqual(b.run('fbGetSyncConflict()'));
+    expect([a, b].filter(dialogOpen)).toHaveLength(1);
 
     await logout(world, a);
 
-    expect(b.run('fbGetSyncConflict()')).toBeNull();
-    expect(dialogOpen(b)).toBe(false);
-    expect(b.run('fbIsSignedIn()')).toBe(false);
+    for (const p of [a, b]) {
+      expect(p.run('fbGetSyncConflict()')).toBeNull();
+      expect(dialogOpen(p)).toBe(false);
+      expect(p.run('fbIsSignedIn()')).toBe(false);
+    }
   });
 
   // A1-6, A1-8: frozen (unsupported-schema) data still signs out, and the other page follows.
@@ -342,18 +347,21 @@ describe('the switch decision after a missed baseline account (final review I1, 
 
   it('a hidden follower that missed the stored baseUid gets the switch dialog on its own sign-in', async () => {
     const world = S.newWorld({ accounts: ACCOUNTS });
-    // A device that never signed in, with local edits.
-    world.storage.seed(seedStoreRecords(S.docFields(S.LOCAL_ITEMS), { dirty: true }));
+    // A device that never signed in, still on its defaults (stage 4 S3: with local edits its first
+    // sign-in would ask and write no baseline account; defaults adopt the empty cloud, Q2).
+    world.storage.seed(seedStoreRecords({}, { pristine: true }));
     const p = await world.openPage();
     const q = await world.openPage();
     p.hide();
     // uid-x's cloud is empty and Q's import never reaches it: the stored view names uid-x with an
-    // Absent baseline and no synced cid, which P's sync event does not adopt. In this window Q sends
-    // the import and its first backoff retry (1 s step plus the debounce); both fail.
-    world.cloud.failNext({ op: 'PATCH', kind: 'network' });
-    world.cloud.failNext({ op: 'PATCH', kind: 'network' });
-
+    // Absent baseline and no synced cid, which P's sync event does not adopt. In this window Q's
+    // first edit sends the import and its first backoff retry (1 s step plus the debounce); both
+    // fail.
     await S.signInThroughForm(world, q, 'x@example.com');
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+    world.cloud.failNext({ op: 'PATCH', kind: 'network' });
+    world.cloud.failNext({ op: 'PATCH', kind: 'network' });
+    await S.runSettled(world, q, 'setMainGridColumns(10, true)');
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     expect(stored(world).lithium_sync?.baseUid).toBe('uid-x');
     expect(world.cloud.getDoc('uid-x')).toBeFalsy();
@@ -374,7 +382,10 @@ describe('the switch decision after a missed baseline account (final review I1, 
     expect(patches(world).filter((r) => r.url.includes('uid-y'))).toHaveLength(0);
   });
 
-  it('a device that never signed in still uploads its local data on its first sign-in', async () => {
+  // Stage 4 S3: replaces "a device that never signed in still uploads its local data on its first
+  // sign-in" (§17 row 68's "unchanged" is revised): it asks with the first sign-in variant, not the
+  // switch one, and uploads only after the import is chosen.
+  it('a device that never signed in asks with the first sign-in variant before uploading its local data', async () => {
     const world = S.newWorld({ accounts: ACCOUNTS });
     world.storage.seed(seedStoreRecords(S.docFields(S.LOCAL_ITEMS), { dirty: true }));
     const page = await world.openPage();
@@ -382,7 +393,11 @@ describe('the switch decision after a missed baseline account (final review I1, 
     await S.signInThroughForm(world, page, 'x@example.com');
     await world.clock.advance(S.DEBOUNCE_MS * 3);
 
-    expect(page.run('fbGetSyncConflict()')).toBeNull();
+    expect(json(page, 'fbGetSyncConflict()')).toMatchObject({ kind: 'import', isAccountSwitch: false });
+    expect(patches(world)).toHaveLength(0);
+    expect(stored(world).lithium_sync?.baseUid).toBeNull();
+
+    expect(await S.runSettled(world, page, "fbResolveSyncConflict('local')")).toEqual({ ok: true });
     expect(patches(world)).toHaveLength(1);
     expect(world.cloud.getDoc('uid-x').fields.items).toEqual(S.docFields(S.LOCAL_ITEMS).items);
     expect(stored(world).lithium_sync?.baseUid).toBe('uid-x');
@@ -431,6 +446,11 @@ describe('a followed sign-in settles the follower (final fix 2, world)', () => {
 
     await S.signInThroughForm(world, a, 'user@example.com');
     await world.clock.advance(S.DEBOUNCE_MS * 5);
+    // Stage 4 S3: a device that never synced asks before importing; the import is A's choice.
+    expect(json(a, 'fbGetSyncConflict()')).toMatchObject({ kind: 'import', isAccountSwitch: false });
+    expect(patches(world)).toHaveLength(0);
+    expect(await S.runSettled(world, a, "fbResolveSyncConflict('local')")).toEqual({ ok: true });
+    await world.clock.advance(S.DEBOUNCE_MS * 5);
 
     expect(patches(world)).toHaveLength(1);
     expect(world.cloud.getDoc(S.UID).fields.items).toEqual(S.docFields(S.LOCAL_ITEMS).items);
@@ -474,15 +494,17 @@ describe('a followed sign-in settles the follower (final fix 2, world)', () => {
     const p = await world.openPage();
     const q = await world.openPage();
     expect(p.run('_baselineUid')).toBe('uid-x');
-    // P's memory missed the stored baseline account (as in I1), and the view read its follow of a
-    // sign-in starts fails.
+    // P's memory missed the stored baseline account (as in I1), and its view reads fail from the
+    // follow of a sign-in on until released below. (Stage 4: Q's sign-in writes its pending into
+    // the sync record, and that sync event makes P read again at once; a failure limited to the
+    // follow's own read would no longer keep P not ready.)
     p.run(`_baselineUid = null;
       globalThis.__failRead = false;
       _readSyncViewResult = ((real) => () => (__failRead
         ? Promise.resolve({ ok: false, err: new Error('read failed') }) : real()))(_readSyncViewResult);
       _followAuth = ((real) => (...args) => {
         __failRead = true;
-        try { return real(...args); } finally { __failRead = false; }
+        return real(...args);
       })(_followAuth);`);
 
     await S.signInThroughForm(world, q, 'y@example.com');
@@ -490,6 +512,7 @@ describe('a followed sign-in settles the follower (final fix 2, world)', () => {
     expect(p.run('fbGetEmail()')).toBe('y@example.com');
     expect(p.run('_syncViewReady')).toBe(false);
     expect(status(p)).toBe(syncing(p));
+    p.run('__failRead = false');
     await world.clock.advance(S.DEBOUNCE_MS * 5); // the retry read (2 s) succeeds
 
     expect(p.run('_syncViewReady')).toBe(true);
@@ -561,13 +584,13 @@ describe('a sync view read that ends with readiness dropped (final fix 3 N2, wor
   });
 });
 
-// R4-7 (addendum B 0.9, A2-6): the resolved-switch rule needs the view read under this page's
-// stored session; a view written under another session (this page has not followed it yet) is
-// not adopted and does not clear the switch conflict.
-describe('the resolved-switch rule and the stored session (R4-7, world)', () => {
+// R4-7 (addendum B 0.9, A2-6), stage 4 (A1-6, S2): this page follows a sync view only when it was
+// read under this page's stored session; a view written under another session (this page has not
+// followed it yet) is not adopted and leaves the mirrored switch pending as it was.
+describe('a view of another session and the mirrored pending (R4-7, A1-6, world)', () => {
   afterEach(() => S.assertWorldsClean());
 
-  it('the resolved-switch rule ignores a view written under another session', async () => {
+  it('a view of another session leaves the mirror and the baseline account', async () => {
     const accounts = { 'b@example.com': { password: 'pw', uid: 'uid-b' } };
     const world = S.newWorld({ accounts });
     world.storage.seed(seedStoreRecords(S.docFields(S.LOCAL_ITEMS), { dirty: true, baseUid: 'uid-a' }));
@@ -576,6 +599,7 @@ describe('the resolved-switch rule and the stored session (R4-7, world)', () => 
     await S.signInThroughForm(world, a, 'b@example.com');
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     expect(json(b, 'fbGetSyncConflict()')).toMatchObject({ isAccountSwitch: true });
+    const pendingId = json(b, 'fbGetSyncConflict()').id;
     const sessionB = b.run('_sessionId');
 
     // A new session for uid-b is stored (another sign-in); B has not followed its auth event yet.
@@ -589,8 +613,9 @@ describe('the resolved-switch rule and the stored session (R4-7, world)', () => 
     await world.clock.advance(200);
 
     expect(stored(world).lithium_sync?.baseUid).toBe('uid-b');
-    expect(json(b, 'fbGetSyncConflict()')).toMatchObject({ isAccountSwitch: true });
-    expect(dialogOpen(b)).toBe(true);
+    // Stage 4: B mirrors A's stored pending (A opened the dialog, A1-7); a view of another session
+    // (whose new session dropped that pending, B-4) leaves B's mirror as it was.
+    expect(json(b, 'fbGetSyncConflict()')).toMatchObject({ isAccountSwitch: true, id: pendingId });
     expect(b.run('_baselineUid')).toBe('uid-a');
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     expect(patches(world)).toHaveLength(0);

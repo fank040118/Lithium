@@ -226,7 +226,7 @@ describe('an account switch during the lossy cloud backup (A3-3)', () => {
         });
       }
     };
-    const store = await bootRealStore(storage, { ...defaults(), items: [link({ id: 'mine', name: 'Mine' })] }, { dirty: true });
+    const store = await bootRealStore(storage, { ...defaults(), items: [link({ id: 'mine', name: 'Mine' })] }, { dirty: true, keepSignedInBaseline: true });
     const before = storage._data.lithium_data;
     const viewBefore = await store.readSyncView();
     writes.length = 0;

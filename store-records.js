@@ -299,24 +299,56 @@
     return isObject(e) && isNonEmptyString(e.uid) && isNonEmptyString(e.payloadHash) && isNonEmptyString(e.cidAtStart);
   }
 
-  // The view fields of a sync record (and of a SyncView): baseUid / syncedCid a non-empty string or
-  // null; pending / hold null or an object (always null before stage 4); inflight null or a list of
-  // at most INFLIGHT_MAX { uid, payloadHash, cidAtStart } (an empty list is written
-  // as null). A Known baseline's raw is
-  // only checked to be a string here; whether it parses is LithiumMigrate's (an unparsable one reads
-  // as Unknown).
-  function isValidSyncFields(v) {
+  // The kinds of a stored pending (one slot, so a conflict and an import exclude each other).
+  const PENDING_KINDS = Object.freeze(['conflict', 'import']);
+
+  // A pending of the current shape (firebase.js, "The shared pending"): { id, kind, uid, sessionId,
+  // initiator, at, info }, the four ids non-empty strings, kind one of PENDING_KINDS, at a finite number, info an
+  // object whose `declined`, when present, is a boolean.
+  function isValidPending(p) {
+    return isObject(p) && isNonEmptyString(p.id) && PENDING_KINDS.includes(p.kind) && isNonEmptyString(p.uid)
+      && isNonEmptyString(p.sessionId) && isNonEmptyString(p.initiator) && Number.isFinite(p.at) && isObject(p.info)
+      && (p.info.declined === undefined || typeof p.info.declined === 'boolean');
+  }
+
+  // The view fields of a sync record other than pending: baseUid / syncedCid a non-empty string or
+  // null; hold null or an object (nothing writes one yet); inflight null or a list of at most
+  // INFLIGHT_MAX { uid, payloadHash, cidAtStart } (an empty list is written as null). A Known
+  // baseline's raw is only checked to be a string here; whether it parses is LithiumMigrate's (an
+  // unparsable one reads as Unknown). The pending is not part of a record's validity: a malformed
+  // one reads as null (LithiumMigrate's read mapping), so one bad field never costs the baseline.
+  function isValidSyncShell(v) {
     if (!isValidBaseline(v.baseline)) return false;
     if (!(v.baseUid === null || isNonEmptyString(v.baseUid))) return false;
     if (!(v.syncedCid === null || isNonEmptyString(v.syncedCid))) return false;
-    if (!(v.pending === null || isObject(v.pending))) return false;
     if (!(v.hold === null || isObject(v.hold))) return false;
     if (v.inflight === null) return true;
     return Array.isArray(v.inflight) && v.inflight.length <= INFLIGHT_MAX && v.inflight.every(isInflightEntry);
   }
 
+  // The view fields as written: the shell, and a pending that is null or of the current shape.
+  function isValidSyncFields(v) {
+    return isValidSyncShell(v) && (v.pending === null || isValidPending(v.pending));
+  }
+
+  // A copy of the view fields of `v` (a SyncView or a record): the Known baseline's raw kept, an empty
+  // inflight list as null, pending and hold cloned (JSON values).
+  function cloneSyncFields(v) {
+    const clone = (value) => (value === null ? null : JSON.parse(JSON.stringify(value)));
+    return {
+      baseline: v.baseline.kind === 'known' ? { kind: 'known', raw: v.baseline.raw } : { kind: v.baseline.kind },
+      baseUid: v.baseUid,
+      syncedCid: v.syncedCid,
+      pending: clone(v.pending),
+      hold: clone(v.hold),
+      inflight: v.inflight === null || v.inflight.length === 0
+        ? null : v.inflight.map(({ uid, payloadHash, cidAtStart }) => ({ uid, payloadHash, cidAtStart })),
+    };
+  }
+
   // Shell check of { schema, inc, seq, baseUid, baseline, syncedCid, pending, hold, inflight, writer }
-  // (`writer` is diagnostics only). Any schema other than SYNC_SCHEMA is invalid: it reads as an
+  // (`writer` is diagnostics only; the pending's shape is the read mapping's, isValidSyncShell). Any
+  // schema other than SYNC_SCHEMA is invalid: it reads as an
   // Unknown baseline with no syncedCid (spec 4.3 同步记录非法); an unsupported one
   // (isUnsupportedSyncRecord) is in addition never rewritten.
   function isValidSyncRecord(raw) {
@@ -324,7 +356,7 @@
     if (raw.schema !== SYNC_SCHEMA) return false;
     if (!isNonEmptyString(raw.inc)) return false;
     if (!(Number.isSafeInteger(raw.seq) && raw.seq > 0)) return false;
-    return isValidSyncFields(raw);
+    return isValidSyncShell(raw);
   }
 
   // A lithium_sync of a schema this build does not know (isUnsupportedSchema; as D11 for the data
@@ -340,7 +372,7 @@
 
   // Derives the sync record to write from `prev`, the value read under the data lock, and `view`, a
   // SyncView. D21 as nextAuthRecord: seq is the read seq + 1 on the read inc; without a usable prev,
-  // a new inc and seq 1. Throws TypeError for a view of another shape.
+  // a new inc and seq 1. Throws TypeError for a view of another shape (a malformed pending included).
   function nextSyncRecord(prev, view, { pageId } = {}) {
     if (!isObject(view) || !isValidSyncFields(view)) throw new TypeError('sync record: invalid sync view');
     const base = usableSyncRecord(prev);
@@ -348,12 +380,7 @@
       schema: SYNC_SCHEMA,
       inc: base ? base.inc : newId(),
       seq: base ? base.seq + 1 : 1,
-      baseUid: view.baseUid,
-      baseline: view.baseline.kind === 'known' ? { kind: 'known', raw: view.baseline.raw } : { kind: view.baseline.kind },
-      syncedCid: view.syncedCid,
-      pending: view.pending,
-      hold: view.hold,
-      inflight: view.inflight === null || view.inflight.length === 0 ? null : view.inflight.map(({ uid, payloadHash, cidAtStart }) => ({ uid, payloadHash, cidAtStart })),
+      ...cloneSyncFields(view),
       writer: pageId,
     };
   }
@@ -396,6 +423,8 @@
     isUnsupportedSyncRecord,
     usableSyncRecord,
     isValidSyncFields,
+    isValidPending,
+    cloneSyncFields,
     nextSyncRecord,
     classifySyncEvent,
   });

@@ -123,7 +123,7 @@
       }
       let set;
       try {
-        set = M.syncViewWrites(M.mergeSyncView(prevView, next), read[KEYS.sync], { pageId: PAGE_ID });
+        set = M.syncViewWrites(M.withOwnPending(M.mergeSyncView(prevView, next), read[KEYS.auth]), read[KEYS.sync], { pageId: PAGE_ID });
       } catch (err) {
         console.warn('[Lithium] updateSync: invalid sync view, nothing written:', err);
         return { status: 'aborted', reason: 'sync-view-invalid' };
@@ -149,7 +149,9 @@
 
     // Writes lithium_sync in ONE `set` under the data lock: `mutator(prevView) -> nextView`
     // (SyncView, see LithiumMigrate.syncViewFromRead), merged over prevView: a field left out keeps
-    // its value, clearing one takes an explicit null. The record is derived from the
+    // its value, clearing one takes an explicit null. A pending of another session (uid or sessionId
+    // other than the locked lithium_auth's) is written as null (LithiumMigrate.withOwnPending); a
+    // malformed one is refused (aborted / sync-view-invalid). The record is derived from the
     // one read in the lock (inc / seq, LithiumRecords.nextSyncRecord).
     // Checks in the lock, each with zero writes: the migration level (below 3: read-only), a
     // later-schema sync record (read-only), the record, the session (`sessionId`,
@@ -213,6 +215,8 @@
     // reads its view from), no lock, never from a cache; it updates no cache and dispatches
     // no event. Rejects when the read does (callers fail closed). Resolves (frozen):
     //   data: the lithium_data record, null when unusable (recordProblem);
+    //   writer: the pageId of the page that wrote that record (its last commit, landing or reset),
+    //   null when the record is unusable or names none;
     //   sync: the SyncView;
     //   auth: { state: 'signed-in' | 'signed-out', uid, sessionId } (no token);
     //   authPresent, authSessionId: as readSyncView;
@@ -235,6 +239,7 @@
       const clean = !!data && (data.pristine === true || (sync.syncedCid !== null && data.cid === sync.syncedCid));
       return deepFreeze({
         data,
+        writer: data && typeof data.writer === 'string' ? data.writer : null,
         sync,
         auth: { state: authPresent ? 'signed-in' : 'signed-out', uid, sessionId: authSessionId },
         authPresent,

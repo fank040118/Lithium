@@ -2,15 +2,14 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import { seedStoreRecords } from './helpers/seedStoreRecords.js';
 import * as S from './characterization/support.js';
 
-// Rulings R-DC1 / R-DC2 (bug "drag in A, then drag in B -> 本地与云端数据不一致"): two signed-in
+// Ruling R-DC1 (bug "drag in A, then drag in B -> 本地与云端数据不一致"): two signed-in
 // newtab pages of one profile against the cloud double and the real broker, fake clock.
 //  - R-DC1: an upload whose page holds a stale in-memory baseline (another page of this profile
 //    uploaded since) fast-forwards when the cloud is exactly the stored synced version and the local
 //    record descends from it, instead of comparing contents and raising a false conflict. A real
 //    third-device change and the explicit compares (manual pull / upload, choose-cloud) still compare.
-//  - R-DC2: a pending conflict whose local data another page has since uploaded (stored syncedCid ===
-//    this page's record cid, same account, baseline at or after the conflict's cloud version; e.g.
-//    another page chose local or cloud) is dropped and its dialog closed.
+//  - stage 4 retired R-DC2 / R-DC3: the pending is stored and shared, and a choice on any page clears
+//    it for all of them (see the describe of the stored pending below).
 vi.setConfig({ testTimeout: 30000 });
 
 const L1 = { id: 'l1', type: 'link', name: 'One', url: 'https://one.example/', size: '1x1' };
@@ -361,133 +360,58 @@ describe('R-DC1: cross-page descendant fast-forward', () => {
   });
 });
 
-describe('R-DC2: a stale pending conflict is dropped', () => {
-  // A third device moved the cloud; A's upload and B's manual upload both end in a conflict.
+// Stage 4 (plan addendum A1, S2): one pending per profile, stored in the sync record, every page
+// mirroring it. A choice on any page clears it in the same write as its landing or upload, and every
+// page follows that. Rulings R-DC2 / R-DC3 (each page inferring from a stored baseline and synced cid
+// that another page had settled its own private conflict) and R-DC2's store gate are retired: a view
+// write that leaves the pending in place settles nothing, whatever its baseline. Their former tests:
+//  - "B uploads a record A has moved past: A's conflict stays", "through the data event", "an equal /
+//    older baseline ... clears / keeps", the R-DC3 pair and "the store gate" judged that inference;
+//    the cases below replace them with the stored pending's own clearing.
+describe('stage 4: one stored pending shared by every page', () => {
+  // A third device moved the cloud; the edit's upload (whichever page's debounce ran it) records the
+  // pending and opens the dialog on that page only (A1-7): `a` below is that page, `b` the other one,
+  // which mirrors it, and whose manual upload sends nothing (conflict-pending) and opens B's dialog.
   async function bothInConflict() {
-    const { world, pages: [a, b] } = await signedInPages(2);
+    const { world, pages } = await signedInPages(2);
     world.cloud.setDoc(S.UID, S.docFields([L1, { ...L2, name: 'Remote' }]));
-    await S.runSettled(world, a, editItem('l1', { name: 'FromA' }));
+    await S.runSettled(world, pages[0], editItem('l1', { name: 'FromA' }));
     await world.clock.advance(S.DEBOUNCE_MS * 3);
+    const opened = pages.filter(dialogOpen);
+    expect(opened).toHaveLength(1);
+    const [a] = opened;
+    const b = pages.find((p) => p !== a);
     expect(conflictOf(a)).not.toBeNull();
-    expect(dialogOpen(a)).toBe(true);
     expect(hintShown(a)).toBe(true);
+    const req0 = world.cloud.requests.length;
     await S.runSettled(world, b, 'syncToCloud({ force: true })');
-    expect(conflictOf(b)).not.toBeNull();
+    expect(opsSince(world, req0)).toEqual([]);
+    expect(conflictOf(b)).toEqual(conflictOf(a));
+    expect(storedSync(world).pending.id).toBe(conflictOf(a).id);
+    expect(dialogOpen(b)).toBe(true); // a manual trigger re-opens the kept pending (A1-3)
     return { world, a, b };
   }
 
-  it('B chooses local (uploads the same record): A\'s pending conflict is cleared and its dialog closed', async () => {
+  it('B chooses local: the stored pending is cleared, A\'s dialog closes, auto-sync resumes on A', async () => {
     const { world, a, b } = await bothInConflict();
     await S.runSettled(world, b, "fbResolveSyncConflict('local')");
     await world.clock.advance(S.DEBOUNCE_MS);
 
+    expect(storedSync(world).pending).toBeNull();
     expect(conflictOf(b)).toBeNull();
     expect(cloudNames(world)).toEqual(['FromA', 'Two']);
     expect(conflictOf(a)).toBeNull();
     expect(dialogOpen(a)).toBe(false);
     expect(hintShown(a)).toBe(false);
     expect(memBaseline(a)).toBe(world.cloud.getDoc(S.UID).updateTime);
-    // Auto-sync resumes on A: its next edit uploads without a conflict.
     await S.runSettled(world, a, editItem('l2', { name: 'Later' }));
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     expect(conflictOf(a)).toBeNull();
     expect(cloudNames(world)).toEqual(['FromA', 'Later']);
   });
 
-  it('B uploads a record A has moved past: A\'s conflict stays', async () => {
+  it('A and B share the pending, A chooses cloud: B\'s mirror clears and B sends nothing for it', async () => {
     const { world, a, b } = await bothInConflict();
-    const gate = gateNextPatch(world);
-    const resolving = Promise.resolve(b.run("fbResolveSyncConflict('local')"));
-    await advanceUntil(world, () => gate.held); // B's payload is taken
-    await S.runSettled(world, a, editItem('l1', { name: 'FromA2' }));
-    gate.release();
-    let done = false;
-    resolving.then(() => { done = true; });
-    await advanceUntil(world, () => done);
-    // Short of B's follow-up upload of A's newer record (its debounce), which would make it current.
-    await world.clock.advance(300);
-
-    expect(storedSync(world).syncedCid).not.toBe(storedRecord(world).cid);
-    expect(conflictOf(a)).not.toBeNull();
-    expect(dialogOpen(a)).toBe(true);
-  });
-
-  it.each(['newer', 'equal'])('an account-switch conflict stays (stored baseline %s)', async (which) => {
-    const world = S.newWorld();
-    world.cloud.setDoc(S.UID, S.docFields([{ ...L1, name: 'Remote' }, L2]));
-    world.storage.seed({
-      ...S.signedInSeed({ items: [L1, L2], baselineTime: S.STALE_UPDATE_TIME, baselineUid: 'other-uid' }),
-      ...seedStoreRecords(S.docFields([L1, L2]), { dirty: true, baseline: S.STALE_UPDATE_TIME, baseUid: 'other-uid' }),
-    });
-    const a = await world.openPage();
-    const b = await world.openPage();
-    await world.clock.advance(S.DEBOUNCE_MS * 3);
-    expect(conflictOf(a)).toMatchObject({ isAccountSwitch: true });
-
-    // At or after the conflict's cloud version, the synced cid moved onto A's record: every
-    // other R-DC2 condition holds, so only the account-switch gate keeps the conflict. A view that
-    // moves the baseline account to this one while A's memory still names the previous one is
-    // another page resolving the switch (addendum B 0.9 R3-2, which drops the conflict; see
-    // test/characterization/session.test.js): A's memory is put on this account first, as only a
-    // backstop path could leave it, so that rule does not apply and the gate is reached alone.
-    a.run(`_baselineUid = ${JSON.stringify(S.UID)}`);
-    const raw = which === 'newer' ? '2099-01-01T00:00:00.000001Z' : conflictOf(a).cloudRaw;
-    expect(typeof raw).toBe('string');
-    await writeView(world, b, { raw });
-    await world.clock.advance(S.DEBOUNCE_MS);
-
-    expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
-    expect(conflictOf(a)).toMatchObject({ isAccountSwitch: true });
-  });
-  it('through the data event: the record catches up after the sync view arrived', async () => {
-    const { world, a, b } = await bothInConflict();
-    // B's next record reaches A late; B's upload of it (choose-local) arrives first.
-    world.storage.delayEvents(a.id, 5000);
-    await S.runSettled(world, b, editItem('l2', { name: 'FromB' }));
-    world.storage.delayEvents(a.id, 0);
-    await S.runSettled(world, b, "fbResolveSyncConflict('local')");
-    await world.clock.advance(200);
-    expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
-    expect(conflictOf(a)).not.toBeNull(); // A's record is not that one yet
-    await world.clock.advance(5000);
-    expect(conflictOf(a)).toBeNull();
-    expect(dialogOpen(a)).toBe(false);
-  });
-
-  // Another page stored exactly the version this conflict saw, with this page's record as the synced
-  // one: e.g. it chose cloud (a landing of that version). Every writer that stores a baseline together
-  // with a synced cid asserts the cid is that version's content, so the conflict is settled.
-  it('a stored baseline equal to the conflict\'s cloud version, synced on this record, clears the conflict', async () => {
-    const { world, a, b } = await bothInConflict();
-    await writeView(world, b, { raw: conflictOf(a).cloudRaw });
-    await world.clock.advance(200);
-    expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
-    expect(conflictOf(a)).toBeNull();
-    expect(dialogOpen(a)).toBe(false);
-  });
-
-  it('a stored baseline older than the conflict\'s cloud version keeps the conflict', async () => {
-    const { world, a, b } = await bothInConflict();
-    await writeView(world, b, { raw: S.STALE_UPDATE_TIME });
-    await world.clock.advance(200);
-    expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
-    expect(conflictOf(a)).not.toBeNull();
-    expect(dialogOpen(a)).toBe(true);
-  });
-
-  it('an equal baseline whose synced cid is not this page\'s record keeps the conflict', async () => {
-    const { world, a, b } = await bothInConflict();
-    const pending = conflictOf(a);
-    await writeView(world, b, { raw: pending.cloudRaw, syncedCid: 'cid-elsewhere' });
-    await world.clock.advance(200);
-    expect(storedSync(world).baseline).toEqual({ kind: 'known', raw: pending.cloudRaw });
-    expect(conflictOf(a)).not.toBeNull();
-    expect(dialogOpen(a)).toBe(true);
-  });
-
-  it('A and B both in conflict, A chooses cloud: B\'s conflict clears and its dialog closes', async () => {
-    const { world, a, b } = await bothInConflict();
-    expect(dialogOpen(b)).toBe(true);
     const cloudTime = world.cloud.getDoc(S.UID).updateTime;
     const req0 = world.cloud.requests.length;
     await S.runSettled(world, a, "fbResolveSyncConflict('cloud')");
@@ -497,11 +421,11 @@ describe('R-DC2: a stale pending conflict is dropped', () => {
     expect(cloudNames(world)).toEqual(['One', 'Remote']);
     expect(world.cloud.getDoc(S.UID).updateTime).toBe(cloudTime);
     expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
+    expect(storedSync(world).pending).toBeNull();
     expect(conflictOf(b)).toBeNull();
     expect(dialogOpen(b)).toBe(false);
     expect(hintShown(b)).toBe(false);
     expect(memBaseline(b)).toBe(cloudTime);
-    // B sends nothing for it, and its next edit uploads without a conflict.
     expect(opsSince(world, req0).filter((o) => o === 'PATCH')).toEqual([]);
     await S.runSettled(world, b, editItem('l1', { name: 'FromB' }));
     await world.clock.advance(S.DEBOUNCE_MS * 3);
@@ -510,93 +434,43 @@ describe('R-DC2: a stale pending conflict is dropped', () => {
     expect(cloudNames(world)).toEqual(['FromB', 'Remote']);
   });
 
-  it('R-DC3: another page\'s cloudEmpty adoption (synced cid kept, newer baseline) keeps the conflict', async () => {
-    const { world, pages: [a, b] } = await signedInPages(2);
-    // A third device writes; B's manual upload (record clean: its cid is the synced one) conflicts.
-    world.cloud.setDoc(S.UID, S.docFields([L1, { ...L2, name: 'Remote' }]));
-    await S.runSettled(world, b, 'syncToCloud({ force: true })');
-    const pending = conflictOf(b);
-    expect(pending).not.toBeNull();
-    expect(pending.syncedCidAtConflict).toBe(storedSync(world).syncedCid);
-    expect(storedRecord(world).cid).toBe(storedSync(world).syncedCid);
-    // The third device empties the document; A's automatic pull adopts it (cloudEmpty), writing a
-    // newer baseline with the synced cid unchanged.
-    world.cloud.setDoc(S.UID, {});
-    const restore = omitEmptyFields(world);
-    const syncedBefore = storedSync(world).syncedCid;
-    await S.runSettled(world, a, 'syncFromCloud()');
-    restore();
+  // The former R-DC2 inference is gone: a view write of this account that leaves the pending in
+  // place (whatever its baseline, and with the synced cid on this page's record) settles nothing.
+  it.each([
+    ['newer', () => '2099-01-01T00:00:00.000001Z'],
+    ['equal', (pending) => pending.cloudRaw],
+    ['older', () => S.STALE_UPDATE_TIME],
+  ])('a view write that leaves the pending (baseline %s) keeps it on every page', async (_which, rawOf) => {
+    const { world, a, b } = await bothInConflict();
+    const pending = conflictOf(a);
+    await writeView(world, b, { raw: rawOf(pending) });
     await world.clock.advance(200);
-    expect(json(a, '_getCloudBaseline().baseline.raw')).toBe(world.cloud.getDoc(S.UID).updateTime);
-    expect(storedSync(world).syncedCid).toBe(syncedBefore);
-    expect(conflictOf(b)).not.toBeNull();
-    expect(dialogOpen(b)).toBe(true);
+    expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
+    expect(conflictOf(a)).toEqual(pending);
+    expect(conflictOf(b)).toEqual(pending);
+    expect(dialogOpen(a)).toBe(true);
   });
 
-  it('R-DC3: an equal baseline with the synced cid unchanged since the conflict keeps it', async () => {
-    const { world, pages: [a, b] } = await signedInPages(2);
-    world.cloud.setDoc(S.UID, S.docFields([L1, { ...L2, name: 'Remote' }]));
-    await S.runSettled(world, b, 'syncToCloud({ force: true })');
-    const pending = conflictOf(b);
-    expect(pending).not.toBeNull();
-    // B's record is the synced one, so only the "synced cid moved" condition fails.
-    expect(storedRecord(world).cid).toBe(pending.syncedCidAtConflict);
-    await writeView(world, a, { raw: pending.cloudRaw, syncedCid: pending.syncedCidAtConflict });
-    await world.clock.advance(200);
-    expect(storedSync(world).baseline).toEqual({ kind: 'known', raw: pending.cloudRaw });
-    expect(conflictOf(b)).not.toBeNull();
-    expect(dialogOpen(b)).toBe(true);
-  });
-});
-
-// R-DC2's store gate: while this page's store is initializing, read-only or quarantined, a sync
-// event never clears its conflict, even with every other R-DC2 condition met (a baseline of this
-// account newer than or equal to the conflict's cloud version, whose synced cid moved onto this page's
-// record). 'writable' is the
-// control: the very same view does clear it.
-describe('R-DC2: the store gate', () => {
-  const states = {
-    writable: async () => {},
-    // A real pending initialization and every real read-only state show a null cid, which the
-    // record check after this gate already refuses: the gate on its own is reached only through
-    // the store status A's firebase reads (its global binding, as _readSyncView is swapped below).
-    initializing: async (world, a) => {
-      a.run('_storeStatus = ((orig) => () => ({ ...orig(), initializing: true }))(_storeStatus)');
-      expect(json(a, '_storeInitializing()')).toBe(true);
-    },
-    'read-only': async (world, a) => {
-      a.run('_storeStatus = ((orig) => () => ({ ...orig(), readOnly: true }))(_storeStatus)');
-      expect(json(a, '_storeReadOnly()')).toBe(true);
-    },
-    quarantined: async (world, a, b) => {
-      await S.runSettled(world, b, "chrome.storage.local.set({ lithium_quarantine: { origin: 'local', droppedCount: 1, backupKey: 'lithium_backup_9', consent: null, at: 1 } })");
-      await world.clock.advance(200);
-      expect(json(a, 'LithiumStore.status().quarantined')).toBe(true);
-    },
-  };
-
-  const cases = Object.keys(states).flatMap((state) => [[state, 'newer'], [state, 'equal']]);
-  it.each(cases)('a sync event does not clear a conflict while the store is %s, stored baseline %s (writable: it does)', async (state, which) => {
-    const { world, pages: [a, b] } = await signedInPages(2);
-    world.cloud.setDoc(S.UID, S.docFields([L1, { ...L2, name: 'Remote' }]));
-    await S.runSettled(world, a, editItem('l1', { name: 'FromA' }));
+  it.each(['newer', 'equal'])('an account-switch pending stays under a view write that leaves it (stored baseline %s)', async (which) => {
+    const world = S.newWorld();
+    world.cloud.setDoc(S.UID, S.docFields([{ ...L1, name: 'Remote' }, L2]));
+    world.storage.seed({
+      ...S.signedInSeed({ items: [L1, L2], baselineTime: S.STALE_UPDATE_TIME, baselineUid: 'other-uid' }),
+      ...seedStoreRecords(S.docFields([L1, L2]), { dirty: true, baseline: S.STALE_UPDATE_TIME, baseUid: 'other-uid' }),
+    });
+    const a = await world.openPage();
+    const b = await world.openPage();
     await world.clock.advance(S.DEBOUNCE_MS * 3);
     const pending = conflictOf(a);
-    expect(pending).not.toBeNull();
-    await states[state](world, a, b);
+    expect(pending).toMatchObject({ isAccountSwitch: true });
 
     const raw = which === 'newer' ? '2099-01-01T00:00:00.000001Z' : pending.cloudRaw;
-    await writeView(world, b, { raw, syncedCid: storedRecord(world).cid });
-    await world.clock.advance(200);
+    await writeView(world, b, { raw });
+    await world.clock.advance(S.DEBOUNCE_MS);
 
     expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
-    expect(storedSync(world).syncedCid).not.toBe(pending.syncedCidAtConflict);
-    if (state === 'writable') {
-      expect(conflictOf(a)).toBeNull();
-    } else {
-      expect(conflictOf(a)).not.toBeNull();
-      expect(dialogOpen(a)).toBe(true);
-    }
+    expect(conflictOf(a)).toEqual(pending);
+    expect(conflictOf(b)).toEqual(pending);
   });
 });
 

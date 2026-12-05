@@ -57,7 +57,7 @@ function firestoreDoc(fb, { items, engines, selectedEngine, clocks, gridColumns,
 // The real store over a clean record (its syncedCid is its own cid, stage 2 Task 13), with the
 // sync view loaded into fb (setupSignedInFirebase ran without a store, so nothing was read then).
 async function bootClean(fb, storage, fields = {}) {
-  const store = await bootRealStore(storage, fields, { syncedCid: true });
+  const store = await bootRealStore(storage, fields, { syncedCid: true, keepSignedInBaseline: true });
   await fb._loadCloudBaseline();
   return store;
 }

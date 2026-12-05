@@ -7,7 +7,7 @@ import { mountAuthDom } from './helpers/authDomFixture.js';
 import { installUiMocks } from './helpers/uiMocks.js';
 import { cleanupFbInitIntercepts, installFbInitEventTracking } from './helpers/fbInitIntercepts.js';
 import { setupSignedInFirebase, firestorePatchRoute, storedBaseUid } from './helpers/setupSignedInFirebase.js';
-import { authRecord } from './helpers/seedStoreRecords.js';
+import { authRecord, syncRecord } from './helpers/seedStoreRecords.js';
 import { installGlobalsStore } from './helpers/globalsStore.js';
 
 afterEach(() => {
@@ -1719,8 +1719,10 @@ describe('_updateSyncUI conflict state', () => {
     const fb = setup();
     const { promise, resolve } = deferred();
     // The dequeue guard reads storage first (spec §7.3 step 3): it needs a
-    // readable store that still holds this page's signed-in auth record.
-    globalThis.chrome = createMockChromeStorage({ lithium_auth: authRecord() });
+    // readable store that still holds this page's signed-in auth record. The
+    // baseline account is this one: the empty document that ends the GET is
+    // adopted (stage 4 S3: with none it would be the import ask).
+    globalThis.chrome = createMockChromeStorage({ lithium_auth: authRecord(), lithium_sync: syncRecord({ baseUid: authRecord().uid }) });
     installGlobalsStore();
     await fb._loadAuth();
     // Real syncFromCloud sets _syncState = 'downloading' before awaiting the GET.
@@ -1756,5 +1758,52 @@ describe('_updateSyncUI conflict state', () => {
     expect(statusEl().textContent).toBe('');
     expect(statusEl().classList.contains('is-conflict')).toBe(false);
     expect(hintEl().classList.contains('hidden')).toBe(true);
+  });
+
+  // Stage 4 Task 2 (A2-7): the import ask and 「暂不同步」 have their own status line, hint and badge
+  // label; the badge follows the hint's visibility rule (Task 1 review ruling).
+  const badgeEl = () => document.getElementById('sync-alert-badge');
+  it.each([
+    ['a conflict', { kind: 'conflict', isAccountSwitch: false },
+      'sidebar.sync.status.conflict', 'sidebar.sync.conflictHint', 'sidebar.sync.alertBadgeAria'],
+    ['an import ask', { kind: 'import', isAccountSwitch: false },
+      'sidebar.sync.status.importPending', 'sidebar.sync.importHint', 'sidebar.sync.alertBadgeAriaImport'],
+    ['an account switch\'s import ask', { kind: 'import', isAccountSwitch: true },
+      'sidebar.sync.status.importPending', 'sidebar.sync.importHint', 'sidebar.sync.alertBadgeAriaImport'],
+    ['a declined import ask', { kind: 'import', isAccountSwitch: false, declined: true },
+      'sidebar.sync.status.declined', 'sidebar.sync.declinedHint', 'sidebar.sync.alertBadgeAriaDeclined'],
+  ])('%s shows its own status line, hint and badge label', (_n, conflict, status, hint, aria) => {
+    const fb = setup({ conflict });
+
+    fb._updateSyncUI(1700000000000);
+
+    expect(statusEl().textContent).toBe(status);
+    expect(statusEl().classList.contains('is-conflict')).toBe(true);
+    expect(hintEl().classList.contains('hidden')).toBe(false);
+    expect(hintEl().textContent).toBe(hint);
+    expect(hintEl().dataset.i18n).toBe(hint);
+    expect(badgeEl().classList.contains('hidden')).toBe(false);
+    expect(badgeEl().getAttribute('aria-label')).toBe(aria);
+    // A language change re-applies the kind's own label, as the hint's.
+    expect(badgeEl().dataset.i18nAriaLabel).toBe(aria);
+  });
+
+  it('the static badge markup carries its i18n aria key in the page and the app fixture', async () => {
+    const fs = await import('node:fs');
+    const { installAppDomFixture } = await import('./helpers/appDomFixture.js');
+    const html = fs.readFileSync(`${process.cwd()}/newtab.html`, 'utf8');
+    const pageBadge = new DOMParser().parseFromString(html, 'text/html').getElementById('sync-alert-badge');
+    expect(pageBadge.dataset.i18nAriaLabel).toBe('sidebar.sync.alertBadgeAria');
+    installAppDomFixture();
+    expect(badgeEl().dataset.i18nAriaLabel).toBe('sidebar.sync.alertBadgeAria');
+  });
+
+  it('an unverified email hides the badge with the hint', () => {
+    const fb = setup({ verified: false, conflict: { kind: 'import', isAccountSwitch: false, declined: true } });
+
+    fb._updateSyncUI();
+
+    expect(hintEl().classList.contains('hidden')).toBe(true);
+    expect(badgeEl().classList.contains('hidden')).toBe(true);
   });
 });

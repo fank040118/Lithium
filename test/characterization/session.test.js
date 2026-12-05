@@ -286,6 +286,9 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
   // literal entries) over the stored record and the next seq.
   const rawSyncWrite = (patch) => `chrome.storage.local.get('lithium_sync').then(({ lithium_sync: s }) =>
     chrome.storage.local.set({ lithium_sync: { ...s, seq: s.seq + 1, ${patch} } }))`;
+  // Stage 4: the pending is stored (the sync record's pending, plan addendum A1-1); a test sets one
+  // by writing it there, and every page follows it through the sync event (A1-6).
+  const storedPendingWrite = (pending) => rawSyncWrite(`pending: (${pending})(s.pending)`);
 
   // Holds this page's next `nth` _readSyncStorage (counting from now) after (`after`) or before its
   // read; window.__release() lets it go. Classic-script binding, as other tests swap _readSyncView.
@@ -488,7 +491,9 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
     expect(patches(world)).toHaveLength(0);
   });
 
-  it('a first sign-in on a device that never signed in still uploads local data into an empty cloud without asking', async () => {
+  // Stage 4 S3 (replaces 3a's "a first sign-in still uploads without asking", §17 row 68): a device
+  // that never synced asks too, with its own variant; the import uploads after the choice.
+  it('a first sign-in on a device that never signed in asks before importing local data into an empty cloud', async () => {
     const world = S.newWorld({ accounts });
     world.storage.seed(seedStoreRecords(S.docFields(S.LOCAL_ITEMS), { dirty: true }));
     const page = await world.openPage();
@@ -496,9 +501,18 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
     await S.signInThroughForm(world, page, 'b@example.com');
     await world.clock.advance(S.DEBOUNCE_MS * 3);
 
+    expect(conflictOf(page)).toMatchObject({ kind: 'import', isAccountSwitch: false, cloudState: 'not-found' });
+    expect(dialogOpen(page)).toBe(true);
+    expect($(page, 'sync-conflict-text').textContent).toBe(tr(page, 'dialog.syncConflict.importAsk.text'));
+    expect(stored(world).lithium_sync.baseUid).toBeNull();
+    expect(patches(world)).toHaveLength(0);
+
+    await clickSettled(world, page, 'sync-conflict-use-local');
+
     expect(conflictOf(page)).toBeNull();
     expect(importsOf(world)).toHaveLength(1);
     expect(world.cloud.getDoc('uid-b').fields.items).toEqual(S.LOCAL_ITEMS);
+    expect(S.syncBaseUid(stored(world))).toBe('uid-b');
   });
 
   // R4-4 regression (unchanged from f2cf3ba): the keep-local payload check is not part of the store
@@ -596,9 +610,13 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
   it('a re-recorded doc conflict never turns a rendered start blank into choose-cloud', async () => {
     const { world, page } = await switchedPages('dirty');
     const before = stored(world).lithium_data;
-    // The cloud filled and the pending conflict was re-recorded without this dialog re-rendering.
+    // The cloud filled and the stored pending's facts were rewritten under the same id, so this
+    // dialog does not re-render (it re-renders only on another id, A1-6).
     const doc = world.cloud.setDoc('uid-b', S.docFields(S.CLOUD_ITEMS));
-    page.run(`_setConflictPending({ ..._conflictPending, cloudState: 'doc', cloudRaw: ${JSON.stringify(doc.updateTime)}, cloudShortcutCount: 2 })`);
+    await S.runSettled(world, page, storedPendingWrite(`(p) => ({ ...p, info: { ...p.info, cloudState: 'doc',
+      cloudRaw: ${JSON.stringify(doc.updateTime)}, cloudShortcutCount: 2 } })`));
+    await world.clock.advance(200);
+    expect(conflictOf(page)).toMatchObject({ cloudState: 'doc' });
     expect($(page, 'sync-conflict-use-cloud').textContent).toBe(tr(page, 'dialog.syncConflict.switchEmpty.startBlank'));
 
     await clickSettled(world, page, 'sync-conflict-use-cloud');
@@ -616,11 +634,15 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
       ({ world, page } = await switchedPages('dirty'));
     } else {
       // A pristine record never raises the conflict itself (it adopts the empty cloud): the pending
-      // switch-empty conflict is set directly, as one recorded before the record became pristine.
+      // switch-empty conflict is stored directly, as one recorded before the record became pristine.
       ({ world, page } = await signedInOnUidA('pristine'));
-      page.run(`_setConflictPending({ isAccountSwitch: true, localShortcutCount: 0, localFolderCount: 0,
-        cloudShortcutCount: 0, cloudFolderCount: 0, localEditTime: 0, cloudUpdateTime: 0, cloudRaw: null,
-        cloudState: 'not-found', cloudLossy: false, cloudBackupKey: null, trigger: 'test', syncedCidAtConflict: null })`);
+      await S.runSettled(world, page, storedPendingWrite(`() => ({ id: 'p-test', kind: 'import',
+        uid: LithiumStore.readAuth().uid, sessionId: LithiumStore.readAuth().sessionId, initiator: 'test', at: 0,
+        info: { isAccountSwitch: true, localShortcutCount: 0, localFolderCount: 0, cloudShortcutCount: 0,
+          cloudFolderCount: 0, localEditTime: 0, cloudUpdateTime: 0, cloudRaw: null, cloudState: 'not-found',
+          cloudLossy: false, cloudBackupKey: null, trigger: 'test' } })`));
+      await world.clock.advance(200);
+      expect(conflictOf(page)).toMatchObject({ id: 'p-test', isAccountSwitch: true });
     }
     const before = stored(world).lithium_data;
     expect(await S.runSettled(world, page, "fbResolveSyncConflict('blank')")).toEqual({ ok: true });
@@ -648,14 +670,38 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
     expect(conflictOf(page)).toBeNull();
   });
 
-  it('start blank over a pending quarantine is not skipped as quarantined', async () => {
+  // Stage 4 (A2-6 ④, review 2 n1): a sign-in under a quarantine no longer raises the switch dialog
+  // over the quarantine prompt (3a did); the consent pulls at once and asks.
+  it('a switch to an empty cloud under a quarantine asks nothing until the consent, then asks at once', async () => {
     const world = S.newWorld({ accounts });
     world.storage.seed(seedStoreRecords(S.docFields([...S.LOCAL_ITEMS, { id: 'x', type: 'mystery', name: 'Future' }]), { dirty: true, baseUid: 'uid-a' }));
     const page = await world.openPage();
     expect(page.run('LithiumStore.status().quarantined')).toBe(true);
     await S.signInThroughForm(world, page, 'b@example.com');
     await world.clock.advance(S.DEBOUNCE_MS * 3);
+    expect(conflictOf(page)).toBeNull();
+    expect(dialogOpen(page)).toBe(false);
+    expect(stored(world).lithium_sync).toMatchObject({ baseUid: 'uid-a', pending: null });
+    const gets = S.requestsOf(world.cloud, 'GET').length;
+
+    await S.runSettled(world, page, "handleQuarantineChoice('continue')");
+    await world.clock.advance(S.DEBOUNCE_MS * 3);
+
+    expect(S.requestsOf(world.cloud, 'GET').length).toBeGreaterThan(gets);
+    expect(conflictOf(page)).toMatchObject({ kind: 'import', isAccountSwitch: true, cloudState: 'not-found' });
+    expect(dialogOpen(page)).toBe(true);
+    expect(stored(world).lithium_sync.baseUid).toBe('uid-a');
+    expect(patches(world)).toHaveLength(0);
+  });
+
+  it('start blank over a pending quarantine is not skipped as quarantined', async () => {
+    // The switch ask is recorded first; a quarantine appears after it (stage 4 A2-6: under one, the
+    // ask is not raised at all).
+    const { world, page } = await switchedPages('dirty');
     expect(conflictOf(page)).toMatchObject({ isAccountSwitch: true, cloudState: 'not-found' });
+    await S.runSettled(world, page, "chrome.storage.local.set({ lithium_quarantine: { origin: 'local', droppedCount: 1, backupKey: 'lithium_backup_9', consent: null, at: 1 } })");
+    await world.clock.advance(200);
+    expect(page.run('LithiumStore.status().quarantined')).toBe(true);
 
     expect(await S.runSettled(world, page, "fbResolveSyncConflict('blank')")).toEqual({ ok: true });
 
@@ -702,8 +748,8 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
 
     it('a stale keep-local on a page whose record became pristine uploads nothing', async () => {
       const { world, pages: [a, b] } = await switchedPages('dirty', { pages: 2 });
-      // B's store follows A's write; its sync-view handling (the resolved-switch rule) is left out,
-      // so its dialog still offers keep-local with the cid it rendered.
+      // B's store follows A's write; its sync-view handling (following the stored pending, A1-6) is
+      // left out, so its dialog still offers keep-local with the cid it rendered.
       b.run('_afterSyncEvent = async () => {}');
       await clickSettled(world, a, 'sync-conflict-use-cloud');
       expect(b.run('LithiumStore.snapshot().pristine')).toBe(true);
@@ -780,11 +826,13 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
       holdStorageRead(a, 2, { after: true });
       $(a, 'sync-conflict-use-cloud').click();
       await world.clock.advance(200);
-      // Another page names the new account in the sync view (it resolved the switch).
-      // A raw write stands in for a change outside the sync lock (see the test above).
-      await S.runSettled(world, b, rawSyncWrite("baseUid: 'uid-b'"));
+      // Another page resolved the switch: the view names the new account and the stored pending is
+      // cleared in the same write (stage 4, A1-5; before stage 4 A inferred the resolution from the
+      // account alone, a rule retired by S2). A raw write stands in for that resolution
+      // outside the sync lock (see the test above).
+      await S.runSettled(world, b, rawSyncWrite("baseUid: 'uid-b', pending: null"));
       await world.clock.advance(200);
-      expect(conflictOf(a)).toBeNull(); // the resolved-switch rule
+      expect(conflictOf(a)).toBeNull(); // the mirror follows the stored pending
 
       a.run('__release()');
       for (let waited = 0; a.run('_conflictResolving') && waited < 20000; waited += 50) await world.clock.advance(50);

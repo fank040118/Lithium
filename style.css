@@ -382,6 +382,35 @@ body {
     -12px 0 0 var(--color-handle);
 }
 
+/* Temporary pending badge, until its final design: inside the 18px
+   strip the collapsed sidebar leaves visible (anything outside is clipped),
+   above the handle and clear of its grip lines; a solid dot. */
+.sync-alert-badge {
+  position: absolute;
+  top: var(--space-4);
+  right: 0;
+  width: var(--size-sidebar-peek);
+  height: 28px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  z-index: 2;
+}
+
+.sync-alert-badge::before {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 10px;
+  height: 10px;
+  transform: translate(-50%, -50%);
+  border: var(--border-width-thin) solid var(--color-warning-border);
+  border-radius: var(--radius-full);
+  background: var(--color-text-warning);
+}
+
 .left-sidebar-content {
   height: 100%;
   /* Figma v1.1: 24px top/bottom · 20px left · 34px right (extra room for the
@@ -1614,9 +1643,11 @@ body {
 }
 .sync-conflict-actions { gap: var(--space-2); }
 .sync-conflict-actions button { flex: 1; }
-/* Footer row under the buttons. Same account: "Decide later" alone, centred.
-   Account switch: "Decide later" on the left, "Wrong account? Sign out" on the
-   right (Penpot 04 Dialogs). Both links are underlined, disabled or not. */
+/* Footer row under the buttons. Same account: "Decide later" alone, centred;
+   the first sign-in's import ask: "Not now" and "Decide later" centred
+   together. Account switch: "Decide later" on the left, "Wrong account? Sign
+   out" on the right (Penpot 04 Dialogs). The links are underlined, disabled
+   or not. */
 .sync-conflict-footer {
   display: flex;
   flex-wrap: wrap;
@@ -1763,7 +1794,8 @@ body {
 .ctx-size-btn:focus-visible,
 .type-btn:focus-visible,
 .auth-tab:focus-visible,
-.left-sidebar-handle:focus-visible {
+.left-sidebar-handle:focus-visible,
+.sync-alert-badge:focus-visible {
   outline: var(--border-width-thick) solid var(--color-focus-ring);
   outline-offset: -2px;
 }

@@ -341,8 +341,10 @@ describe('§8 rows 6 end to end (stage 3b A3-1)', () => {
     const { routes, log } = recordingRoutes({ get: getDoc(doc) });
     const { storage } = await setupSignedInFirebase(fb, { extraRoutes: routes, gridColumns: 8 });
     await seedDirty(fb, storage, local);
-    // Another page's write D5c does not take (a recorded pending).
-    patchStoredSync(storage, { baseline: { kind: 'known', raw: OTHER_TAB_TS }, pending: { stage4: true } });
+    // Another page's write D5c does not take (a recorded hold). Stage 4: a pending of this session
+    // stops the upload at its dequeue guard (conflict-pending, A1-3: no page uploads while one is
+    // stored), so it no longer reaches D5c and its recovery pull; the hold refuses D5c the same way.
+    patchStoredSync(storage, { baseline: { kind: 'known', raw: OTHER_TAB_TS }, hold: { stage4: true } });
 
     await expect(fb.syncToCloud()).resolves.toEqual({ ok: true, skipped: true, reason: 'up-to-date' });
     expect(log).toEqual(['GET']);

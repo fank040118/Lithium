@@ -6,6 +6,7 @@ import {
   firestoreGetRoute,
   firestorePatchRoute,
   preconditionOf,
+  patchStoredSync,
   SEED_UPDATE_TIME,
   TEST_UID,
   markSynced,
@@ -794,8 +795,10 @@ describe('§7.5 round limits within one hold', () => {
     expect(log).toEqual(['PATCH', 'GET']);
     expect(fb.fbGetSyncConflict()).not.toBeNull();
 
-    // Path 7 from a fresh session state: Unknown baseline, no pending conflict.
+    // Path 7 from a fresh session state: Unknown baseline, no pending conflict (stage 4: the pending
+    // is stored, and a reset only drops this page's mirror, so it is cleared in storage too).
     fb._resetSession();
+    patchStoredSync(storage, { pending: null });
     fb.scheduleSyncToCloud();
     await vi.advanceTimersByTimeAsync(2000);
     await flush();

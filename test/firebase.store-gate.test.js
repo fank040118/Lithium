@@ -82,7 +82,7 @@ async function boot({ localItems = [link('a')], gridColumns = 8, patch, dirty = 
   // A clean record: its syncedCid is its own cid (stage 2 Task 13).
   assignSeed(storage._data, seedStoreRecords({
     items: localItems, engines: [], selected_engine: 'google', clocks: [], grid_columns: gridColumns,
-  }, dirty ? { dirty: true } : { syncedCid: true }));
+  }, dirty ? { dirty: true } : { syncedCid: true }), { keepSignedInBaseline: true });
   globalThis.items = localItems;
   globalThis.mainGridColumns = gridColumns;
   writes = [];
