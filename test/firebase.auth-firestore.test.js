@@ -6,6 +6,7 @@ import { setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute, tokenRou
 import { mountAuthDom } from './helpers/authDomFixture.js';
 import { installGlobalsStore } from './helpers/globalsStore.js';
 import { authRecord, syncRecord } from './helpers/seedStoreRecords.js';
+import { installUiMocks } from './helpers/uiMocks.js';
 
 // Stage 3a Task 2: auth lives in lithium_auth, read through the store (here the globals store
 // double's readAuth / updateAuth). A mock storage holding that record, installed with the double.
@@ -1065,6 +1066,96 @@ describe('fbSignIn', () => {
     expect(globalThis.chrome._data.lithium_auth).toMatchObject({ signedOut: true, sessionId: 's0' });
     // lock-timeout is redone COMMIT_REDO_MAX (2) more times; the others are final.
     expect(store.calls.updateAuth).toHaveLength(status === 'lock-timeout' ? 3 : 1);
+  });
+
+  // The login form: a sign-in the store refused for a lock reason says so on the error line,
+  // not the generic "not saved" (s3a m6); a sign-in that ends following another page's session
+  // closes the overlay it was typed into, unless the followed account still has to verify (m7).
+  describe('the login form after a refused sign-in write', () => {
+    async function openLoginForm(initialAuth) {
+      const fb = loadFirebaseModule();
+      const storage = createMockChromeStorage({ lithium_auth: initialAuth });
+      globalThis.chrome = storage;
+      const store = installGlobalsStore();
+      globalThis.fetch = createRoutedFetch([{
+        match: (url) => url.includes('signInWithPassword'),
+        respond: async () => jsonResponse(200, { idToken: makeJwt({ email_verified: true }), expiresIn: '3600', refreshToken: 'rt-123', localId: 'uid-1' }),
+      }]);
+      const ui = installUiMocks();
+      mountAuthDom();
+      document.getElementById('login-overlay').classList.remove('hidden');
+      document.getElementById('login-email').value = 'user@example.com';
+      document.getElementById('login-password').value = 'pw';
+      await fb._loadAuth();
+      return { fb, store, ui, storage };
+    }
+
+    // This page loaded signed out; another page then signed an account in.
+    async function followOtherPageSignIn({ emailVerified }) {
+      const opened = await openLoginForm(authRecord({ signedOut: true, sessionId: 's0' }));
+      opened.storage._data.lithium_auth = authRecord({ uid: 'uid-c', email: 'c@example.com', emailVerified, sessionId: 'page-c' });
+      return opened;
+    }
+
+    it.each([
+      ['lock-timeout', 'store.toast.busy'],
+      ['lock-lost', 'store.toast.busy'],
+      ['lock-unavailable', 'store.toast.lockUnavailable'],
+      ['write-failed', 'store.toast.writeFailed'],
+    ])('a sign-in whose auth write ends %s says %s on the error line', async (status, key) => {
+      const { fb, store, ui } = await openLoginForm(authRecord({ signedOut: true, sessionId: 's0' }));
+      store.nextAuthResults = [{ status }, { status }, { status }];
+
+      await fb._handleLogin();
+
+      expect(document.getElementById('login-error').textContent).toBe(ui.t(key));
+      expect(fb.fbIsSignedIn()).toBe(false);
+      expect(document.getElementById('login-overlay').classList.contains('hidden')).toBe(false);
+    });
+
+    it('a sign-in that ends following another page\'s sign-in closes the login overlay', async () => {
+      const { fb, storage, ui } = await followOtherPageSignIn({ emailVerified: true });
+
+      await fb._handleLogin();
+
+      expect(fb.fbIsSignedIn()).toBe(true);
+      expect(fb.fbIsEmailVerified()).toBe(true);
+      expect(ui.showToast).toHaveBeenCalledWith('store.toast.sessionChanged', 'error');
+      expect(document.getElementById('login-overlay').classList.contains('hidden')).toBe(true);
+      expect(storage._data.lithium_auth).toMatchObject({ uid: 'uid-c', sessionId: 'page-c' });
+    });
+
+    // Closing the overlay would hide the verification step the followed account must complete.
+    it('a sign-in that ends following another page\'s sign-in of an unverified account shows the verify pane', async () => {
+      const { fb, ui } = await followOtherPageSignIn({ emailVerified: false });
+
+      await fb._handleLogin();
+
+      expect(fb.fbIsSignedIn()).toBe(true);
+      expect(fb.fbIsEmailVerified()).toBe(false);
+      expect(ui.showToast).toHaveBeenCalledWith('store.toast.sessionChanged', 'error');
+      expect(document.getElementById('login-overlay').classList.contains('hidden')).toBe(false);
+      expect(document.getElementById('auth-pane-verify').classList.contains('hidden')).toBe(false);
+      expect(document.getElementById('auth-pane-login').classList.contains('hidden')).toBe(true);
+      expect(document.getElementById('auth-pane-signup').classList.contains('hidden')).toBe(true);
+      // The followed account's address, not the one typed into the form.
+      expect(document.getElementById('verify-email-target').textContent).toBe('c@example.com');
+    });
+
+    it('a sign-in that ends following another page\'s sign-out keeps the login overlay', async () => {
+      const { fb, storage, ui } = await openLoginForm(authRecord({ email: 'c@example.com', sessionId: 'page-c' }));
+      // Another page signs out between this page's load and its sign-in.
+      storage._data.lithium_auth = authRecord({ signedOut: true, sessionId: 'page-d' });
+
+      await fb._handleLogin();
+
+      expect(fb.fbIsSignedIn()).toBe(false);
+      expect(ui.showToast).toHaveBeenCalledWith('store.toast.sessionChanged', 'error');
+      expect(document.getElementById('login-overlay').classList.contains('hidden')).toBe(false);
+      // Still the login form: a signed-out page has no verify step to show.
+      expect(document.getElementById('auth-pane-login').classList.contains('hidden')).toBe(false);
+      expect(document.getElementById('auth-pane-verify').classList.contains('hidden')).toBe(true);
+    });
   });
 
   it('parses email_verified=false from the idToken', async () => {

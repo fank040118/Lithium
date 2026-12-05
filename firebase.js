@@ -171,7 +171,7 @@ async function _refreshStoreAuth() {
 // sessionId) never runs against the new account.
 // Throws 'session-changed' (another page signed in or out meanwhile: its
 // session is followed), 'storage-read-only', or SIGN_IN_NOT_SAVED (lock or
-// write failure); the page then keeps the session it had.
+// write failure, the store's status on `status`); the page then keeps the session it had.
 async function _adoptSignIn(d, email, emailVerified) {
   if (_signOutPending) throw new Error('SIGN_OUT_PENDING');
   const expect = _sessionId;
@@ -208,7 +208,8 @@ async function _adoptSignIn(d, email, emailVerified) {
   }
   await _restoreAuthFromStore();
   if (r.status === 'read-only') throw new Error('storage-read-only');
-  throw new Error('SIGN_IN_NOT_SAVED');
+  // The status stays on the error: the form words a lock refusal differently from a write failure.
+  throw Object.assign(new Error('SIGN_IN_NOT_SAVED'), { status: r.status });
 }
 
 // Memory back to what the store holds after an auth write that did not land
@@ -4736,16 +4737,39 @@ function _applySignOutLocks() {
   if (logoutBtn) logoutBtn.disabled = !!_signOutPending || _signOutBlocked();
 }
 
+// The message key for a sign-in the store refused to write: a lock that stayed busy or was
+// lost is another tab's doing, an absent lock proxy is its own case, anything else a write failure.
+function _signInNotSavedKey(status) {
+  if (status === 'lock-timeout' || status === 'lock-lost') return 'store.toast.busy';
+  if (status === 'lock-unavailable') return 'store.toast.lockUnavailable';
+  return 'store.toast.writeFailed';
+}
+
+// A sign-in that ended following another page's session (the form was typed into a page that
+// has since been signed in elsewhere): a verified account has nothing left to do here, so the
+// overlay closes; an unverified one still has the verify step, which the overlay must keep.
+// Following a sign-out leaves the page signed out and the overlay as it was.
+function _settleLoginOverlayAfterFollow() {
+  if (!fbIsSignedIn()) return;
+  if (fbIsEmailVerified()) {
+    _hideLoginOverlay();
+    return;
+  }
+  _updateVerifyEmailDisplay(fbGetEmail() || document.getElementById('login-email')?.value?.trim());
+  _showAuthMode('verify');
+}
+
 // What a failed sign-in / sign-up tells the user (A2-3): the store's outcomes
 // as toasts, everything else on the form's error line.
 function _showSignInError(e, errEl) {
   const msg = e?.message;
   if (msg === 'session-changed') {
     _toast('store.toast.sessionChanged', 'error');
+    _settleLoginOverlayAfterFollow();
   } else if (msg === 'storage-read-only') {
     _toast('store.toast.readOnlyAction', 'error');
   } else if (msg === 'SIGN_IN_NOT_SAVED') {
-    errEl.textContent = t('store.toast.writeFailed');
+    errEl.textContent = t(_signInNotSavedKey(e.status));
   } else if (msg === 'SIGN_OUT_PENDING') {
     errEl.textContent = t('sidebar.sync.signingOut');
   } else {
