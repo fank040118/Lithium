@@ -2,13 +2,13 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { loadAppModule } from './helpers/loadAppModule.js';
 import { installAppDomFixture } from './helpers/appDomFixture.js';
 
-// Batch 5: canvas/file layer. Covers the wallpaper center-crop pipeline
+// Canvas/file layer. Covers the wallpaper center-crop pipeline
 // (processWallpaper) and the icon crop pipeline (processIconFile). Both
 // chain FileReader → Image → canvas; jsdom's HTMLCanvasElement.prototype
 // .getContext returns null, so we spyOn the prototype to inject a stub 2d
 // context and capture drawImage/toDataURL calls. The mock factories below
-// (FileReader/Image/canvas spies) are reused by Task 2/3 describes added
-// to this same top-level describe.
+// (FileReader/Image/canvas spies) are reused by the later describes in
+// this same top-level describe.
 
 describe('app.js canvas/file layer', () => {
   let app;
@@ -211,7 +211,7 @@ describe('app.js canvas/file layer', () => {
 
   describe('openIconCropper', () => {
     // Shared image stub — openIconCropper only reads naturalWidth/
-    // naturalHeight/src, so a plain object is enough (Global Constraint 7).
+    // naturalHeight/src, so a plain object is enough.
     // imgW=200, imgH=100 → minSize=min(32,200,100)=32; resetCrop:
     // cropSize=max(32,floor(100*0.8))=80, cropX=floor((200-80)/2)=60,
     // cropY=floor((100-80)/2)=10.
@@ -371,7 +371,7 @@ describe('app.js canvas/file layer', () => {
     // intercept applyWallpaper and assert it was called once — that
     // indirectly proves wallpaper was assigned and the pipeline advanced
     // past `await processWallpaper(file)`. Same limitation pattern as the
-    // batch 2 customEngines/selectedEngineId closure tests.
+    // customEngines/selectedEngineId closure tests.
 
     it('① 无 file: early-return before e.target.value reset, value preserved', async () => {
       // Install a stub so we can prove processWallpaper is never reached —
@@ -391,7 +391,7 @@ describe('app.js canvas/file layer', () => {
 
     it('② 成功: processWallpaper → saveWallpaper → applyWallpaper chain runs, value reset', async () => {
       globalThis.processWallpaper = vi.fn().mockResolvedValue('WALLPAPER_DATA');
-      globalThis.saveWallpaper = vi.fn().mockResolvedValue('ok'); // prefs.set's status (stage 2 Task 11b contract)
+      globalThis.saveWallpaper = vi.fn().mockResolvedValue('ok'); // prefs.set's status
       globalThis.applyWallpaper = vi.fn();
 
       const e = { target: { files: [{ name: 'w.jpg' }], value: 'keepme' } };

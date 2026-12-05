@@ -325,7 +325,7 @@ describe('动效 token', () => {
 
 // 原来写 transition: all 的 8 个元素：改成列出属性后，必须仍覆盖各状态规则里真正变化的属性。
 // 时长不变（0.15s → fast，0.2s → base）。focus-visible 的 outline 不列入：同一组控件
-// （.btn-*、.sidebar-action-btn 等）的 transition 都不含 outline，焦点环瞬间出现（见 task-36-report.md）。
+// （.btn-*、.sidebar-action-btn 等）的 transition 都不含 outline，焦点环瞬间出现。
 // tag 是该 class 在 newtab.html / app.js 里实际用的元素；jsdom 的 :disabled 只匹配表单控件，用 div 建会让禁用态判定落空。
 // disableRule：该元素有 :disabled 规则（改 opacity）。.type-btn 没有；.ctx-size-btn 是 div，不可禁用。
 const ALL_REWRITES = [

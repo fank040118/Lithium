@@ -3,8 +3,8 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
-// Stage 2 Task 6: LithiumRecords — record shape, cid / inc / rev rules (n5, D21), the ancestor
-// window (spec 4.6) and the onChanged classification of data events (spec 4.4 通知, D29, R5-I2).
+// LithiumRecords — record shape, cid / inc / rev rules, the ancestor
+// window and the onChanged classification of data events.
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 let R;
@@ -113,7 +113,7 @@ describe('isValidDataRecord (shell check)', () => {
     expect(R.isValidDataRecord(record(over))).toBe(false);
   });
 
-  it('hasValidCid only asks for a string cid (n5)', () => {
+  it('hasValidCid only asks for a string cid', () => {
     expect(R.hasValidCid({ cid: 'x' })).toBe(true);
     expect(R.hasValidCid({ cid: 'x', inc: 3, anc: 'broken' })).toBe(true);
     expect(R.hasValidCid({ cid: 1 })).toBe(false);
@@ -123,7 +123,7 @@ describe('isValidDataRecord (shell check)', () => {
   });
 });
 
-describe('ancestor window (spec 4.6)', () => {
+describe('ancestor window', () => {
   const W = { K: 2, MAX: 8 };
 
   it('keeps everything up to syncedCid plus K', () => {
@@ -191,8 +191,8 @@ describe('nextDataRecord', () => {
     expect(R.isValidDataRecord(rec)).toBe(true);
   });
 
-  // Addendum B 0.9 (R3-6): "start blank" chains on the read record (base, anc, inc kept: no fork
-  // for other pages, D29 / n5) with default fields, pristine, editTs now.
+  // "Start blank" chains on the read record (base, anc, inc kept: no fork
+  // for other pages) with default fields, pristine, editTs now.
   it('reset chains on the read record, pristine, editTs now', () => {
     const prev = record({ pristine: false, editTs: 7 });
     const { record: rec, syntheticCid } = R.nextDataRecord(prev, opts({ kind: 'reset', syncedCid: 'c4' }));
@@ -220,14 +220,14 @@ describe('nextDataRecord', () => {
     expect(R.nextDataRecord(record({ editTs: undefined }), opts({ kind: 'rebuild' })).record.editTs).toBe(0);
   });
 
-  it('rebuild over a valid record keeps base = old cid, inc, rev + 1 and opens a new anc (n5, D5a)', () => {
+  it('rebuild over a valid record keeps base = old cid, inc, rev + 1 and opens a new anc', () => {
     const prev = record();
     const { record: rec } = R.nextDataRecord(prev, opts({ kind: 'rebuild' }));
     expect(rec).toMatchObject({ inc: 'inc-a', rev: 6, base: 'c5', pristine: false });
     expect(rec.anc).toEqual([rec.cid]);
   });
 
-  it('rebuild over a broken shell with a string cid still chains (n5)', () => {
+  it('rebuild over a broken shell with a string cid still chains', () => {
     const prev = { cid: 'cx', inc: 42, rev: 'nope', anc: 'junk' };
     const { record: rec } = R.nextDataRecord(prev, opts({ kind: 'rebuild' }));
     expect(rec.base).toBe('cx');
@@ -251,7 +251,7 @@ describe('nextDataRecord', () => {
     expect(rec.grant).not.toBe(grant);
   });
 
-  describe('migration (F1, spec 8.2)', () => {
+  describe('migration', () => {
     it('without a valid prev takes the legacy rev / editTs overrides and opens a new anc', () => {
       const { record: rec, syntheticCid } = R.nextDataRecord(null, opts({
         kind: 'migration', pristine: false, rev: 13, editTs: 1700000000000,
@@ -270,7 +270,7 @@ describe('nextDataRecord', () => {
       expect(rec.anc).toEqual([rec.cid, syntheticCid]);
     });
 
-    it('over a valid prev follows n5 and refuses a rev override', () => {
+    it('over a valid prev chains on it (same inc, rev + 1) and refuses a rev override', () => {
       const prev = record();
       const { record: rec } = R.nextDataRecord(prev, opts({ kind: 'migration', pristine: true, editTs: 55 }));
       expect(rec).toMatchObject({ inc: 'inc-a', rev: 6, base: 'c5', pristine: true, editTs: 55 });
@@ -295,7 +295,7 @@ describe('nextDataRecord', () => {
   });
 });
 
-describe('classifyDataEvent: same value and fork (spec 4.4 通知 steps 1-2, D29, R5-I2)', () => {
+describe('classifyDataEvent: same value and fork', () => {
   it('old invalid and new inc is not a fork', () => {
     const neu = record({ inc: 'inc-b', rev: 1, cid: 'n1', base: null, anc: ['n1'] });
     expect(classify({ broken: true }, neu).fork).toBe(false);
@@ -353,7 +353,7 @@ describe('classifyDataEvent: same value and fork (spec 4.4 通知 steps 1-2, D29
   });
 });
 
-describe('classifyDataEvent: ordering (spec 4.4 通知 step 3)', () => {
+describe('classifyDataEvent: ordering', () => {
   const cache = { inc: 'inc-a', rev: 5, cid: 'c5' };
   const old = record({ cid: 'o', rev: 5, anc: ['o'] }); // keep the fork check out of the way
   const ev = (over) => record({ base: 'o', ...over });

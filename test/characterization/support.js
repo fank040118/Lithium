@@ -2,11 +2,11 @@ import { createWorld } from '../helpers/world.js';
 import { createCloudDouble } from '../helpers/cloudDouble.js';
 import { authRecord } from '../helpers/seedStoreRecords.js';
 
-// Since stage 2 Task 11 the page loads and writes lithium_data (the startpage_* seeds below are
-// migrated on load and then only read, D20): the synced fields a storage dump holds.
+// The page loads and writes lithium_data (the startpage_* seeds below are
+// migrated on load and then only read): the synced fields a storage dump holds.
 export { storedFields } from '../helpers/seedStoreRecords.js';
 
-// Shared fixtures for the stage-0 characterization tests (spec §10.2): a multi-page world on the real
+// Shared fixtures for the characterization tests: a multi-page world on the real
 // newtab scripts, one cloud double on the world's clock, and a "signed-in device" storage seed.
 
 export const UID = 'test-uid';
@@ -43,7 +43,7 @@ export function baselineKeys(updateTime) {
   return { _fb_cloud_update_time: updateTime, _fb_cloud_sync_ts: ms };
 }
 
-// The baseline account and the baseline of a storage dump (stage 3b: the sync record lithium_sync;
+// The baseline account and the baseline of a storage dump (the sync record lithium_sync;
 // the v1 keys above are only what a v1 device holds before its migration). The baseline in the v1
 // key's form: the Known raw, 'absent', or undefined (Unknown).
 export const syncBaseUid = (dump) => dump.lithium_sync?.baseUid ?? null;
@@ -54,8 +54,8 @@ export function syncBaselineRaw(dump) {
 }
 
 // A signed-in device: the legacy auth keys (what a v1 migration reads for its trust check) and the
-// lithium_auth record the auth migration made from them (stage 3a; the migration keeps the keys,
-// D20, so a migrated device holds both). A store seeded at the current level (seedStoreRecords)
+// lithium_auth record the auth migration made from them (the migration keeps the keys, so a
+// migrated device holds both). A store seeded at the current level (seedStoreRecords)
 // reads only lithium_auth.
 export function authKeys({ uid = UID, refresh = REFRESH } = {}) {
   return {
@@ -115,7 +115,7 @@ export async function signInThroughForm(world, page, email, password = 'pw') {
 }
 
 // Runs `code` on the page and advances the world clock in small steps until the promise it returns
-// settles. Store writes hold the data lock (stage 2 Task 8), and the lock round trip to the
+// settles. Store writes hold the data lock, and the lock round trip to the
 // background runs on the world clock, so awaiting page.run() alone would never settle.
 // Hazard: every step advances the whole world clock, so unrelated timers (e.g. the upload debounce)
 // may fire before the caller's assertions; assert final state, not "nothing else ran yet".

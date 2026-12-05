@@ -22,14 +22,14 @@ describe('manifests', () => {
     expect(m.incognito).toBe('spanning');
   });
 
-  // E13 (probe results, Firefox): the manifest including incognito "spanning" was accepted.
+  // Probe result (Firefox): the manifest including incognito "spanning" was accepted.
   it('firefox manifest loads lock-params.js before background.js', () => {
     const m = load('manifest.firefox.json');
     expect(m.background).toEqual({ scripts: ['lock-params.js', 'background.js'] });
     expect(m.incognito).toBe('spanning');
   });
 
-  // Ruling R-FIN2: storage.session (the lock broker's lease) exists from Chrome 102 and Firefox 115;
+  // storage.session (the lock broker's lease) exists from Chrome 102 and Firefox 115;
   // below that every page would stay read-only (lock-unavailable), so those versions do not install.
   it('both manifests declare the minimum browser versions with storage.session', () => {
     const chrome = load('manifest.json');

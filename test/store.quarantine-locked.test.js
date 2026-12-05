@@ -4,9 +4,8 @@ import { loadStoreModule, unloadStoreModule } from './helpers/loadStoreModule.js
 import { bootV2, NOW, link, defaults, record, sha256Hex, atLevel } from './helpers/storeV2.js';
 import { granted } from './helpers/syncLockWrites.js';
 
-// Stage 2 Task 8: the quarantine API under the data lock (addendum A "隔离 API 进入数据锁", B §2–3;
-// spec §17 rows 29–31; user ruling 2026-12-03 on one "continue"; review I3, I4, I5; third round I2, m8;
-// Task 7 hand-off: a shell record with lithium_data missing has backupKey null and must resolve).
+// The quarantine API under the data lock (resolve and consent run against the locked re-read); a
+// shell record with lithium_data missing has backupKey null and must resolve.
 
 let h;
 
@@ -101,10 +100,10 @@ describe("resolve('continue') against the locked re-read", () => {
     expect(await store.quarantine.resolve('continue', { prompted: store.quarantine.get() })).toBe('ok');
     expect(h.cs._data.lithium_quarantine).toMatchObject({ cloudBackupKeys: ['lithium_backup_7'], consent: { at: NOW } });
     expect(store.status().quarantined).toBe(false);
-    expect(h.eventNames()).toEqual(['quarantine:self']); // the consenting page's own event (R-T13e)
+    expect(h.eventNames()).toEqual(['quarantine:self']); // the consenting page's own event
   });
 
-  // Ruling R-FIN6 (13a m2): an unlocked refresh that adopts the consent record while the consent
+  // An unlocked refresh that adopts the consent record while the consent
   // write is still settling must not swallow the consenting page's own event.
   it('resolve continue still emits the self event when a refresh adopted the consent first', async () => {
     const store = await loaded(withPending());
@@ -165,7 +164,7 @@ describe("resolve('continue') against the locked re-read", () => {
     expect(h.events).toEqual([]);
   });
 
-  // Task 11c review: a non-ok consent write keeps its own status, and the in-lock re-read's
+  // A non-ok consent write keeps its own status, and the in-lock re-read's
   // quarantine adoption event still goes out after the release.
   describe('a consent write that is not ok', () => {
     // Another page changed the record after this load (no storage event), so the locked re-read
@@ -200,7 +199,7 @@ describe("resolve('continue') against the locked re-read", () => {
     });
   });
 
-  it('resolve with a broken lithium_data shell still resolves (no record check, review I5)', async () => {
+  it('resolve with a broken lithium_data shell still resolves (no record check)', async () => {
     const store = await loaded(withPending());
     h.cs._data.lithium_data = { schema: 1, cid: 42 }; // another page broke it after this load
     expect(await store.quarantine.resolve('continue', { prompted: store.quarantine.get() })).toBe('ok');
@@ -235,7 +234,7 @@ describe("resolve('continue') against the locked re-read", () => {
   });
 });
 
-describe('a write whose grant is lost after the issue (Task 8 review Minor 2)', () => {
+describe('a write whose grant is lost after the issue', () => {
   // The grant is lost while the set is in flight; `after` runs once it landed (another page).
   const loseGrant = (after) => ({
     failures: {
@@ -267,7 +266,7 @@ describe('a write whose grant is lost after the issue (Task 8 review Minor 2)', 
   });
 });
 
-describe('records without a backup (spec §17 row 29; Task 7 hand-off)', () => {
+describe('records without a backup', () => {
   it('non-object quarantine record can be resolved with continue', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(NOW);
     const store = await loaded({ lithium_data: record(), lithium_quarantine: 'garbage' });
@@ -288,7 +287,7 @@ describe('records without a backup (spec §17 row 29; Task 7 hand-off)', () => {
   });
 });
 
-describe('consent rawHash is the sha-256 of the stored backup for each backup shape (spec §17 row 30)', () => {
+describe('consent rawHash is the sha-256 of the stored backup for each backup shape', () => {
   async function expectHashOfBackup(store) {
     const { backupKey } = store.quarantine.get();
     expect(await store.quarantine.resolve('continue')).toBe('ok');

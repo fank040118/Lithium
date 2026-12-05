@@ -7,8 +7,8 @@ import { installAppDomFixture } from './helpers/appDomFixture.js';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { seedStoreRecords } from './helpers/seedStoreRecords.js';
 
-// Stage 2 Task 11: the write entries commit through the store and the page follows the store's
-// data event (D9). bootApp() seeds a lithium_data record, loads, and subscribes the page like init().
+// The write entries commit through the store and the page follows the store's
+// data event (an event is only a hint: the page re-reads the stored value and never writes back). bootApp() seeds a lithium_data record, loads, and subscribes the page like init().
 async function bootApp(fields = {}) {
   const cs = createMockChromeStorage(seedStoreRecords(fields));
   globalThis.chrome = { storage: { local: cs.storage.local } };
@@ -18,25 +18,25 @@ async function bootApp(fields = {}) {
   return { cs, app: loaded, stored: () => cs._data.lithium_data.fields };
 }
 
-// Batch 3, Task 2: engine dropdown + wallpaper apply + toast/signin notice —
-// 9 functions layered on top of Task 1's fixture/setup. Functions that write
+// Engine dropdown + wallpaper apply + toast/signin notice —
+// 9 functions layered on top of the render/dom-light fixture/setup below. Functions that write
 // through chrome.storage (selectEngine/deleteEngine/addEngine/
 // removeWallpaperAction) need createMockChromeStorage attached to
 // globalThis.chrome BEFORE loadAppModule() re-evaluates app.js, per the
 // pattern in test/app.storage-state.test.js. app.js writes through LithiumStore
-// (stage 1 Task 4), which only accepts writes after `await app.loadAll()`; the
+//, which only accepts writes after `await app.loadAll()`; the
 // store reads chrome.storage lazily, but the mock must be attached before
 // loadAppModule() so the page-level modules see it. Functions that touch requestAnimationFrame
 // (showToast/showSigninNotice) need a synchronous RAF stub since jsdom does
 // not implement it, plus fake timers to assert the setTimeout-driven
 // hide/dismiss behavior.
 
-// Batch 3, Task 1: render/dom-light layer — 12 leaf/light-DOM functions that
+// Render/dom-light layer — 12 leaf/light-DOM functions that
 // read or write a handful of fixed elements in the real newtab.html markup
 // (see test/helpers/appDomFixture.js) without orchestrating other untested
 // app.js functions. Each test gets a fresh closure via loadAppModule() and a
 // freshly-installed DOM fixture, matching the isolation pattern used by the
-// batch-1/batch-2 app.js test files.
+// other app.js test files.
 describe('app.js render/dom-light layer', () => {
   let app;
 
@@ -132,7 +132,7 @@ describe('app.js render/dom-light layer', () => {
     // KNOWN LIMITATION: wallpaperBlur/wallpaperDim are closure-private `let`
     // bindings with no public setter reachable from this test file, so only
     // the default-0 branch is exercisable here. The non-zero blur()/rgba()
-    // string-formatting branches are not covered by this task.
+    // string-formatting branches are not covered here.
     it('writes the default (0/0) blur/dim state to all six target elements', () => {
       app.applyWallpaperEffects();
 
@@ -179,7 +179,7 @@ describe('app.js render/dom-light layer', () => {
       expect(clearBtn.getAttribute('aria-disabled')).toBe('true');
     });
 
-    // NOTE: the task brief modeled wallpaper storage as `{ startpage_wallpaper:
+    // NOTE: an earlier draft modeled wallpaper storage as `{ startpage_wallpaper:
     // { data: 'abc' } }`, but loadPrefs() assigns the stored string (prefs.get()
     // ignores anything else) and updateSidebarWallpaperPreview() feeds `wallpaper` straight
     // into escapeCssUrl(), i.e. it is a plain string (a data: URL in
@@ -190,7 +190,7 @@ describe('app.js render/dom-light layer', () => {
       globalThis.chrome = { storage: { local: cs.storage.local } };
       const localApp = loadAppModule(); // fresh closure (and fresh store) bound to this chrome mock
       await localApp.loadAll();
-      await localApp.loadPrefs(); // the wallpaper is a preference, loaded apart from the data (P-L3)
+      await localApp.loadPrefs(); // the wallpaper is a preference, loaded apart from the data
 
       localApp.updateSidebarWallpaperPreview();
 
@@ -552,9 +552,9 @@ describe('app.js render/dom-light layer', () => {
       expect(document.getElementById('sidebar-wallpaper-preview').dataset.empty).toBe('true');
     });
 
-    // NOTE: like the Task 1 updateSidebarWallpaperPreview test, `wallpaper` is
+    // NOTE: like the updateSidebarWallpaperPreview test above, `wallpaper` is
     // a plain string (a data/https URL) once loadAll() resolves it, not a
-    // `{ data: ... }` object as an earlier draft of this task modeled it.
+    // `{ data: ... }` object.
     it('sets the background image and hides the blobs when wallpaper resolves to a non-empty string', async () => {
       const wallpaperValue = 'https://x/y.png';
       const cs = createMockChromeStorage({ startpage_wallpaper: wallpaperValue });
@@ -695,9 +695,9 @@ describe('app.js render/dom-light layer', () => {
     });
   });
 
-  // Batch 3, Task 3: clock settings + edit modal type toggle — 9 functions.
+  // Clock settings + edit modal type toggle — 9 functions.
   // updateClock/saveClockSettings read and commit through the store (over
-  // chrome.storage), so per Global Constraint 8 those describes attach
+  // chrome.storage), so those describes attach
   // createMockChromeStorage to globalThis.chrome BEFORE loadAppModule()
   // re-evaluates app.js, then re-load a local `app` inside their own
   // beforeEach/tests (mirroring the selectEngine/addEngine pattern above).
@@ -706,7 +706,7 @@ describe('app.js render/dom-light layer', () => {
   // immediately after calling the sync app.* function under test, without
   // awaiting anything extra (same as the deleteEngine/selectEngine tests).
   describe('updateClock', () => {
-    // Q14 (overview P10): an empty `clocks` list shows the default clock at display time; `clocks` itself stays empty.
+    // An empty `clocks` list shows the default clock at display time; `clocks` itself stays empty.
     it('shows the default clock (data-count="1") when clocks is the empty list (no loadAll called)', () => {
       const wrap = document.getElementById('clocks-wrap');
 
@@ -826,7 +826,7 @@ describe('app.js render/dom-light layer', () => {
       const limitMsg = list.querySelector('.clock-limit-msg');
       expect(limitMsg).not.toBeNull();
       // t() is mocked to return the key verbatim; the {max:2} interpolation
-      // argument is ignored by the mock (Global Constraint 5).
+      // argument is ignored by the mock.
       expect(limitMsg.textContent).toBe('dialog.clockSettings.atLimit');
 
       delete globalThis.chrome;
@@ -834,7 +834,7 @@ describe('app.js render/dom-light layer', () => {
   });
 
   describe('showClockSettings', () => {
-    // Q14 (overview P10): over an empty clock list the panel starts from the displayed default clock.
+    // Over an empty clock list the panel starts from the displayed default clock.
     it('sets tempClocks to a deep clone of the displayed default clock (clocks=[]) and removes #clock-overlay hidden', () => {
       const overlay = document.getElementById('clock-overlay');
       const list = document.getElementById('clock-list');
@@ -856,7 +856,7 @@ describe('app.js render/dom-light layer', () => {
 
       // renderClockSettings' real <select> (grouped optgroups) is complex to
       // reproduce; a hand-built <select class="clock-tz-select"> is enough
-      // since saveClockSettings only queries that selector (Global Constraint 7).
+      // since saveClockSettings only queries that selector.
       const list = document.getElementById('clock-list');
       list.innerHTML = '<select class="clock-tz-select"><option value="Asia/Tokyo" data-key="tokyo" selected></option></select>';
 
@@ -1000,12 +1000,12 @@ describe('app.js render/dom-light layer', () => {
     });
   });
 
-  // Batch 3, Task 4: icon/grid render family — 7 functions with a real
+  // Icon/grid render family — 7 functions with a real
   // dependency chain (renderFolderNormalSlot/renderFolderMiniSlot are leaves
   // called by renderIcon; renderIcon is called by createGridItemHTML; that is
   // called by renderGrid; renderGrid is called ×2 by render(); render() is
   // called by closeFolderWithAnimation()). Tests below call the real
-  // downstream function wherever the brief calls for it, and only stub
+  // downstream function wherever possible, and only stub
   // window.iconCache to steer the icon/cached/favicon/letter branches.
   describe('renderFolderNormalSlot', () => {
     it('renders an empty slot for a null child', () => {
@@ -1243,12 +1243,12 @@ describe('app.js render/dom-light layer', () => {
   });
 
   describe('render', () => {
-    // Known limitation (batch-3 plan Global Constraint 10 / task-4 brief):
+    // Known limitation:
     // currentFolderId only becomes non-null inside setupEventListeners' grid
-    // click handler, which is out of scope for this task (batch 6). So only
+    // click handler, which is not exercised here. So only
     // the currentFolderId===null path (folder overlay staying/becoming
     // hidden) is reachable here; the folder-open branch (app.js render(),
-    // ~lines 1337-1366) is left for the setupEventListeners task to cover
+    // ~lines 1337-1366) is left to the setupEventListeners tests to cover
     // via a real click.
     it('renders #grid-container via a real renderGrid call (default empty items -> add-card only) and keeps #folder-overlay hidden', () => {
       app.render();
@@ -1289,7 +1289,7 @@ describe('app.js render/dom-light layer', () => {
   });
 
   describe('closeFolderWithAnimation', () => {
-    // Known limitation: currentFolderId is always null in this batch (see
+    // Known limitation: currentFolderId is always null in these tests (see
     // the `render` describe above), so both branches below are selected
     // purely by #folder-overlay's hidden state — which matches the actual
     // early-exit condition `!modal || overlay.classList.contains('hidden')`
@@ -1360,10 +1360,10 @@ describe('app.js render/dom-light layer', () => {
     });
   });
 
-  // Batch 3, Task 5 (final task of this batch): delete confirm + form save +
+  // Delete confirm + form save +
   // context menu — 4 functions. confirmDelete/handleSaveItem write through
   // chrome.storage (per-id commits; the grid is re-rendered by the store's data
-  // event, so those tests subscribe handleStoreEvent like init()). Per Global Constraint 7 those
+  // event, so those tests subscribe handleStoreEvent like init()). Those
   // describes attach createMockChromeStorage to globalThis.chrome BEFORE
   // loadAppModule() re-evaluates app.js. showContextMenu/handleContextAction
   // need a synchronous requestAnimationFrame stub (showContextMenu's
@@ -1371,13 +1371,13 @@ describe('app.js render/dom-light layer', () => {
   // handleContextAction's `size-` branch needs the classic-script
   // globalThis interception trick to stub out captureGridPositions/
   // animateGridFlip (both are "heavy DOM/drag" functions covered by the
-  // batch-4 task, out of scope here).
+  // drag/DOM tests, out of scope here).
   //
   // Known limitation (same as the `render`/`closeFolderWithAnimation`
-  // describes above): currentFolderId is always null in this batch, so:
+  // describes above): currentFolderId is always null in these tests, so:
   //  - showContextMenu's size-grid branch (`if (!currentFolderId)`) and the
   //    blank-area "add" button are always shown/enabled; the currentFolderId
-  //    non-null variants are left for the setupEventListeners task (batch 6).
+  //    non-null variants are left to the setupEventListeners tests.
   //  - handleContextAction's `size-` branch early-return is only exercised
   //    via its "no item" and "invalid size string" sub-conditions, since
   //    `currentFolderId || ...` can never be the reason for the early return
@@ -1736,8 +1736,8 @@ describe('app.js render/dom-light layer', () => {
       });
       globalThis.chrome = { storage: { local: cs.storage.local } };
       const localApp = loadAppModule();
-      // B-group functions belong to the drag/DOM-heavy batch (batch 4, not
-      // this task); intercept them per Global Constraint so this test does
+      // B-group functions belong to the drag/DOM-heavy tests (not
+      // this file); they are intercepted so this test does
       // not depend on their real (untested-here) behavior.
       globalThis.captureGridPositions = vi.fn().mockReturnValue([]);
       globalThis.animateGridFlip = vi.fn();
@@ -1839,7 +1839,7 @@ describe('app.js render/dom-light layer', () => {
       expect(document.getElementById('delete-overlay').classList.contains('hidden')).toBe(false);
     });
 
-    it('opens the "add" edit modal for a blank-area add action (currentFolderId is always null here — Known Limitation: add is never blocked in this batch)', () => {
+    it('opens the "add" edit modal for a blank-area add action (currentFolderId is always null here — Known Limitation: add is never blocked in these tests)', () => {
       app.handleContextAction('add');
 
       expect(document.getElementById('edit-overlay').classList.contains('hidden')).toBe(false);
@@ -1857,7 +1857,7 @@ describe('app.js render/dom-light layer', () => {
       await localApp.loadAll();
 
       localApp.handleContextAction('remove-wallpaper');
-      // The removal goes through the store's data lock (stage 2 Task 8): a grant takes a macrotask.
+      // The removal goes through the store's data lock: a grant takes a macrotask.
       await vi.waitFor(() => expect(cs._data.startpage_wallpaper).toBeUndefined());
     });
 

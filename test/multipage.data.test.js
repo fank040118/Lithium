@@ -4,13 +4,14 @@ import { seedStoreRecords, authRecord } from './helpers/seedStoreRecords.js';
 import { STORE_SCRIPTS } from './helpers/loadStoreModule.js';
 import * as S from './characterization/support.js';
 
-// Stage 2 Task 15: two- and three-page scenarios against the real lock broker (stage-0 world, real
-// newtab scripts unless noted): K1 / K2 (spec §10.3 "双页场景", §4.7), P-M3, A3 (R4-I2), R4-I5,
-// degradation (§4.4 降级: broker gone, lock busy) and R-LOCK8 (§11).
-// Not repeated here (already covered elsewhere): K1 for the non-item entries (engines, clocks, grid,
+// Two- and three-page scenarios against the real lock broker (shared test world, real
+// newtab scripts unless noted): lost updates and chain continuity across two pages, one write
+// set for data plus version information, a late landing after the lease ran out, a sync task and a
+// commit holding different locks at once, degradation (broker gone, lock busy) and a set that never settles.
+// Not repeated here (already covered elsewhere): lost updates for the non-item entries (engines, clocks, grid,
 // wallpaper effects) in test/app.commit-entries.test.js "non-item write entries keep another page's
 // concurrent change"; the fork classification on one page in test/store.events.test.js "fork
-// detection (D29)"; the broker's own data + sync concurrency on bare ports in
+// detection"; the broker's own data + sync concurrency on bare ports in
 // test/background.broker.test.js; the lock client's degradation units in
 // test/store.lock-client.test.js.
 
@@ -72,10 +73,10 @@ async function newtabPages({ storageMode = 'chrome', incognito = [false, false] 
 
 describe.each([
   ['Chrome', 'chrome', [false, false]],
-  // D27, R3-I6: a Firefox private page shares the broker and storage.local with a normal page.
+  // A Firefox private page shares the broker and storage.local with a normal page.
   ['Firefox, the second page private', 'firefox', [false, true]],
-])('K1: concurrent edits on two pages (%s; spec §4.7)', (_label, storageMode, incognito) => {
-  // Each page hears the other's write only after it has committed its own (T4: event delivery is not
+])('concurrent edits on two pages (%s)', (_label, storageMode, incognito) => {
+  // Each page hears the other's write only after it has committed its own (event delivery is not
   // ordered with the lock), so the second committer's cached snapshot is stale: only the locked read
   // keeps the first edit.
   const slowEvents = (world, pages) => { for (const page of pages) world.storage.delayEvents(page.id, 1000); };
@@ -120,8 +121,8 @@ describe.each([
   });
 });
 
-describe('K2 and P-M3: sequential edits on two pages', () => {
-  it('K2: A then B: rev and base are continuous, no fork', async () => {
+describe('sequential edits on two pages', () => {
+  it('A then B: rev and base are continuous, no fork', async () => {
     const { world, pages: [a, b] } = await newtabPages();
     const seed = stored(world);
 
@@ -139,7 +140,7 @@ describe('K2 and P-M3: sequential edits on two pages', () => {
     for (const page of [a, b]) expect(json(page, '__forks')).toEqual([]);
   });
 
-  it('P-M3: the data and its version information go in one set', async () => {
+  it('the data and its version information go in one set', async () => {
     const { world, pages: [a] } = await newtabPages();
     const before = world.storage.writes.length;
 
@@ -181,7 +182,7 @@ async function issueCommit(world, page, code) {
   throw new Error(`issueCommit: ${page.id} issued no lithium_data set`);
 }
 
-describe('A3: a write landing later than Q after the lease ran out (spec §10.3, R4-I2, D29)', () => {
+describe('a write landing later than Q after the lease ran out', () => {
   it('the third page gets a fork, the overwritten page is told, and the next upload compares first', async () => {
     const { world, pages: [a, b, c] } = await signedInPages(3);
     const { L_MS, Q_MS } = params(a);
@@ -202,16 +203,16 @@ describe('A3: a write landing later than Q after the lease ran out (spec §10.3,
     const forkOnC = json(c, '__forks');
     expect(forkOnC).toEqual([expect.objectContaining({ overwrittenCid: rb.cid, mine: false })]);
     expect(json(b, '__forks')).toEqual([expect.objectContaining({ overwrittenCid: rb.cid, mine: true })]);
-    // The overwritten page tells its user (D29, R5-n4); the third page says nothing.
+    // The overwritten page tells its user; the third page says nothing.
     const forkedText = b.run("t('store.toast.forked')");
     expect(json(b, '__toasts')).toContainEqual([forkedText, 'error']);
     expect(json(c, '__toasts').some(([m]) => m === forkedText)).toBe(false);
 
     // B's upload (scheduled by its own commit) runs after the fork: it is compared with the cloud
-    // (GET) instead of PATCHed, and the differing content goes to the user as a conflict (D7, D29).
-    // Stage 3b A4-3: C schedules an upload of the dirty record too. Stage 4 (A1, S6): the first
+    // (GET) instead of PATCHed, and the differing content goes to the user as a conflict.
+    // C schedules an upload of the dirty record too. The first
     // compare records the pending in the sync record and the other page's upload then stops at its
-    // dequeue guard (conflict-pending), so one GET in all (3b: one per page) and one shared pending.
+    // dequeue guard (conflict-pending), so one GET in all (not one per page) and one shared pending.
     // Nothing is PATCHed.
     const cloudBefore = world.cloud.getDoc(S.UID);
     await world.clock.advance(S.DEBOUNCE_MS * 3);
@@ -229,8 +230,8 @@ describe('A3: a write landing later than Q after the lease ran out (spec §10.3,
 });
 
 // A store page whose own lock client is captured (as __lockClient) before the store creates it, so a
-// test can hold locks the way a sync task or a busy page does (stage 2 production code takes no sync
-// lock yet). __portIn lists the type (and deny reason) of every message the client's port receives.
+// test can hold locks the way a sync task or a busy page does (a store-only page takes no sync
+// lock itself). __portIn lists the type (and deny reason) of every message the client's port receives.
 async function storePage(world) {
   const page = await world.openPage({
     scripts: [...STORE_SCRIPTS],
@@ -254,7 +255,7 @@ async function storePage(world) {
   return page;
 }
 
-describe('R4-I5: one page\'s commit and its sync task (different holderIds) run concurrently', () => {
+describe('one page\'s commit and its sync task (different holderIds) run concurrently', () => {
   it('the sync chain\'s data request and a fresh commit are both granted, never denied', async () => {
     const world = createWorld({ seed: 'r4-i5' });
     worlds.push(world);
@@ -284,7 +285,7 @@ describe('R4-I5: one page\'s commit and its sync task (different holderIds) run 
   });
 });
 
-describe('degradation: the broker cannot start (spec §4.4 降级)', () => {
+describe('degradation: the broker cannot start', () => {
   it('loaded pages: edits return lock-unavailable with zero writes, and save again once it is back', async () => {
     const { world, pages: [a, b] } = await newtabPages();
     world.blockBackgroundStart();
@@ -337,7 +338,7 @@ describe('degradation: the broker cannot start (spec §4.4 降级)', () => {
   });
 });
 
-describe('degradation: the broker is alive but the lock stays taken (spec §4.4 降级, R4-I6)', () => {
+describe('degradation: the broker is alive but the lock stays taken', () => {
   it('the waiting page gets lock-timeout and is not read-only; it saves once the lock is free', async () => {
     const world = createWorld({ seed: 'busy-lock' });
     worlds.push(world);
@@ -363,7 +364,7 @@ describe('degradation: the broker is alive but the lock stays taken (spec §4.4 
   });
 });
 
-describe('R-LOCK8: a set that never settles (spec §11)', () => {
+describe('a set that never settles', () => {
   it('a frozen holder whose set hangs never releases; the next page writes after L + Q, the late landing is a fork', async () => {
     const { world, pages: [a, b] } = await newtabPages();
     const { L_MS, Q_MS } = params(a);
@@ -384,7 +385,7 @@ describe('R-LOCK8: a set that never settles (spec §11)', () => {
   });
 
   // A LIVE holder keeps heartbeating, so its lease would never run out at the broker: once its set
-  // has been in flight for L - delta the lock client stops renewing that grant (ruling R-T15a), the
+  // has been in flight for L - delta the lock client stops renewing that grant, the
   // broker expires it L after the last heartbeat that listed it (sent before L - delta) and hands
   // the lock on Q later.
   it('a live holder whose set hangs stops renewing; the next page writes after L + Q, the late landing is a fork', async () => {
@@ -415,9 +416,9 @@ describe('R-LOCK8: a set that never settles (spec §11)', () => {
   });
 });
 
-// Addendum B 0.9 (R3-6): "start blank" writes a 'reset' record that chains on the cid it read (base,
+// "start blank" writes a 'reset' record that chains on the cid it read (base,
 // anc, inc kept), so the other page adopts it as an ordinary successor: no fork on either page.
-describe('resetToDefaults across pages (addendum B 0.9)', () => {
+describe('resetToDefaults across pages', () => {
   it('the reset record chains on the previous cid and other pages see no fork', async () => {
     const { world, pages: [a, b] } = await newtabPages();
     world.storage.seed({ lithium_auth: authRecord({ uid: 'new-uid' }) });

@@ -16,8 +16,8 @@ beforeAll(() => {
   validate = globalThis.validateLockParams;
 });
 
-describe('lock params (spec 4.4 rule 8)', () => {
-  it('current params satisfy every rule-8 constraint', () => {
+describe('lock params', () => {
+  it('current params satisfy every constraint', () => {
     expect(validate(P)).toEqual([]);
     expect(P.H_MS).toBeLessThanOrEqual((P.L_MS - P.DELTA_MS) / 3);
     expect(P.H_MS).toBeLessThan(30000);
@@ -50,7 +50,7 @@ describe('lock params (spec 4.4 rule 8)', () => {
     expect(validate({ ...P, WAIT_TIMEOUT_MS: sum + 1 })).toEqual([]);
   });
 
-  // Ruling R-FIN3 (final review lock m6): the H rule is NaN-safe like the other rules.
+  // The H rule is NaN-safe like the other rules.
   it('validateLockParams reports the H rule for a missing or non-numeric H, L or delta', () => {
     const hRule = (p) => validate(p).some((s) => /must be <= \(L_MS - DELTA_MS\) \/ 3/.test(s));
     expect(hRule(P)).toBe(false);

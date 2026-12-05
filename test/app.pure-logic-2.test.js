@@ -1,12 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { loadAppModule } from './helpers/loadAppModule.js';
 
-// Task 3 of app.js pure-logic test batch 1: URL / timezone / weather / favicon
+// app.js pure-logic tests: URL / timezone / weather / favicon
 // helpers (12 functions). Each test gets a fresh closure via loadAppModule()
 // in beforeEach; the loader strips the trailing `init();` so no startup chain
 // runs. Closure-private state (e.g. `_faviconApiSupported`) resets per load,
 // which `hasFaviconApi`'s cache test relies on.
-describe('app.js pure-logic helpers (batch 1, task 3)', () => {
+describe('app.js pure-logic helpers (URL / timezone / weather / favicon)', () => {
   let app;
   let mathRandomSpy;
 
@@ -44,12 +44,11 @@ describe('app.js pure-logic helpers (batch 1, task 3)', () => {
       expect(app.isValidUrl('')).toBe(false);
     });
 
-    // NOTE: the brief asserted `isValidUrl('http://') === true`, claiming
-    // WHATWG URL accepts a bare `http://`. In practice both Node's and jsdom's
+    // NOTE: one might expect `isValidUrl('http://') === true`, as if WHATWG URL
+    // accepted a bare `http://`. In practice both Node's and jsdom's
     // URL constructor throw on `http://` (empty host on a special scheme is a
-    // parse failure), so the implementation's try/catch returns false. The
-    // brief itself says "按实现真实行为断言" — assert real behavior — so we
-    // assert false here and flag the discrepancy in the task report.
+    // parse failure), so the implementation's try/catch returns false.
+    // The test asserts that real behavior.
     it('returns false for "http://" (URL constructor throws on empty host)', () => {
       expect(app.isValidUrl('http://')).toBe(false);
     });
@@ -79,7 +78,7 @@ describe('app.js pure-logic helpers (batch 1, task 3)', () => {
       expect(app.parseUtcOffsetMinutes('-10:00')).toBe(-600);
       expect(app.parseUtcOffsetMinutes('+0')).toBe(0);
       // sign=-1 * 0 yields -0; Object.is(-0, 0) is false, so assert -0 verbatim
-      // (numerically -0 === 0, matching the brief's "-0 → 0" intent).
+      // (numerically -0 === 0).
       expect(app.parseUtcOffsetMinutes('-0')).toBe(-0);
     });
 

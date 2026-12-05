@@ -7,16 +7,15 @@ import * as S from './characterization/support.js';
 // World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
 vi.setConfig({ testTimeout: 30000 });
 
-// D1 writer funnel (overview Global Constraints #5, review I8): after the store refactor only the
+// Writer funnel: after the store refactor only the
 // store (and the two cache modules) may write chrome.storage.local. The guard has two halves:
-//  - runtime: replay the lifecycle in the stage-0 multi-page world and check, from the call stack the
+//  - runtime: replay the lifecycle in the shared multi-page test world and check, from the call stack the
 //    shared storage double records for every write, which repo file wrote;
 //  - static (auxiliary): any reference to storage.local / _fbStore / extensionStorageArea outside the
 //    allow-list is a bug, which also catches aliased writes such as `const s = _fbStore(); s.set(...)`.
 //
-// The allow-list shrinks by stage: stage 2 Task 14 left only auth-key writes in firebase.js, 3a
-// Task 2 removed firebase.js (its auth goes through LithiumStore.updateAuth; addendum A0-3), 3b
-// ends with the store module and the two caches.
+// The allow-list is the store module and the two caches: firebase.js writes nothing itself (its
+// auth goes through LithiumStore.updateAuth).
 const ALLOWED = ['store.js', 'iconCache.js', 'weather.js'];
 const SYNC_KEY_LITERAL = /['"`](_fb_cloud_update_time|_fb_cloud_sync_ts|_fb_sync_baseline_uid|lithium_sync_transit|lithium_sync|_fb_edit_rev|_fb_synced_rev|_fb_local_edit_ts)['"`]/;
 
@@ -41,7 +40,7 @@ describe('static helper', () => {
   });
 });
 
-describe('storage.local writers (D1)', () => {
+describe('storage.local writers', () => {
   afterEach(() => S.assertWorldsClean());
 
   it('static: references only appear in allow-listed files', () => {
@@ -93,10 +92,10 @@ describe('storage.local writers (D1)', () => {
     }
 
     // Guard sanity: the scenario really exercised the auth writes (sign-in, sign-out), now the
-    // store's. Stage 3a Task 2 (A0-3): firebase.js writes nothing.
+    // store's. firebase.js writes nothing.
     expect(storeKeys).toContain('lithium_auth');
-    // Stage 3b A0-4: at level 3 the sync view lives in lithium_sync; the stage-2 transit key and the
-    // v1 baseline keys are frozen (read by a migration only, never written; §8.2).
+    // At level 3 the sync view lives in lithium_sync; the transit key and the
+    // v1 baseline keys are frozen (read by a migration only, never written).
     expect(storeKeys).toContain('lithium_sync');
     for (const frozen of ['lithium_sync_transit', '_fb_cloud_update_time', '_fb_cloud_sync_ts', '_fb_sync_baseline_uid']) {
       expect(storeKeys).not.toContain(frozen);
@@ -107,7 +106,7 @@ describe('storage.local writers (D1)', () => {
     expect(unexpected).toEqual([]);
   });
 
-  // Stage 2 Task 14 (D1 allow-list narrowed): firebase.js names no sync / baseline / rev key in a
+  // firebase.js names no sync / baseline / rev key in a
   // string literal, so it cannot read or write one directly (aliased storage calls included); the
   // store's sync view (readSyncView / updateSync) is the only path.
   it('static: firebase.js references no sync or baseline storage key', () => {
@@ -118,7 +117,7 @@ describe('storage.local writers (D1)', () => {
     expect(hits).toEqual([]);
   });
 
-  // Stage 3a Task 2 (A0-3): no storage.local / _fbStore reference at all; the auth record is read
+  // No storage.local / _fbStore reference at all; the auth record is read
   // and written through LithiumStore.readAuth / updateAuth, and no legacy auth key is named.
   it('static: firebase.js references no storage.local, _fbStore or legacy auth key', () => {
     const source = readFileSync(path.join(ROOT, 'firebase.js'), 'utf8');
@@ -126,7 +125,7 @@ describe('storage.local writers (D1)', () => {
     expect(source.split('\n').filter((text) => /_fb_(refresh|uid|email)/.test(text))).toEqual([]);
   });
 
-  // Stage 1 Task 4: app.js writes through LithiumStore only.
+  // app.js writes through LithiumStore only.
   it('app.js has zero storage.local / _fbStore / extensionStorageArea references', () => {
     const source = readFileSync(path.join(ROOT, 'app.js'), 'utf8');
     expect(storageReferences(source)).toEqual([]);
@@ -137,8 +136,8 @@ describe('storage.local writers (D1)', () => {
     world.cloud.setDoc(S.UID, S.docFields(S.CLOUD_ITEMS));
     const page = await world.openPage();
     await S.signInThroughForm(world, page, 'user@example.com');
-    // Every app.js save path: items, engines, clocks, grid columns, wallpaper prefs (stage 2
-    // Task 11: commits under the data lock, so each is driven on the world clock).
+    // Every app.js save path: items, engines, clocks, grid columns, wallpaper prefs (commits
+    // under the data lock, so each is driven on the world clock).
     await S.runSettled(world, page, "runCommit(LithiumMutations.addItem({ id: 'w1', type: 'link', name: 'W', url: 'https://w.example/', size: '1x1' }))");
     await S.runSettled(world, page, "runCommit(LithiumMutations.addEngine({ id: 'e1', name: 'E1', url: 'https://e1.example/?q=%s' }))");
     await S.runSettled(world, page, "selectEngine('e1')");

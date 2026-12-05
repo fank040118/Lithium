@@ -94,7 +94,7 @@ const CONFIRMED_CHANGES = {
 const KEPT_AT_13 = ['.engine-form-input', '.engine-form-save', '.engine-form-cancel', '.icon-upload-btn', '.icon-clear-btn'];
 // 迁移中删掉的死 CSS：页面里没有任何元素使用，b733093 里有字号、现在没有，不算字号变化。
 const REMOVED_DEAD_CSS = ['.sidebar-note'];
-// .sync-pending-pill (stage 4 Task 3): shares the language toggle's type.label.sm (Penpot `control / sync-pending-pill`).
+// .sync-pending-pill shares the language toggle's type.label.sm.
 const NEW_SELECTORS = ['.icon-letter', '.icon-letter-sm', '.sync-pending-pill'];
 const FORM_TAGS = ['button', 'input', 'select', 'textarea'];
 

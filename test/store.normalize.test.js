@@ -4,9 +4,9 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
-// Stage 1 Task 1: LithiumNormalize is the single authority for normalizing
+// LithiumNormalize is the single authority for normalizing
 // synced fields, defaults and pristine detection. Each `normalize:` test below
-// is one row of the lossy-classification table (overview P1, stage1 preamble).
+// is one row of the lossy-classification table.
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (name) => readFileSync(path.join(ROOT, name), 'utf8');
 
@@ -82,8 +82,8 @@ describe('module surface', () => {
     expect(N.canonicalJson({ a: 1, b: 2 })).toBe(N.canonicalJson({ b: 2, a: 1 }));
   });
 
-  // Stage 3b A3-3: the one digest of a backup's rawHash and an upload's payloadHash; synchronous, so
-  // the upload's I4 block hashes its payload without an await (A3-2).
+  // The one digest of a backup's rawHash and an upload's payloadHash; synchronous, so
+  // the upload's in-lock block hashes its payload without an await.
   it('sha256Canonical is the SHA-256 hex of the UTF-8 canonicalJson, synchronously', () => {
     const ref = (v) => createHash('sha256').update(N.canonicalJson(v), 'utf8').digest('hex');
     // Lengths around the 55 / 56 / 64-byte padding boundaries, non-ASCII, and a payload-sized value.
@@ -95,7 +95,7 @@ describe('module surface', () => {
     expect(N.sha256Canonical({})).toBe('44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a');
   });
 
-  // Review m6: known-answer vectors, independent of node (FIPS 180-2 appendix B; NIST CAVS).
+  // Known-answer vectors, independent of node (FIPS 180-2 appendix B; NIST CAVS).
   it('sha256Hex matches the published SHA-256 known-answer vectors', () => {
     const utf8 = (s) => new TextEncoder().encode(s);
     const vectors = [
@@ -245,8 +245,8 @@ describe('normalize: items', () => {
     },
   );
 
-  // Ported from the tests of app.js's former items-shape wrapper (removed in stage 2 Task 11,
-  // addendum B): the shape repair of a mixed list, as one case.
+  // Ported from the tests of app.js's former items-shape wrapper (since removed):
+  // the shape repair of a mixed list, as one case.
   it('normalize: a mixed list drops non-objects, generates a missing id and keeps the rest of the entry', () => {
     const input = [null, 'x', { name: 'no-id' }, { id: 'a', type: 'weather', name: 'W', city: { name: 'X', lat: 1, lon: 2, tz: 'auto' } }];
     const r = items(input);
@@ -289,7 +289,7 @@ describe('normalize: items', () => {
     expect(r.droppedCount).toBe(1);
   });
 
-  // Stage-1 ruling (controller), spec §17: null type == missing type.
+  // A null type counts as a missing type.
   it('normalize: items[*] null type is changed (treated as link), not lossy', () => {
     const r = items([link({ type: null })]);
     expect(r.fields.items).toEqual([link()]);
@@ -518,7 +518,7 @@ describe('normalize: selected_engine', () => {
     },
   );
 
-  // Stage-1 ruling (controller), spec §17: invalid cloud scalars are "no opinion".
+  // Invalid cloud scalars are "no opinion".
   it.each([['number', 3], ['empty string', ''], ['object', {}]])(
     'normalize: cloud selected_engine %s is undefined, changed but not lossy', (_label, bad) => {
       const r = N.normalize({ selected_engine: bad }, 'cloud');
@@ -550,7 +550,7 @@ describe('normalize: clocks', () => {
     expect(cloud.droppedCount).toBe(1);
   });
 
-  it('normalize: clocks [] is untouched (P10: empty is a legal state)', () => {
+  it('normalize: clocks [] is untouched (empty is a legal state)', () => {
     const r = N.normalize({ clocks: [] }, 'local');
     expect(r.fields.clocks).toEqual([]);
     expect(r.changed).toBe(false);
@@ -622,7 +622,7 @@ describe('normalize: grid_columns', () => {
     },
   );
 
-  // Stage-1 ruling (controller), spec §17: invalid cloud scalars are "no opinion".
+  // Invalid cloud scalars are "no opinion".
   it.each([['string', 'abc'], ['NaN', NaN], ['Infinity', Infinity], ['object', {}], ['empty string', '']])(
     'normalize: cloud grid_columns %s is undefined, changed but not lossy', (_label, bad) => {
       const r = N.normalize({ grid_columns: bad }, 'cloud');
@@ -640,7 +640,7 @@ describe('normalize: grid_columns', () => {
     expect(r.lossy).toBe(false);
   });
 
-  // Stage-1 ruling (controller), spec §17: numeric strings parse like the old clamp.
+  // Numeric strings parse like the old clamp.
   it.each([['9', 9], [' 10 ', 10], ['3', 6], ['99', 12], ['8', 8]])(
     'normalize: grid_columns string %j is parsed to %s and counts as changed', (input, expected) => {
       for (const origin of ['local', 'cloud']) {
@@ -805,7 +805,7 @@ describe('isPristineContent', () => {
     expect(N.isPristineContent(f)).toBe(true);
   });
 
-  // Stage-1 ruling (controller), spec §17: lossy input is never pristine.
+  // Lossy input is never pristine.
   it('pristine is false when normalizing the input is lossy', () => {
     const withJunk = pristine();
     withJunk.items.push('junk'); // dropped entry: remainder still equals the defaults

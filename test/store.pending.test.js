@@ -4,9 +4,8 @@ import { loadStoreModule, unloadStoreModule } from './helpers/loadStoreModule.js
 import { bootV2, record } from './helpers/storeV2.js';
 import { granted } from './helpers/syncLockWrites.js';
 
-// Stage 4 Task 0 (plan addendum B): the shape of lithium_sync.pending (B-1), its session ownership
-// on the write side (B-3, D19), its clearing on every new session (B-4, S5) and the page id the
-// pending's initiator names (B-5). Token values here are fakes.
+// The shape of lithium_sync.pending, its session ownership on the write side, its clearing on every
+// new session and the page id the pending's initiator names. Token values here are fakes.
 
 let h; // bootV2 handle
 
@@ -113,7 +112,7 @@ describe('the pending shape is checked on the read mapping (B-1)', () => {
     expect(r.status).toBe('ok');
     expect(h.cs._data.lithium_sync.pending).toEqual(pending({ id: 'p2' }));
   });
-  // Task 0 review minor 2: a malformed pending left in storage reads as null, and the next sync write
+  // A malformed pending left in storage reads as null, and the next sync write
   // (whatever it changes) writes the view it read, so the bad value is gone from storage.
   it('the next sync write cleans a malformed stored pending', async () => {
     const store = await loaded({ lithium_sync: syncRecord({ pending: { stage4: true } }) });
@@ -122,7 +121,7 @@ describe('the pending shape is checked on the read mapping (B-1)', () => {
   });
 });
 
-describe('a sync write keeps only a pending of its own session (B-3, D19)', () => {
+describe('a sync write keeps only a pending of its own session', () => {
   const FOREIGN = [
     ['another sessionId', pending({ sessionId: 's0' })],
     ['another uid', pending({ uid: 'u9' })],
@@ -159,7 +158,7 @@ describe('a sync write keeps only a pending of its own session (B-3, D19)', () =
   });
 });
 
-describe('every new session clears the pending (B-4, S5)', () => {
+describe('every new session clears the pending', () => {
   it.each([
     ['sign-out', { signedOut: true }],
     ['a sign-in to another uid', OTHER],
