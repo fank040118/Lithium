@@ -1069,11 +1069,11 @@ describe('Stage 4 Task 3: the store dialog (Penpot row · store; focus rule F)',
 
   it('a store dialog opened twice submits once', async () => {
     const { app } = await bootUnit();
-    const commitSpy = vi.spyOn(globalThis, 'commitClocks').mockResolvedValue(undefined);
-    const bindSpy = vi.spyOn(byId('store-dialog-primary'), 'addEventListener');
+    // The overwrite asks again at once (another page changed the clocks meanwhile): a second
+    // handler left on the button would find that new question live and submit it too.
+    const commitSpy = vi.spyOn(globalThis, 'commitClocks').mockImplementation(() => { askClocks(); return Promise.resolve(); });
     askClocks();
     askClocks();
-    expect(bindSpy).toHaveBeenCalledTimes(1); // bound once, not per question
     document.querySelector('#store-dialog-actions [data-action="overwrite"]').click();
     expect(commitSpy).toHaveBeenCalledTimes(1);
 
