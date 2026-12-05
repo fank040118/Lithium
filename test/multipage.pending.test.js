@@ -321,6 +321,19 @@ describe('the pending pill and the direct open (A1-6)', () => {
     expect(json(b, '__toasts')).toEqual([toast, toast]);
   });
 
+  // The pill follows _shownPendingKind, which shows no pending while this page signs out (the
+  // sidebar shows "signing out" then); it comes back if the sign-out ends with the page signed in.
+  it('while this page signs out the pill hides, and shows again once it is over', async () => {
+    const { others: [b] } = await sharedConflict(2);
+    expect(pillShown(b)).toBe(true);
+
+    b.run('_signOutPending = true; _updateSyncUI();');
+    expect(pillShown(b)).toBe(false);
+
+    b.run('_signOutPending = null; _updateSyncUI();');
+    expect(pillShown(b)).toBe(true);
+  });
+
   it('an import pending labels the pill as such', async () => {
     const accounts = { 'y@example.com': { password: 'pw', uid: 'uid-y' } };
     const world = S.newWorld({ accounts });
