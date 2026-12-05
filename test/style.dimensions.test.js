@@ -64,7 +64,7 @@ const RUNTIME_SPACE = /^var\(--(?:rt-)?folder-mini-gap\)$/;   // JS 按卡片尺
 const SPACING_EXCEPTIONS = {
   // 滑块拇指在轨道上垂直居中的负 margin = (轨道高 - 拇指高) / 2，由两个尺寸 token 推出，不是间距档位（-8px）。
   '.sidebar-range::-webkit-slider-thumb | margin-top': 'calc((var(--size-range-track) - var(--size-range-thumb)) / 2)',
-  // 规则 4 的视觉例外：目前没有（套规则 3 后无对齐被打破的元素；见 task-35-report.md）。
+  // 视觉例外：目前没有（档外值归档后没有对齐被打破的元素）。
 };
 
 function spacingBad(d) {
@@ -97,7 +97,7 @@ describe('间距：gap / padding / margin 只用 var(--space-*)', () => {
     for (const g of gaps) expect(g.value, g.sel).toBe('var(--space-4)');
   });
 
-  it('档外值按规则 3 归档：2、3 → 4；6 → 8；10 → 12；14 → 16；.clock-container + .clock-container 的 margin-left 48 → space-12', () => {
+  it('档外值向上归到相邻档：2、3 → 4；6 → 8；10 → 12；14 → 16；.clock-container + .clock-container 的 margin-left 48 → space-12', () => {
     expect(rulesMentioning('clock-container').some((r) => r.decls.some((d) => d.prop === 'margin-left' && d.value === 'var(--space-12)'))).toBe(true);
     expect(win(mk('.sync-conflict-side'), 'gap')).toBe('var(--space-2)');           // 6 -> 8
     expect(win(mk('.sync-conflict-side'), 'padding')).toBe('var(--space-4)');       // 14 -> 16
@@ -117,7 +117,7 @@ describe('控件尺寸：高度用 size.control.*，垂直 padding 置 0', () =>
     }
   });
 
-  it('.form-input 高度 md（输入框，规则 1），垂直 padding 0', () => {
+  it('.form-input 高度 md（输入框），垂直 padding 0', () => {
     const el = mk('.form-input');
     expect(win(el, 'height')).toBe('var(--size-control-md)');
     expect(win(el, 'padding')).toBe('0 var(--space-4)');
@@ -131,7 +131,7 @@ describe('控件尺寸：高度用 size.control.*，垂直 padding 置 0', () =>
     expect(win(v, 'padding')).toBe('0 var(--space-2)');
   });
 
-  // Penpot `control / lang-toggle` and `control / sync-pending-pill`: icon size.icon.sm (16).
+  // The language toggle's and the sync-pending pill's icon: size.icon.sm (16).
   it('.lang-toggle-icon 与 .sync-pending-pill-icon 都是 size.icon.sm；.sync-pending-pill 与 .lang-toggle 同高同内边距', () => {
     for (const sel of ['.lang-toggle-icon', '.sync-pending-pill-icon']) {
       expect(win(mk(sel), 'width'), sel).toBe('var(--size-icon-sm)');

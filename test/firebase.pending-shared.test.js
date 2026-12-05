@@ -8,9 +8,8 @@ import {
 } from './helpers/setupSignedInFirebase.js';
 import { canonLink } from './helpers/canonicalItems.js';
 
-// Stage 4 Task 1 (plan addendum A1): the conflict pending lives in lithium_sync, written only under
-// the sync lock (A1-3), checked again under the lock by every choice (A1-5), and followed by every
-// page as a mirror of storage (A1-6, S2). One page against the globals store double; the cross-page
+// The conflict pending lives in lithium_sync, written only under the sync lock, checked again
+// under the lock by every choice, and followed by every page as a mirror of storage. One page against the globals store double; the cross-page
 // cases are in test/multipage.pending.test.js.
 
 const CLOUD_TS = '2024-06-02T00:00:00.000000000Z';
@@ -67,7 +66,7 @@ function dirtyLocal(items = [canonLink('local-only')]) {
 
 const pull = (fb, options = {}) => fb._runPullTask({ mode: 'forced', trigger: 'test-pull', ...options });
 
-describe('the conflict pending is written to lithium_sync under the sync lock (A1-2, A1-3)', () => {
+describe('the conflict pending is written to lithium_sync under the sync lock', () => {
   it('a pull that finds a different cloud writes one pending of this session, initiated by this page', async () => {
     vi.useFakeTimers();
     const fb = loadFirebaseModule();
@@ -110,7 +109,7 @@ function syncSets(storage) {
   return sets;
 }
 
-describe('a pull on the same cloud version keeps the pending (A1-3 step 2, step 4)', () => {
+describe('a pull on the same cloud version keeps the pending', () => {
   it('an automatic pull keeps the id and the initiator, writes nothing and opens nothing', async () => {
     vi.useFakeTimers();
     const fb = loadFirebaseModule();
@@ -186,7 +185,7 @@ describe('a pull on the same cloud version keeps the pending (A1-3 step 2, step 
   });
 });
 
-describe('a failed pending write records nothing (A1-3 step 3)', () => {
+describe('a failed pending write records nothing', () => {
   it('a failed pending write records nothing, opens nothing and lands nothing', async () => {
     vi.useFakeTimers();
     const fb = loadFirebaseModule();
@@ -219,7 +218,7 @@ describe('a failed pending write records nothing (A1-3 step 3)', () => {
   });
 });
 
-describe('D19: a pending of another uid or session does not exist for this page (A0-4 item 2)', () => {
+describe('a pending of another uid or session does not exist for this page', () => {
   it.each([
     ['another session', { sessionId: 'old-session' }],
     ['another uid', { uid: 'other-uid' }],
@@ -259,7 +258,7 @@ describe('D19: a pending of another uid or session does not exist for this page 
 
     expect(fb._ownPending(view, sessionId, sessionId)).toMatchObject({ id: 'p-other' });
     expect(fb._ownPending(view, sessionId, 'another-session')).toBeNull();
-    // The dequeue guard's and the sidebar's mirror, and D5c's "no pending of this session".
+    // The dequeue guard's and the sidebar's mirror, and the adoption rule's "no pending of this session".
     expect(fb._mirrorOwnPending(view, sessionId, 'another-session')).toBeNull();
     expect(fb.fbGetSyncConflict()).toBeNull();
     expect(fb._d5cHolds({ ...read('another-session'), sync: { ...view, hold: null } }, sessionId)).toBe(true);
@@ -267,7 +266,7 @@ describe('D19: a pending of another uid or session does not exist for this page 
   });
 });
 
-describe('the clearing writes name pending: null in the same set (A1-4)', () => {
+describe('the clearing writes name pending: null in the same set', () => {
   it('the landing of the same content clears the stored pending in its own set', async () => {
     vi.useFakeTimers();
     const fb = loadFirebaseModule();
@@ -364,7 +363,7 @@ describe('the clearing writes name pending: null in the same set (A1-4)', () => 
   });
 });
 
-describe('every choice is judged again under the sync lock (A1-5)', () => {
+describe('every choice is judged again under the sync lock', () => {
   it('a choice whose pending another page resolved meanwhile gets no-conflict and writes nothing', async () => {
     vi.useFakeTimers();
     const fb = loadFirebaseModule();
@@ -471,7 +470,7 @@ describe('every choice is judged again under the sync lock (A1-5)', () => {
   });
 });
 
-describe('the mirror follows storage (A1-6, S2)', () => {
+describe('the mirror follows storage', () => {
   it('a stale mirror is corrected by the next data event', async () => {
     vi.useFakeTimers();
     const fb = loadFirebaseModule();
@@ -519,7 +518,7 @@ describe('the mirror follows storage (A1-6, S2)', () => {
     expect(fb._getSyncDebugState().pendingRecheckArmed).toBe(false);
   });
 
-  // Task 1 review minor 3: a read overlapped twice leaves memory to the overlapping writers, but a
+  // A read overlapped twice leaves memory to the overlapping writers, but a
   // mirrored pending is still checked again later, so a missed clearing is corrected.
   it('a view read overlapped twice with a pending mirrored re-arms the re-check', async () => {
     vi.useFakeTimers();
@@ -547,7 +546,7 @@ describe('the mirror follows storage (A1-6, S2)', () => {
     expect(fb._getSyncDebugState().pendingRecheckArmed).toBe(false);
   });
 
-  // Task 1 review minor 3: the dequeue guard's in-lock read moves the mirror; the pill and an open
+  // The dequeue guard's in-lock read moves the mirror; the pill and an open
   // dialog follow at once, even when the task body itself shows nothing.
   it('a dequeue guard that finds the pending gone hides the pill and closes the dialog', async () => {
     vi.useFakeTimers();
@@ -642,7 +641,7 @@ describe('the mirror follows storage (A1-6, S2)', () => {
   });
 });
 
-describe('a hidden page neither runs a task nor opens a dialog (A1-7)', () => {
+describe('a hidden page neither runs a task nor opens a dialog', () => {
   let visibility = 'visible';
   function controlVisibility() {
     visibility = 'visible';

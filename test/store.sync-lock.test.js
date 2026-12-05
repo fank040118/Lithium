@@ -3,9 +3,9 @@ import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 import { loadStoreModule, unloadStoreModule } from './helpers/loadStoreModule.js';
 import { bootV2, NOW, record } from './helpers/storeV2.js';
 
-// Stage 3b Task 2 (store side): LithiumStore.withSyncLock (addendum A0-5), the sync grant the sync
-// view writers require (A2-4), the cloudRelandAt mark of a consented cloud quarantine (A2-5, S4),
-// readConsistent's quarantine record (A2-5) and the auth own-write keys' pruning (A2-11).
+// LithiumStore.withSyncLock, the sync grant the sync view writers require, the cloudRelandAt mark
+// of a consented cloud quarantine, readConsistent's quarantine record and the auth own-write keys'
+// pruning.
 
 let h;
 
@@ -62,7 +62,7 @@ async function underSync(store, fn) {
   return r.value;
 }
 
-describe('withSyncLock (A0-5)', () => {
+describe('withSyncLock', () => {
   it('holds the sync lock with a fresh sync- holderId for the body and releases it after', async () => {
     const store = await loaded();
     let seen = null;
@@ -156,7 +156,7 @@ describe('withSyncLock (A0-5)', () => {
   });
 });
 
-describe('the cloudRelandAt mark (A2-5, S4)', () => {
+describe('the cloudRelandAt mark', () => {
   it('parseQuarantine keeps cloudRelandAt and readConsistent returns the quarantine record', async () => {
     const store = await loaded({ lithium_quarantine: consented({ cloudRelandAt: 9 }) });
     expect(store.quarantine.get()).toMatchObject({ origin: 'cloud', cloudRelandAt: 9 });
@@ -236,7 +236,7 @@ describe('the cloudRelandAt mark (A2-5, S4)', () => {
   });
 });
 
-describe('the auth own-write keys (A2-11, store-s3a-store-minors item 3)', () => {
+describe('the auth own-write keys', () => {
   it('stay bounded: keys of the adopted inc below the adopted seq are pruned, other incs kept', () => {
     const part = globalThis.LithiumStoreAuth.create({
       KEYS: globalThis.LithiumRecords.KEYS, state: { pendingInit: null }, PAGE_ID: 'p', getArea: () => null,

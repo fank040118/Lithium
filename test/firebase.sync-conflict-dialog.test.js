@@ -12,7 +12,7 @@ import { installAppDomFixture } from './helpers/appDomFixture.js';
 import { cleanupFbInitIntercepts, installFbInitEventTracking } from './helpers/fbInitIntercepts.js';
 import { authRecord } from './helpers/seedStoreRecords.js';
 
-// Stage 4: the pending's id and kind (A1-5: a choice names the pending its dialog rendered).
+// The pending's id and kind (a choice names the pending its dialog rendered).
 const INFO = {
   id: 'pending-1',
   kind: 'conflict',
@@ -27,7 +27,7 @@ const INFO = {
 };
 
 // Local state with `shortcuts` links at the top level and `folders` empty
-// folders: the dialog recounts the local side from `items` on every render (D4).
+// folders: the dialog recounts the local side from `items` on every render.
 function localItems(shortcuts, folders) {
   const list = [];
   for (let i = 0; i < shortcuts; i += 1) list.push({ id: `s${i}`, type: 'link' });
@@ -56,7 +56,7 @@ function setup() {
   const fb = loadFirebaseModule();
   mountAuthDom();
   installSyncGlobals();
-  // _buildSyncSnapshot reads the store snapshot (stage 2 Task 13): the double over the globals.
+  // _buildSyncSnapshot reads the store snapshot: the double over the globals.
   installGlobalsStore();
   globalThis.fbGetEmail = vi.fn(() => 'user@example.com');
   globalThis.fbGetSyncConflict = vi.fn(() => ({ ...INFO }));
@@ -139,7 +139,7 @@ describe('_renderSyncConflictDialog', () => {
     expect($('sync-conflict-text').textContent).toBe('dialog.syncConflict.cloudAbsent');
   });
 
-  // Addendum B 0.9 (user ruling 2026-12-03, review 2 N1): an account switch to an empty cloud is a
+  // An account switch to an empty cloud is a
   // new account, not a cloud "deleted or cleared": its own text and two choices, "bring the current
   // shortcuts" (use-local) and "start blank" (use-cloud, not disabled for the empty cloud). The
   // decide-later and sign-out links stay. A non-switch cloud-absent conflict keeps its wording.
@@ -414,7 +414,7 @@ describe('_handleConflictChoice', () => {
 
   afterEach(() => { delete globalThis._updateSyncUI; });
 
-  // Stage 2 Task 13b: a choice refused while the store initializes keeps the dialog with that reason.
+  // A choice refused while the store initializes keeps the dialog with that reason.
   it('store-initializing shows the initializing inline error and keeps the dialog', async () => {
     const { fb } = arrange({ ok: false, code: 'store-initializing' }, { pendingAfter: true });
     await fb._handleConflictChoice('local');
@@ -422,7 +422,7 @@ describe('_handleConflictChoice', () => {
     expect($('sync-conflict-error').textContent).toBe('store.toast.initializing');
   });
 
-  // Addendum A row 13: the backup failure has its own message, never the read-only one.
+  // The backup failure has its own message, never the read-only one.
   it('cloud-backup-missing shows the backup-failed toast, not a read-only one', async () => {
     const { fb, showToast } = arrange({ ok: false, code: 'cloud-backup-missing' }, { pendingAfter: true });
     await fb._handleConflictChoice('local');
@@ -434,7 +434,7 @@ describe('_handleConflictChoice', () => {
     expect(showToast).not.toHaveBeenCalledWith('toast.syncStorageReadOnly', 'error');
   });
 
-  // Addendum A row 14 (§17 row 22): a pending quarantine stops a choice with `quarantined`, and the
+  // A pending quarantine stops a choice with `quarantined`, and the
   // quarantine prompt asks again; the conflict dialog stays while the conflict is still pending.
   it.each([['local'], ['cloud']])('%s stopped by a pending quarantine re-asks the quarantine prompt', async (choice) => {
     const { fb } = arrange({ ok: false, code: 'quarantined' }, { pendingAfter: true });
@@ -498,7 +498,7 @@ describe('_handleConflictChoice', () => {
     expect($('sync-conflict-use-local').disabled).toBe(false);
     expect($('sync-conflict-use-cloud').disabled).toBe(false);
     expect($('sync-conflict-signout').disabled).toBe(false);
-    // (I1) the defer link comes back too: the controls are recomputed after
+    // The defer link comes back too: the controls are recomputed after
     // the resolving flag was cleared, not re-enabled while it is still set.
     expect($('sync-conflict-defer').disabled).toBe(false);
     expect(showToast).not.toHaveBeenCalled();
@@ -506,7 +506,7 @@ describe('_handleConflictChoice', () => {
   });
 
   // payload-too-large is left out on purpose: its inline handling depends on
-  // the size recheck (D6) and is covered separately (stage 3).
+  // the size recheck and is covered separately.
   it.each([
     ['cloud-changed', 'dialog.syncConflict.cloudChanged'],
     ['retry-exhausted', 'toast.syncRetryExhausted'],
@@ -591,7 +591,7 @@ describe('_handleConflictChoice', () => {
     expect(globalThis.fbResolveSyncConflict).toHaveBeenCalledTimes(1);
   });
 
-  it('a notification during a resolve refreshes the cloud counts but leaves the controls disabled (spec §10.3)', async () => {
+  it('a notification during a resolve refreshes the cloud counts but leaves the controls disabled', async () => {
     const { fb, t } = arrange({ ok: true });
     const d = deferred();
     globalThis.fbResolveSyncConflict = vi.fn(() => d.promise);
@@ -607,7 +607,7 @@ describe('_handleConflictChoice', () => {
     await p;
   });
 
-  it('(m-1) a notification during a resolve keeps the inline error line as it is', async () => {
+  it('a notification during a resolve keeps the inline error line as it is', async () => {
     const { fb } = arrange({ ok: true });
     fb._setConflictError('network');
     const d = deferred();
@@ -667,7 +667,7 @@ describe('conflict dialog button wiring (real fbInit)', () => {
     expect(globalThis.fbResolveSyncConflict).toHaveBeenLastCalledWith('cloud', { pendingId: 'pending-1' });
   });
 
-  // Addendum B 0.9 (R3-5, R4-3): what a button sends is fixed by the variant the dialog rendered.
+  // What a button sends is fixed by the variant the dialog rendered.
   // The switch-empty variant sends keep-local with the local cid it showed, and 'blank'; an
   // ordinary conflict's use-local captures no cid.
   it('the switch-empty buttons send keep-local with the rendered cid and start blank; an ordinary conflict\'s use-local captures no cid', async () => {
@@ -793,21 +793,21 @@ describe('real sign-out from the conflict dialog', () => {
     $('sync-conflict-signout-row').classList.remove('hidden');
     $('sync-conflict-signout').click();
     await vi.waitFor(() => expect($('sync-conflict-overlay').classList.contains('hidden')).toBe(true));
-    // The dialog closes before the sign-out's auth write (ruling R-FIN5, A2-8), which lands last.
+    // The dialog closes before the sign-out's auth write, which lands last.
     await vi.waitFor(() => expect(storage._data.lithium_auth).toMatchObject({ signedOut: true }));
 
     expect(fb.fbGetSyncConflict()).toBeNull();
     expect(globalThis.items).toBe(localItems);
     expect(globalThis.items).toEqual([{ id: 'local-only' }]);
     expect(globalThis.LithiumStore.snapshot().cid).toBe(before.cid);
-    // The synced cid survives sign-out; the stored baseline goes Unknown (stage 2 Task 14, spec §17 row 10).
+    // The synced cid survives sign-out; the stored baseline goes Unknown.
     expect(storage._data.lithium_sync).toMatchObject({
       baseline: { kind: 'unknown' }, baseUid: before.synced.baseUid, syncedCid: before.synced.syncedCid,
     });
   });
 });
 
-// ── Stage 2: "Decide later" (defer), Escape, local recount ───────────────
+// ── "Decide later" (defer), Escape, local recount ───────────────
 const isHidden = (id) => $(id).classList.contains('hidden');
 const pressEscape = () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
 
@@ -852,7 +852,7 @@ async function realConflict({ extraRoutes = [] } = {}) {
     ],
   });
   mountAuthDom();
-  // Dirty: different globals are a new cid against the synced one (stage 2 Task 13).
+  // Dirty: different globals are a new cid against the synced one.
   globalThis.items = [{ id: 'local-only' }];
   installFbInitEventTracking();
   delete globalThis.onSyncConflict;
@@ -872,7 +872,7 @@ function cleanupRealModule() {
 describe('defer ("Decide later")', () => {
   afterEach(cleanupRealModule);
 
-  it('(1) hides the dialog and keeps the conflict pending; hint, status and the auto-upload pause stay', async () => {
+  it('hides the dialog and keeps the conflict pending; hint, status and the auto-upload pause stay', async () => {
     const { fb } = await realConflict();
     expect(isHidden('sync-conflict-overlay')).toBe(false);
     $('sync-conflict-defer').click();
@@ -891,9 +891,9 @@ describe('defer ("Decide later")', () => {
   });
 
   // One case is enough: _openSyncConflictDialog never reads `trigger` (there
-  // is no deferred flag and no trigger whitelist, D1). The real Upload path
+  // is no deferred flag and no trigger whitelist). The real Upload path
   // is covered by the next case.
-  it('(2) a later notification reopens a deferred dialog, whatever its trigger', () => {
+  it('a later notification reopens a deferred dialog, whatever its trigger', () => {
     const { fb } = setup();
     fb._bindSyncConflictButtons();
     fb._openSyncConflictDialog({ ...INFO });
@@ -903,7 +903,7 @@ describe('defer ("Decide later")', () => {
     expect(isHidden('sync-conflict-overlay')).toBe(false);
   });
 
-  it('(2) after a defer, the sidebar Upload reopens the dialog without sending a PATCH (real fbInit)', async () => {
+  it('after a defer, the sidebar Upload reopens the dialog without sending a PATCH (real fbInit)', async () => {
     const { fb, patches } = await realConflict();
     $('sync-conflict-defer').click();
     expect(isHidden('sync-conflict-overlay')).toBe(true);
@@ -913,7 +913,7 @@ describe('defer ("Decide later")', () => {
     expect(fb.fbGetSyncConflict()).not.toBeNull();
   });
 
-  it('(3, I2) reopening shows the current local counts and edit time; the cloud side is unchanged', async () => {
+  it('reopening shows the current local counts and edit time; the cloud side is unchanged', async () => {
     const { fb } = await realConflict();
     globalThis.t = vi.fn((key, vars) => (vars ? `${key}|${JSON.stringify(vars)}` : key));
     $('sync-conflict-defer').click();
@@ -922,7 +922,7 @@ describe('defer ("Decide later")', () => {
       { id: 'a' }, { id: 'b' },
       { id: 'f', type: 'folder', children: [{ id: 'c' }] },
     ];
-    // The record's editTs, as the store stamps it on commit (stage 2 Task 13).
+    // The record's editTs, as the store stamps it on commit.
     globalThis.LithiumStore.editTs = new Date(2026, 10, 12, 8, 5).getTime();
     fb.scheduleSyncToCloud();
     await fb._handleSyncBtn('upload');
@@ -940,7 +940,7 @@ describe('defer ("Decide later")', () => {
     expect(fb.fbGetSyncConflict().localShortcutCount).toBe(1);
   });
 
-  it('(3, N-e) falls back to the recorded local side when items is not available', () => {
+  it('falls back to the recorded local side when items is not available', () => {
     const { fb, t } = setup();
     delete globalThis.items;
     fb._openSyncConflictDialog({ ...INFO });
@@ -950,7 +950,7 @@ describe('defer ("Decide later")', () => {
     expect(t).toHaveBeenCalledWith('dialog.syncConflict.timeFormat', { month: '01', day: '05', time: '09:07' });
   });
 
-  it('(5) while a choice is resolving the link is disabled and neither it nor Escape closes the dialog', async () => {
+  it('while a choice is resolving the link is disabled and neither it nor Escape closes the dialog', async () => {
     const { fb } = setup();
     await initStubbed(fb);
     fb._openSyncConflictDialog({ ...INFO });
@@ -971,7 +971,7 @@ describe('defer ("Decide later")', () => {
     expect(isHidden('sync-conflict-overlay')).toBe(true);
   });
 
-  it('(6, M4) a re-render during the sign-out await keeps the link disabled; it comes back afterwards', async () => {
+  it('a re-render during the sign-out await keeps the link disabled; it comes back afterwards', async () => {
     const { fb } = setup();
     await initStubbed(fb);
     fb._openSyncConflictDialog({ ...INFO, isAccountSwitch: true });
@@ -986,7 +986,7 @@ describe('defer ("Decide later")', () => {
     await vi.waitFor(() => expect($('sync-conflict-signout').disabled).toBe(false));
   });
 
-  it('(6b, B1) while signing out both choices are disabled and a choice is refused even when called directly', async () => {
+  it('while signing out both choices are disabled and a choice is refused even when called directly', async () => {
     const { fb } = setup();
     await initStubbed(fb);
     fb._openSyncConflictDialog({ ...INFO, isAccountSwitch: true });
@@ -1006,7 +1006,7 @@ describe('defer ("Decide later")', () => {
     expect($('sync-conflict-use-cloud').disabled).toBe(false);
   });
 
-  it('(6b, N-b) while a choice is resolving the sign-out link stays disabled across a re-render and does nothing', async () => {
+  it('while a choice is resolving the sign-out link stays disabled across a re-render and does nothing', async () => {
     const { fb } = setup();
     await initStubbed(fb);
     fb._openSyncConflictDialog({ ...INFO, isAccountSwitch: true });
@@ -1023,7 +1023,7 @@ describe('defer ("Decide later")', () => {
     await vi.waitFor(() => expect(isHidden('sync-conflict-overlay')).toBe(true));
   });
 
-  it('(6b, N-b) the sign-out handler itself refuses while a choice is resolving, even with the link force-enabled', async () => {
+  it('the sign-out handler itself refuses while a choice is resolving, even with the link force-enabled', async () => {
     const { fb } = setup();
     await initStubbed(fb);
     fb._openSyncConflictDialog({ ...INFO, isAccountSwitch: true });
@@ -1040,7 +1040,7 @@ describe('defer ("Decide later")', () => {
     await vi.waitFor(() => expect(isHidden('sync-conflict-overlay')).toBe(true));
   });
 
-  it('(6b) the sign-out handler does not re-enter while a sign-out is already running', async () => {
+  it('the sign-out handler does not re-enter while a sign-out is already running', async () => {
     const { fb } = setup();
     await initStubbed(fb);
     fb._openSyncConflictDialog({ ...INFO, isAccountSwitch: true });
@@ -1054,7 +1054,7 @@ describe('defer ("Decide later")', () => {
     await vi.waitFor(() => expect($('sync-conflict-signout').disabled).toBe(false));
   });
 
-  it('(7) defer after an inline error closes the dialog; reopening shows no error', () => {
+  it('defer after an inline error closes the dialog; reopening shows no error', () => {
     const { fb } = setup();
     fb._bindSyncConflictButtons();
     fb._openSyncConflictDialog({ ...INFO });
@@ -1071,7 +1071,7 @@ describe('defer ("Decide later")', () => {
 describe('Escape on the conflict dialog', () => {
   afterEach(cleanupRealModule);
 
-  it('(8) defers a visible dialog, keeps the conflict pending and stops later keydown listeners', async () => {
+  it('defers a visible dialog, keeps the conflict pending and stops later keydown listeners', async () => {
     const { fb } = await realConflict();
     const sentinel = vi.fn();
     document.addEventListener('keydown', sentinel);
@@ -1081,7 +1081,7 @@ describe('Escape on the conflict dialog', () => {
     expect(sentinel).not.toHaveBeenCalled();
   });
 
-  it('(8) does not defer (nor swallow the key) while the dialog is closed', async () => {
+  it('does not defer (nor swallow the key) while the dialog is closed', async () => {
     const { fb } = setup();
     await initStubbed(fb);
     const deferSpy = vi.fn();
@@ -1093,7 +1093,7 @@ describe('Escape on the conflict dialog', () => {
     expect(sentinel).toHaveBeenCalledTimes(1);
   });
 
-  it('(8) with the delete-account dialog also open, one Escape only defers the conflict dialog', async () => {
+  it('with the delete-account dialog also open, one Escape only defers the conflict dialog', async () => {
     const { fb } = setup();
     await initStubbed(fb);
     const confirm = fb._showDeleteAccountConfirm();
@@ -1107,7 +1107,7 @@ describe('Escape on the conflict dialog', () => {
     await expect(confirm).resolves.toBe(false);
   });
 
-  it('(10c, N5) real order — app.js central handler first, firebase.js dispatcher second: one Escape defers only the conflict dialog', async () => {
+  it('real order — app.js central handler first, firebase.js dispatcher second: one Escape defers only the conflict dialog', async () => {
     vi.useFakeTimers();
     try {
       installAppDomFixture();
@@ -1137,10 +1137,10 @@ describe('Escape on the conflict dialog', () => {
   });
 });
 
-describe('focus after a defer (D7, M3)', () => {
+describe('focus after a defer', () => {
   afterEach(cleanupRealModule);
 
-  it('(9) opened from the sidebar Upload button: focus falls back to the sidebar handle', async () => {
+  it('opened from the sidebar Upload button: focus falls back to the sidebar handle', async () => {
     const { fb } = await realConflict();
     $('sync-conflict-defer').click();
     $('sync-upload-btn').focus();
@@ -1150,7 +1150,7 @@ describe('focus after a defer (D7, M3)', () => {
     expect(document.activeElement.id).toBe('left-sidebar-handle');
   });
 
-  it('(9) returns focus to the element focused before opening while it is still usable', () => {
+  it('returns focus to the element focused before opening while it is still usable', () => {
     const { fb } = setup();
     fb._bindSyncConflictButtons();
     const probe = document.createElement('button');
@@ -1165,7 +1165,7 @@ describe('focus after a defer (D7, M3)', () => {
     expect(document.activeElement.id).toBe('probe');
   });
 
-  it('(9) falls back to the sidebar handle when the remembered element is gone or disabled', () => {
+  it('falls back to the sidebar handle when the remembered element is gone or disabled', () => {
     const { fb } = setup();
     fb._bindSyncConflictButtons();
     const probe = document.createElement('button');
@@ -1190,7 +1190,7 @@ describe('focus after a defer (D7, M3)', () => {
 describe('ways out after a defer', () => {
   afterEach(cleanupRealModule);
 
-  it('(10, M5) deleting the account clears the conflict; the dialog stays closed and the hint hides', async () => {
+  it('deleting the account clears the conflict; the dialog stays closed and the hint hides', async () => {
     const { fb, showToast } = await realConflict({
       extraRoutes: [
         {
@@ -1209,7 +1209,7 @@ describe('ways out after a defer', () => {
     expect(isHidden('sync-conflict-hint')).toBe(true);
   });
 
-  it('(10b, N5) defer, sign out, sign in again, new conflict: the dialog reappears', async () => {
+  it('defer, sign out, sign in again, new conflict: the dialog reappears', async () => {
     const { fb, storage } = await realConflict();
     $('sync-conflict-defer').click();
     await fb.fbSignOut();
@@ -1243,7 +1243,7 @@ describe('defer i18n', () => {
     return Object.values(store)[0];
   }
 
-  it('(12) defer and the revised conflict hint use the approved wording; the page placeholder matches zh', async () => {
+  it('defer and the revised conflict hint use the approved wording; the page placeholder matches zh', async () => {
     const fs = await import('node:fs');
     const zh = loadDict(fs, 'i18n.zh.js');
     const en = loadDict(fs, 'i18n.en.js');
@@ -1258,7 +1258,7 @@ describe('defer i18n', () => {
       'data-i18n="sidebar.sync.conflictHint">本地与云端不一致，自动同步已暂停。点右下角的提示或「上传」重新打开选择窗口。</p>');
   });
 
-  it('(I-1) footer order: "Decide later" comes before the sign-out row in the page and both fixtures', async () => {
+  it('footer order: "Decide later" comes before the sign-out row in the page and both fixtures', async () => {
     const fs = await import('node:fs');
     const html = fs.readFileSync(`${process.cwd()}/newtab.html`, 'utf8');
     const doc = new DOMParser().parseFromString(html, 'text/html');
@@ -1276,7 +1276,7 @@ describe('defer i18n', () => {
     check(document);
   });
 
-  it('(12) the defer link text follows a language change', async () => {
+  it('the defer link text follows a language change', async () => {
     const fs = await import('node:fs');
     mountAuthDom();
     for (const f of ['i18n.js', 'i18n.zh.js', 'i18n.en.js']) {
@@ -1306,7 +1306,7 @@ describe('sync-conflict i18n keys', () => {
   });
 });
 
-// ── Stage 3: disabled states (cloudAbsent / payloadTooLarge) ──────────────
+// ── Disabled states (cloudAbsent / payloadTooLarge) ──────────────
 // One link whose name alone pushes the upload body past FB_PAYLOAD_MAX_BYTES.
 const HUGE_ITEMS = () => [{ id: 'huge', type: 'link', name: 'x'.repeat(100000), url: 'https://example.com' }];
 // The button is disabled because of the dialog state (not just a busy flag):
@@ -1322,8 +1322,8 @@ function expectUsable(id) {
   expect($(id).hasAttribute('aria-describedby')).toBe(false);
 }
 
-describe('disabled states: cloud absent (D5)', () => {
-  it.each(['not-found', 'empty'])('(1) cloudState %s: use-cloud disabled with aria, cloud card empty, focus on use-local', (cloudState) => {
+describe('disabled states: cloud absent', () => {
+  it.each(['not-found', 'empty'])('cloudState %s: use-cloud disabled with aria, cloud card empty, focus on use-local', (cloudState) => {
     const { fb } = setup();
     fb._openSyncConflictDialog({ ...INFO, cloudState, cloudShortcutCount: 0, cloudFolderCount: 0 });
     expectStateDisabled('sync-conflict-use-cloud', 'sync-conflict-cloud-empty');
@@ -1338,7 +1338,7 @@ describe('disabled states: cloud absent (D5)', () => {
     expect(document.activeElement.id).toBe('sync-conflict-use-local');
   });
 
-  it('(2) a failed choose-local that leaves the conflict pending keeps use-cloud disabled and re-enables use-local', async () => {
+  it('a failed choose-local that leaves the conflict pending keeps use-cloud disabled and re-enables use-local', async () => {
     const { fb } = setup();
     globalThis.fbIsSignedIn = vi.fn(() => true);
     globalThis.fbResolveSyncConflict = vi.fn(async () => ({ ok: false, code: 'network' }));
@@ -1356,7 +1356,7 @@ describe('disabled states: cloud absent (D5)', () => {
     }
   });
 
-  it('(3) the cloud coming back as a document re-enables use-cloud and drops the empty state', () => {
+  it('the cloud coming back as a document re-enables use-cloud and drops the empty state', () => {
     const { fb } = setup();
     fb._openSyncConflictDialog({ ...INFO, cloudState: 'not-found' });
     fb._openSyncConflictDialog({ ...INFO, cloudState: 'doc' });
@@ -1377,21 +1377,21 @@ describe('disabled states: cloud absent (D5)', () => {
   });
 });
 
-describe('disabled states: local payload too large (D6)', () => {
-  it('(5) _isPayloadTooLarge: 90000 characters is within the limit, 90001 is over', () => {
+describe('disabled states: local payload too large', () => {
+  it('_isPayloadTooLarge: 90000 characters is within the limit, 90001 is over', () => {
     const { fb } = setup();
     expect(fb._isPayloadTooLarge('x'.repeat(90000))).toBe(false);
     expect(fb._isPayloadTooLarge('x'.repeat(90001))).toBe(true);
   });
 
-  it('(5) _localPayloadTooLarge reads the in-memory snapshot', () => {
+  it('_localPayloadTooLarge reads the in-memory snapshot', () => {
     const { fb } = setup();
     expect(fb._localPayloadTooLarge()).toBe(false);
     globalThis.items = HUGE_ITEMS();
     expect(fb._localPayloadTooLarge()).toBe(true);
   });
 
-  it('(5) opening with oversized local data: use-local disabled with aria, persistent limit note, focus on use-cloud', () => {
+  it('opening with oversized local data: use-local disabled with aria, persistent limit note, focus on use-cloud', () => {
     const { fb } = setup();
     globalThis.items = HUGE_ITEMS();
     fb._openSyncConflictDialog({ ...INFO });
@@ -1405,7 +1405,7 @@ describe('disabled states: local payload too large (D6)', () => {
     expect(document.activeElement.id).toBe('sync-conflict-use-cloud');
   });
 
-  it('(6, I4) a network failure on use-cloud shows the inline error next to the limit note; reopening clears only the error', async () => {
+  it('a network failure on use-cloud shows the inline error next to the limit note; reopening clears only the error', async () => {
     const { fb } = setup();
     globalThis.items = HUGE_ITEMS();
     globalThis.fbIsSignedIn = vi.fn(() => true);
@@ -1433,7 +1433,7 @@ describe('disabled states: local payload too large (D6)', () => {
     }
   });
 
-  it('(7, I4) langchange re-renders the limit note in the new language', () => {
+  it('langchange re-renders the limit note in the new language', () => {
     const { fb, t } = setup();
     globalThis.items = HUGE_ITEMS();
     fb._openSyncConflictDialog({ ...INFO });
@@ -1445,7 +1445,7 @@ describe('disabled states: local payload too large (D6)', () => {
     expect(isHidden('sync-conflict-limit')).toBe(false);
   });
 
-  it('(7, I4) langchange re-renders the cloud empty line in the new language', () => {
+  it('langchange re-renders the cloud empty line in the new language', () => {
     const { fb, t } = setup();
     fb._openSyncConflictDialog({ ...INFO, cloudState: 'empty' });
     $('sync-conflict-cloud-empty').textContent = 'stale-language text';
@@ -1455,7 +1455,7 @@ describe('disabled states: local payload too large (D6)', () => {
     expect($('sync-conflict-cloud-empty').textContent).toBe('dialog.syncConflict.cloudEmpty');
   });
 
-  describe('(8) choose-local returning payload-too-large (fallback, m-9)', () => {
+  describe('choose-local returning payload-too-large (fallback)', () => {
     function arrangeTooLarge() {
       const ctx = setup();
       globalThis.fbIsSignedIn = vi.fn(() => true);
@@ -1517,7 +1517,7 @@ describe('disabled states: local payload too large (D6)', () => {
     });
   });
 
-  it('(8b) a throwing snapshot counts as not too large and the dialog still opens', () => {
+  it('a throwing snapshot counts as not too large and the dialog still opens', () => {
     const { fb } = setup();
     globalThis._buildSyncSnapshot = vi.fn(() => { throw new Error('boom'); });
     expect(fb._localPayloadTooLarge()).toBe(false);
@@ -1528,12 +1528,12 @@ describe('disabled states: local payload too large (D6)', () => {
   });
 });
 
-describe('disabled states: cloud absent and too large together (D6, Q2)', () => {
-  it('(9) both choices disabled, body text explains, limit note hidden, focus on defer; defer and sign-out stay usable', () => {
+describe('disabled states: cloud absent and too large together', () => {
+  it('both choices disabled, body text explains, limit note hidden, focus on defer; defer and sign-out stay usable', () => {
     const { fb } = setup();
     globalThis.items = HUGE_ITEMS();
     // An ordinary conflict whose cloud was deleted (the account switch's empty cloud is its own
-    // variant since addendum B 0.9, below); the sign-out row is shown as on a switch.
+    // variant, below); the sign-out row is shown as on a switch.
     fb._openSyncConflictDialog({ ...INFO, cloudState: 'not-found' });
     $('sync-conflict-signout-row').classList.remove('hidden');
     expectStateDisabled('sync-conflict-use-cloud', 'sync-conflict-cloud-empty');
@@ -1544,12 +1544,12 @@ describe('disabled states: cloud absent and too large together (D6, Q2)', () => 
     expect($('sync-conflict-defer').disabled).toBe(false);
     expect($('sync-conflict-signout').disabled).toBe(false);
     expect(isHidden('sync-conflict-signout-row')).toBe(false);
-    // (回) regression guard: no title tooltip (Q2); never set by the code.
+    // Regression guard: no title tooltip; never set by the code.
     expect($('sync-conflict-use-local').hasAttribute('title')).toBe(false);
     expect($('sync-conflict-use-cloud').hasAttribute('title')).toBe(false);
   });
 
-  // Addendum B 0.9 (R3-9): the switch-empty variant has its own too-large text; "bring the current
+  // The switch-empty variant has its own too-large text; "bring the current
   // shortcuts" is disabled and described by it, "start blank" stays usable.
   it('the switch-empty dialog keeps the too-large explanation', () => {
     const { fb } = setup();
@@ -1562,7 +1562,7 @@ describe('disabled states: cloud absent and too large together (D6, Q2)', () => 
     expect(document.activeElement.id).toBe('sync-conflict-use-cloud');
   });
 
-  it('(9) the defer link still closes the dialog in that state', () => {
+  it('the defer link still closes the dialog in that state', () => {
     const { fb } = setup();
     globalThis.items = HUGE_ITEMS();
     fb._openSyncConflictDialog({ ...INFO, cloudState: 'empty' });
@@ -1622,11 +1622,11 @@ describe('disabled states: markup and wording', () => {
   });
 });
 
-// ── The first sign-in's import ask (plan addendum A2-7; Stage 4 Task 3 removed 「暂不同步」) ──
+// ── The first sign-in's import ask ──
 // The conflict dialog's own variant for kind 'import' without an account switch: the import is the
 // one button of the actions row (primary, alone) and "decide later" the only footer link; no "use
 // cloud", no sign-out row, its own title and text. The switch variant keeps its controls.
-describe('the first sign-in import ask variant (A2-7)', () => {
+describe('the first sign-in import ask variant', () => {
   const ASK = { ...INFO, kind: 'import', isAccountSwitch: false, cloudState: 'not-found', cloudShortcutCount: 0, cloudFolderCount: 0 };
   const SWITCH_ASK = { ...ASK, isAccountSwitch: true };
   const titleKey = () => $('sync-conflict-title-text').dataset.i18n;

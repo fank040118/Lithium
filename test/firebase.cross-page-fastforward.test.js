@@ -2,14 +2,15 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import { seedStoreRecords } from './helpers/seedStoreRecords.js';
 import * as S from './characterization/support.js';
 
-// Ruling R-DC1 (bug "drag in A, then drag in B -> 本地与云端数据不一致"): two signed-in
-// newtab pages of one profile against the cloud double and the real broker, fake clock.
-//  - R-DC1: an upload whose page holds a stale in-memory baseline (another page of this profile
+// Cross-page fast-forward (the bug: drag in page A, then drag in page B, left local and cloud data
+// inconsistent): two signed-in newtab pages of one profile against the cloud double and the real
+// broker, fake clock.
+//  - An upload whose page holds a stale in-memory baseline (another page of this profile
 //    uploaded since) fast-forwards when the cloud is exactly the stored synced version and the local
 //    record descends from it, instead of comparing contents and raising a false conflict. A real
 //    third-device change and the explicit compares (manual pull / upload, choose-cloud) still compare.
-//  - stage 4 retired R-DC2 / R-DC3: the pending is stored and shared, and a choice on any page clears
-//    it for all of them (see the describe of the stored pending below).
+//  - The pending is stored and shared, and a choice on any page clears it for all of them (see the
+//    describe of the stored pending below).
 vi.setConfig({ testTimeout: 30000 });
 
 const L1 = { id: 'l1', type: 'link', name: 'One', url: 'https://one.example/', size: '1x1' };
@@ -27,7 +28,7 @@ const hintShown = (page) => !page.document.getElementById('sync-conflict-hint').
 
 afterEach(() => S.assertWorldsClean());
 
-// Stage 3b A1-5: refresh() also reports a changed sync view ({ type: 'sync', source: 'refresh' }),
+// refresh() also reports a changed sync view ({ type: 'sync', source: 'refresh' }),
 // which the page adopts. The tests of a stale in-memory baseline hold that adoption back for the
 // refresh, so the page takes in the other page's data record but its memory stays stale.
 const REFRESH_DATA_ONLY = `(async () => {
@@ -68,7 +69,7 @@ function gateNextPatch(world) {
 }
 
 // Real Firestore omits `fields` for a document without any; the cloud double sends `fields: {}`.
-// While armed, a GET of a field-less document is answered without the key (spec §7.3 'empty').
+// While armed, a GET of a field-less document is answered without the key.
 function omitEmptyFields(world) {
   const orig = world.cloud.fetch;
   world.cloud.fetch = (url, options = {}) => {
@@ -97,7 +98,7 @@ async function advanceUntil(world, cond, { stepMs = 10, maxMs = 20000 } = {}) {
   if (!cond()) throw new Error('advanceUntil: condition not reached');
 }
 
-describe('R-DC1: cross-page descendant fast-forward', () => {
+describe('cross-page descendant fast-forward', () => {
   // The user's report: an earlier round ended with B uploading, so A's in-memory baseline is stale;
   // then A drags, B drags shortly after, A's debounced upload runs first.
   it.each([300, 1000, 1500, 2500])('B uploaded last, A edits, B edits %i ms later: no conflict, both edits uploaded', async (gap) => {
@@ -138,9 +139,11 @@ describe('R-DC1: cross-page descendant fast-forward', () => {
     expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
   });
 
-  // Stage 3b A3-1: the §8 re-read no longer sends a stale memory to a recovery pull; the upload's I4
-  // read adopts the stored view by D5c and PATCHes against it, with no GET.
-  it('stale in-memory baseline (sync events missed): D5c adopts the stored view and the PATCH succeeds', async () => {
+  // The early guard re-read no longer sends a stale memory to a recovery pull; the upload's
+  // in-lock re-read right before the payload adopts the stored view (the adoption rule: no pending of
+  // this session, no hold or quarantine, a valid baseline, the synced record or a descendant of it)
+  // and PATCHes against it, with no GET.
+  it('stale in-memory baseline (sync events missed): the stored view is adopted and the PATCH succeeds', async () => {
     const { world, pages: [a, b] } = await signedInPages(2);
     // A misses B's storage events, so its memory keeps the old baseline and synced cid.
     world.storage.dropEvents(a.id, 1000);
@@ -161,7 +164,7 @@ describe('R-DC1: cross-page descendant fast-forward', () => {
     expect(storedSync(world).syncedCid).toBe(storedRecord(world).cid);
   });
 
-  // Stage 3b A2-1 (D16): another page can no longer upload while A's PATCH is in flight; its upload
+  // Another page can no longer upload while A's PATCH is in flight; its upload
   // waits for the sync lock A's task holds and follows A's (the former 400-and-fast-forward race).
   it('another page\'s upload waits for an upload in flight and lands on top of it', async () => {
     const { world, pages: [a, b] } = await signedInPages(2);
@@ -250,7 +253,7 @@ describe('R-DC1: cross-page descendant fast-forward', () => {
 
   // A dirty descendant of the stored synced version, cloud == that version, stale memory: eligible for
   // the fast-forward. The pulls below (manual pull, choose-cloud) are explicit compares; a manual
-  // upload is not (since stage 3b A3-1, see below).
+  // upload is not (see below).
   async function eligibleState() {
     const { world, pages: [a, b] } = await signedInPages(2);
     world.storage.dropEvents(a.id, 1000);
@@ -271,11 +274,10 @@ describe('R-DC1: cross-page descendant fast-forward', () => {
     expect(cloudNames(world)).toEqual(['One', 'FromB']);
   });
 
-  // Rule since stage 3b (A3-1 / n-2, Task 3 review ruling; replaces R-DC1's "manual upload still
-  // compares"): a manual upload of a record that descends from the stored synced version is not an
-  // explicit compare. It adopts the stored view by D5c and uploads against the stored baseline, as
+  // A manual upload of a record that descends from the stored synced version is not an
+  // explicit compare. It adopts the stored view (the adoption rule) and uploads against the stored baseline, as
   // with a current memory; only a rejected PATCH compares (compareWhenClean on its recovery pull).
-  it('manual upload of a descendant record no longer compares: it adopts the stored view by D5c and uploads', async () => {
+  it('manual upload of a descendant record does not compare: it adopts the stored view and uploads', async () => {
     const { world, a } = await eligibleState();
     const req0 = world.cloud.requests.length;
     await S.runSettled(world, a, 'syncToCloud({ force: true })');
@@ -311,7 +313,7 @@ describe('R-DC1: cross-page descendant fast-forward', () => {
     expect(memBaseline(a)).toBe(before);
   });
 
-  it('no fast-forward while a fork is uncompared (D29)', async () => {
+  it('no fast-forward while a fork is uncompared', async () => {
     const { world, a } = await eligibleState();
     // Stands in for the store's fork event (the counter its handler bumps).
     a.run('_forkSeq += 1');
@@ -336,7 +338,7 @@ describe('R-DC1: cross-page descendant fast-forward', () => {
     const req0 = world.cloud.requests.length;
     await S.runSettled(world, a, editItem('l1', { name: 'FromA' }));
     await world.clock.advance(S.DEBOUNCE_MS * 3);
-    // Stage 3b A0-6 item 6: the upload task judges the switch from its in-lock storage read (the
+    // The upload task judges the switch from its in-lock storage read (the
     // stored view names another account): an automatic upload is switch-pending, sends nothing.
     expect(opsSince(world, req0)).toEqual([]);
     expect(conflictOf(a)).toBeNull();
@@ -360,17 +362,13 @@ describe('R-DC1: cross-page descendant fast-forward', () => {
   });
 });
 
-// Stage 4 (plan addendum A1, S2): one pending per profile, stored in the sync record, every page
-// mirroring it. A choice on any page clears it in the same write as its landing or upload, and every
-// page follows that. Rulings R-DC2 / R-DC3 (each page inferring from a stored baseline and synced cid
-// that another page had settled its own private conflict) and R-DC2's store gate are retired: a view
-// write that leaves the pending in place settles nothing, whatever its baseline. Their former tests:
-//  - "B uploads a record A has moved past: A's conflict stays", "through the data event", "an equal /
-//    older baseline ... clears / keeps", the R-DC3 pair and "the store gate" judged that inference;
-//    the cases below replace them with the stored pending's own clearing.
-describe('stage 4: one stored pending shared by every page', () => {
+// One pending per profile, stored in the sync record, every page mirroring it. A choice on any page
+// clears it in the same write as its landing or upload, and every page follows that. A page does not
+// infer from a stored baseline and synced cid that another page had settled its own private
+// conflict: a view write that leaves the pending in place settles nothing, whatever its baseline.
+describe('one stored pending shared by every page', () => {
   // A third device moved the cloud; the edit's upload (whichever page's debounce ran it) records the
-  // pending and opens the dialog on that page only (A1-7): `a` below is that page, `b` the other one,
+  // pending and opens the dialog on that page only: `a` below is that page, `b` the other one,
   // which mirrors it, and whose manual upload sends nothing (conflict-pending) and opens B's dialog.
   async function bothInConflict() {
     const { world, pages } = await signedInPages(2);
@@ -388,7 +386,7 @@ describe('stage 4: one stored pending shared by every page', () => {
     expect(opsSince(world, req0)).toEqual([]);
     expect(conflictOf(b)).toEqual(conflictOf(a));
     expect(storedSync(world).pending.id).toBe(conflictOf(a).id);
-    expect(dialogOpen(b)).toBe(true); // a manual trigger re-opens the kept pending (A1-3)
+    expect(dialogOpen(b)).toBe(true); // a manual trigger re-opens the kept pending
     return { world, a, b };
   }
 
@@ -434,7 +432,7 @@ describe('stage 4: one stored pending shared by every page', () => {
     expect(cloudNames(world)).toEqual(['FromB', 'Remote']);
   });
 
-  // The former R-DC2 inference is gone: a view write of this account that leaves the pending in
+  // A view write of this account that leaves the pending in
   // place (whatever its baseline, and with the synced cid on this page's record) settles nothing.
   it.each([
     ['newer', () => '2099-01-01T00:00:00.000001Z'],
@@ -479,7 +477,7 @@ describe('_syncViewSeq: an overlapped sync-view read', () => {
     const { world, pages: [a, b] } = await signedInPages(2);
     const t0 = memBaseline(a);
     // A's next sync-view read is held after it resolved (with the T0 view). LithiumStore is frozen,
-    // so the page's own wrapper (a global function binding, _readSyncViewResult since stage 3a Task 2)
+    // so the page's own wrapper (a global function binding, _readSyncViewResult)
     // is swapped for this one read.
     a.run(`(() => {
       const orig = _readSyncViewResult;
@@ -561,7 +559,7 @@ describe('_afterSyncEvent: the overlapped-read retry', () => {
   });
 });
 
-describe('R-DC1 direction 2: store gates', () => {
+describe('store gates on adopting another page\'s sync view', () => {
   it('a quarantined page does not adopt another page\'s sync view', async () => {
     const world = S.newWorld();
     const doc = world.cloud.setDoc(S.UID, S.docFields([L1, L2]));

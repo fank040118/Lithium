@@ -9,15 +9,15 @@ import {
 } from './helpers/setupSignedInFirebase.js';
 import { canonLink } from './helpers/canonicalItems.js';
 
-// Canonical fixtures (canonLink items, grid 8 on both sides): since stage 1 Task 5 firebase.js
-// compares and lands through LithiumNormalize (spec §4.6) instead of an identity fallback when
+// Canonical fixtures (canonLink items, grid 8 on both sides): firebase.js
+// compares and lands through LithiumNormalize instead of an identity fallback when
 // app.js is not loaded, so a reshaped value would be re-uploaded.
 async function setupSignedInFirebase(fb, options) {
   const result = await setupSignedInFirebaseBase(fb, { gridColumns: 8, ...options });
   return result;
 }
 
-// Spec §7.1/§7.2/§7.4: every cloud operation runs in one serial executor.
+// Every cloud operation runs in one serial executor.
 // Tasks run strictly one at a time, auto tasks of the same kind merge while
 // queued, and a session reset drops queued work and stale debounce timers.
 
@@ -365,7 +365,7 @@ describe('serial sync queue', () => {
     await expect(upload).rejects.toMatchObject({ code: 'auth' });
     await expect(queued).resolves.toBe(false);
     expect(fb.fbIsSignedIn()).toBe(false);
-    // Stage 2 Task 14 (spec §17 row 10): the sign-out made the stored baseline Unknown; nothing revived it.
+    // The sign-out made the stored baseline Unknown; nothing revived it.
     expect((await globalThis.LithiumStore.readSyncView()).view.baseline).toEqual({ kind: 'unknown' });
     expect(count(log, 'GET')).toBe(0);
 

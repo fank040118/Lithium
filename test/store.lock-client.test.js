@@ -4,8 +4,8 @@ import { createWorld } from './helpers/world.js';
 // World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
 vi.setConfig({ testTimeout: 30000 });
 
-// Page-side lock client (spec 4.4 lease rules 1-3 and 6, 降级, n2, n3, n7; plan stage 2 Task 5),
-// loaded into stage-0 world pages next to lock-params.js and talking to the real background.js on
+// Page-side lock client (lease bookkeeping, guardedWrite, unsettled writes and degradation),
+// loaded into shared test world pages next to lock-params.js and talking to the real background.js on
 // the fake clock. Each page wraps chrome.runtime so the test sees every message the client sends
 // (T.sent) and can hold back acks (T.holdAcks) to cross them with grants.
 
@@ -125,12 +125,12 @@ async function finish(page, name) {
   await flush();
 }
 
-describe('A1: no write after the lease ran out', () => {
+describe('no write after the lease ran out', () => {
   for (const [label, order] of [
     ['A (get callback first)', ['storage-resolve', 'port-disconnect']],
     ['B (onDisconnect first)', ['port-disconnect', 'storage-resolve']],
   ]) {
-    it(`A1: frozen past L, get callback before onDisconnect, guardedWrite does not call fn and throws lock-lost — order ${label}`, async () => {
+    it(`frozen past L, get callback before onDisconnect, guardedWrite does not call fn and throws lock-lost — order ${label}`, async () => {
       startWorld('a1');
       const { L_MS, Q_MS } = params();
       const a = await openClientPage();
@@ -161,7 +161,7 @@ describe('A1: no write after the lease ran out', () => {
   }
 });
 
-describe('lease bookkeeping (rule 1)', () => {
+describe('lease bookkeeping', () => {
   it('grant sets lastSentAt to the request send time', async () => {
     startWorld('sent-time');
     const { L_MS, DELTA_MS } = params();
@@ -189,7 +189,7 @@ describe('lease bookkeeping (rule 1)', () => {
     expect(sent(a, 'release').map((m) => m.grantId)).toEqual([result(a, 'g').grantId]);
   });
 
-  it('I1: ack for a heartbeat sent while queued does not invalidate a later grant', async () => {
+  it('ack for a heartbeat sent while queued does not invalidate a later grant', async () => {
     startWorld('i1-cross');
     const { H_MS } = params();
     const a = await openClientPage();
@@ -222,7 +222,7 @@ describe('lease bookkeeping (rule 1)', () => {
     expect(sent(a, 'heartbeat').at(-1).grantIds).toEqual([result(a, 'g').grantId]);
   });
 
-  it('I1: invalidation is one-way, a late ack listing the grant does not revive it, grant leaves heartbeats and is released after settle', async () => {
+  it('invalidation is one-way, a late ack listing the grant does not revive it, grant leaves heartbeats and is released after settle', async () => {
     startWorld('i1-oneway');
     const { H_MS, L_MS, DELTA_MS } = params();
     const a = await openClientPage();
@@ -261,7 +261,7 @@ describe('lease bookkeeping (rule 1)', () => {
     expect((await acquire(a, 'g2', 'data', 'ha2')).status).toBe('granted');
   });
 
-  it('n2: system suspend advancing only the wall clock invalidates the lease', async () => {
+  it('system suspend advancing only the wall clock invalidates the lease', async () => {
     startWorld('n2');
     const a = await openClientPage();
     await acquire(a, 'g', 'data', 'ha');
@@ -321,8 +321,8 @@ describe('lease bookkeeping (rule 1)', () => {
   });
 });
 
-describe('degradation (spec 4.4 降级)', () => {
-  it('n7: M consecutive missing acks make the client unavailable', async () => {
+describe('degradation', () => {
+  it('M consecutive missing acks make the client unavailable', async () => {
     startWorld('n7');
     const { H_MS, M_MISSES } = params();
     expect(M_MISSES).toBe(3);
@@ -370,7 +370,7 @@ describe('degradation (spec 4.4 降级)', () => {
     // M acks lost: unavailable at the heartbeat after the M-th miss window; the client closes its
     // own port and, because a write is in flight, says hello again in the same instant. The write
     // goes out at 2H, so it is younger than L - delta at downAt (an older one would already have
-    // taken its grant out of the heartbeats, R-T15a, and no miss would be counted).
+    // taken its grant out of the heartbeats, and no miss would be counted).
     world.runtime.dropNext('toPage', M_MISSES);
     await advanceTo(t0 + 2 * H_MS);
     await write(a, 'w', ['d']); // in flight
@@ -503,7 +503,7 @@ describe('degradation (spec 4.4 降级)', () => {
   });
 });
 
-describe('rule 3: guardedWrite decides after the pre-write heartbeat (ruling R-T5a)', () => {
+describe('guardedWrite decides after the pre-write heartbeat', () => {
   // A grant whose request waited in the queue longer than L - delta arrives already past the local
   // lease; guardedWrite asks the broker before deciding.
   async function longQueuedGrant(seed) {
@@ -584,7 +584,7 @@ describe('rule 3: guardedWrite decides after the pre-write heartbeat (ruling R-T
   });
 });
 
-describe('unsettled writes (rule 6, n3)', () => {
+describe('unsettled writes', () => {
   it('disconnect with an unsettled write reconnects at once and reports unsettledGrant, then settled', async () => {
     startWorld('unsettled');
     const a = await openClientPage();
@@ -599,7 +599,7 @@ describe('unsettled writes (rule 6, n3)', () => {
     await flush();
     const hellos = sent(a, 'hello');
     expect(hellos).toHaveLength(2);
-    // The data grant is named even though the write also holds the sync grant (m5).
+    // The data grant is named even though the write also holds the sync grant.
     expect(hellos[1]).toMatchObject({
       at: killedAt,
       unsettled: true,
@@ -654,7 +654,7 @@ describe('unsettled writes (rule 6, n3)', () => {
   });
 });
 
-describe('R-LOCK8: a write in flight past L - delta stops renewing its grants (ruling R-T15a)', () => {
+describe('a write in flight past L - delta stops renewing its grants', () => {
   it('the grant leaves the heartbeats at L - delta of the write, the broker hands the lock on after L + Q, release waits for the write', async () => {
     startWorld('rlock8-stop');
     const { H_MS, L_MS, DELTA_MS, Q_MS } = params();
@@ -760,7 +760,7 @@ describe('lock order and cancellation', () => {
     expect((await acquire(a, 'x2', 'data', 'h1')).code).toBe('lock-order');
     expect(requests()).toBe(before);
 
-    // Queued (not held) sync: the same holder may not ask for data yet (R-T2a), nor for sync again.
+    // Queued (not held) sync: the same holder may not ask for data yet, nor for sync again.
     await acquire(b, 'sb', 'sync', 'hb');
     await acquire(a, 's2', 'sync', 'h2');
     expect(result(a, 's2').status).toBe('pending');

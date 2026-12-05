@@ -10,7 +10,7 @@ import * as S from './characterization/support.js';
 // World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
 vi.setConfig({ testTimeout: 30000 });
 
-// Stage 3b A2-5 (S4): the re-landing after a cloud quarantine's consent (ruling R-T13c) is the
+// The re-landing after a cloud quarantine's consent is the
 // automatic 'reland' sync task, decided by any signed-in page from storage, and marked done by
 // cloudRelandAt in the same write as the re-landing (or an upload that sent the content).
 
@@ -134,7 +134,7 @@ describe('the reland task (single page, real store)', () => {
 
   it('a local-origin consent queues no reland', async () => {
     // The local lossy record is a dirty rebuilt chain already: uploaded as an edit (any page doing
-    // so is stage 3b Task 4, A4-3), never re-landed.
+    // so), never re-landed.
     const b = await bootLocked({ seed: consentedSeed({ quarantine: consentedCloud({ origin: 'local' }), dirty: true }) });
     const cid = b.storage._data.lithium_data.cid;
     await globalThis._maybeReland();
@@ -201,7 +201,7 @@ describe('the reland task across pages (world)', () => {
   });
 });
 
-describe('the reland retry (review 1 m3)', () => {
+describe('the reland retry', () => {
   afterEach(disposeLockedBoot);
 
   it('busy re-landings arm one backoff timer, cleared by a session reset', async () => {
@@ -209,7 +209,7 @@ describe('the reland retry (review 1 m3)', () => {
     await tick(20);
     await idle(b); // fbInit's re-landing ran
     // That re-landing leaves a dirty descendant with the real-time upload debounce armed; under load
-    // the debounced upload would fire mid-test and re-land on its own (review m1). Upload it now.
+    // the debounced upload would fire mid-test and re-land on its own. Upload it now.
     await b.fb.syncToCloud();
     await idle(b);
     expect(b.fb._isDirty()).toBe(false);

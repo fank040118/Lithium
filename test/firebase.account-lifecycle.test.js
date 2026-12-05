@@ -123,7 +123,7 @@ describe('fbRefreshEmailVerifiedStatus', () => {
     expect(lookupCalls).toBe(1);
     // Initial _getToken() + the forced re-fetch after the verified branch.
     expect(secureCalls).toBe(2);
-    // A2-9: stored through updateAuth in the same session.
+    // Stored through updateAuth in the same session.
     expect(storage._data.lithium_auth).toMatchObject({ emailVerified: true, sessionId: 'seed-session', uid: 'uid-1' });
     expect(globalThis.LithiumStore.calls.updateAuth.some((c) => c.next.emailVerified === true
       && c.expectSessionId === 'seed-session' && c.newSession === false)).toBe(true);
@@ -182,11 +182,11 @@ describe('fbSignOut', () => {
     await expect(fb.fbSignOut()).resolves.toBeUndefined();
 
     expect(fb.fbIsSignedIn()).toBe(false);
-    // Stage 3a Task 2: the store writes the signed-out record, then removes the legacy keys.
+    // The store writes the signed-out record, then removes the legacy keys.
     expect(storage._data.lithium_auth).toMatchObject({ signedOut: true });
     expect(removeSpy).toHaveBeenCalledTimes(1);
     expect(removeSpy.mock.calls[0][0]).toEqual(['_fb_refresh', '_fb_uid', '_fb_email_verified', '_fb_email']);
-    // The baseline goes Unknown in the same write (spec §17 row 10).
+    // The baseline goes Unknown in the same write.
     expect(storage._data.lithium_sync).toMatchObject({ baseline: { kind: 'unknown' } });
   });
 
@@ -228,7 +228,7 @@ describe('fbSignOut', () => {
 
   it('resets the in-memory cloud baseline on sign out so a later pull is not skipped', async () => {
     const fb = loadFirebaseModule();
-    // Canonical item: landings go through LithiumNormalize since stage 1 Task 5 (spec §4.6).
+    // Canonical item: landings go through LithiumNormalize.
     const cloudItems = [canonLink('account-b-cloud')];
     // 登出前的内存基线与云端文档同一版本；不随登出清零的话下面的拉取会被快路径跳过
     const { storage } = await setupSignedInFirebase(fb, {

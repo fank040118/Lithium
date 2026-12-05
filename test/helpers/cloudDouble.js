@@ -1,6 +1,6 @@
 import { preconditionOf, preconditionViolations } from './setupSignedInFirebase.js';
 
-// Cloud double (spec §10.1): Firebase Auth REST + Firestore REST for ONE settings document per uid
+// Cloud double: Firebase Auth REST + Firestore REST for ONE settings document per uid
 // (users/{uid}/data/settings), shared by every simulated page through a single instance. It enforces
 // the same write-precondition semantics as real Firestore (currentDocument.exists / .updateTime) and
 // keeps its documents as Firestore typed values, so the bytes a page sends are what gets stored.
@@ -16,7 +16,7 @@ import { preconditionOf, preconditionViolations } from './setupSignedInFirebase.
 
 export const FAIL_OPS = ['GET', 'PATCH', 'DELETE', 'token', 'signIn', 'signUp', 'lookup', 'deleteAccount', 'sendOobCode'];
 
-// Fields firebase.js stores as JSON strings (spec appendix A); decoded by getDoc.
+// Fields firebase.js stores as JSON strings; decoded by getDoc.
 const JSON_FIELDS = new Set(['items', 'engines', 'clocks']);
 const DOC_PATH = /\/documents\/(users\/([^/]+)\/data\/settings)$/;
 const DEFAULT_STATUS = {
@@ -122,7 +122,7 @@ export function createCloudDouble({
     return formatMicros(lastMicros);
   }
 
-  // Whole-document replace. An identical write is a no-op that keeps updateTime (cloud-sync T7).
+  // Whole-document replace. An identical write is a no-op that keeps updateTime, like Firestore.
   function writeDoc(forUid, fields) {
     const cur = docs.get(forUid);
     if (cur && stableStringify(cur.fields) === stableStringify(fields)) return cur;
@@ -144,7 +144,7 @@ export function createCloudDouble({
     const hasT = params.has('currentDocument.updateTime');
     const hasE = params.has('currentDocument.exists');
     if (!hasT && !hasE) {
-      preconditionViolations.push({ url }); // I3: asserted by the global guard
+      preconditionViolations.push({ url }); // asserted by the global guard
       return null;
     }
     if (hasT && hasE) return fsError(400, 'INVALID_ARGUMENT', 'Only one precondition may be set.');

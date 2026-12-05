@@ -246,7 +246,7 @@ describe('syncToCloud', () => {
 
       // 迟到的响应不得覆写切换信号与云端时间戳
       expect(storedBaseUid(storage)).toBe(uid);
-      // Stage 2 Task 14 (spec §17 row 10): the sign-out left the stored baseline Unknown.
+      // The sign-out left the stored baseline Unknown.
       expect((await globalThis.LithiumStore.readSyncView()).view.baseline).toEqual({ kind: 'unknown' });
 
       // 下一次登录仍能识别账号切换并强制拉取 B 的云端快照
@@ -261,7 +261,7 @@ describe('syncToCloud', () => {
       expect(patches.filter((p) => p.url.includes('account-b'))).toEqual([]);
       // 迟到的 U1 簿记未落：切号基线仍指向 A，云端时间戳仍缺席
       expect(storedBaseUid(storage)).toBe(uid);
-      // Stage 2 Task 14 (spec §17 row 10): the sign-out left the stored baseline Unknown.
+      // The sign-out left the stored baseline Unknown.
       expect((await globalThis.LithiumStore.readSyncView()).view.baseline).toEqual({ kind: 'unknown' });
 
       // resolve tail：选「用云端」落地 B 快照、baseline 跟进到 B、零 PATCH 进 B
@@ -372,7 +372,7 @@ describe('syncToCloud', () => {
     });
     // The store is read-only: the last load failed, so the in-memory state holds
     // no real data. Uploading it would overwrite the real cloud document.
-    // (Stage 1 Task 5: the signal comes from LithiumStore.status(), spec §4.6.)
+    // (The signal comes from LithiumStore.status().)
     globalThis.LithiumStore = {
       status: () => ({ load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false }),
     };

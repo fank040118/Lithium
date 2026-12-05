@@ -8,9 +8,8 @@ import { granted } from './helpers/syncLockWrites.js';
 // World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
 vi.setConfig({ testTimeout: 30000 });
 
-// Stage 2 Task 8: commit / rebuild and the commit verdict (spec §4.3, §4.4 "授权失效后的 commit 判定";
-// D2–D4, D11, D14, D17, D26; review I3, I5, I10; review #2 I1, #3 I1, m1; check #4; addendum A
-// "unified predicate"; addendum C fresh / serialization rows; rulings F4, F6, F7, R-T5a).
+// Commit / rebuild and the commit verdict after a lost grant: a write's result must tell the caller
+// whether the record was actually written, and nothing is written outside a valid lock grant.
 
 let h; // bootV2 handle
 
@@ -45,11 +44,11 @@ const addItem = (id) => (draft) => { draft.items.push(link({ id, name: id.toUppe
 const stored = () => h.cs._data.lithium_data;
 const dataSets = () => h.setSpy.mock.calls.filter(([obj]) => 'lithium_data' in obj);
 // The commit's own locked read: lithium_data and the transit, nothing else.
-// The commit's locked read: lithium_data and the sync view keys (stage 3b: lithium_sync), no auth or quarantine.
+// The commit's locked read: lithium_data and the sync view keys (lithium_sync), no auth or quarantine.
 const isCommitRead = (keys) => Array.isArray(keys) && keys.includes('lithium_data') && keys.includes('lithium_sync')
   && !keys.includes('lithium_auth') && !keys.includes('lithium_quarantine');
 
-describe('commit results (§10.3 "commit 返回值")', () => {
+describe('commit results', () => {
   it('ok: one set of the next record, based on the locked read, snapshot and self event after release', async () => {
     const store = await loaded();
     let grantsAtEvent = null;
@@ -67,7 +66,7 @@ describe('commit results (§10.3 "commit 返回值")', () => {
     expect(store.snapshot().fields.items.map((i) => i.id)).toEqual(['l1', 'l2']);
     expect(Object.isFrozen(store.snapshot().anc)).toBe(true);
     expect(h.events).toEqual([{ type: 'data', source: 'self', kind: 'edit', cid: result.cid }]);
-    expect(grantsAtEvent).toBe(0); // D17: dispatched after the release
+    expect(grantsAtEvent).toBe(0); // dispatched after the release
     expect(h.client.grants()).toEqual([]);
   });
 
@@ -90,7 +89,7 @@ describe('commit results (§10.3 "commit 返回值")', () => {
     expect(h.client.grants()).toEqual([]);
   });
 
-  it('a throwing mutator is aborted(mutator-threw) with zero writes (D14)', async () => {
+  it('a throwing mutator is aborted(mutator-threw) with zero writes', async () => {
     const store = await loaded();
     expect(await store.commit(() => { throw new Error('bug'); })).toEqual({ status: 'aborted', reason: 'mutator-threw' });
     expect(h.writes()).toBe(0);
@@ -129,7 +128,7 @@ describe('commit results (§10.3 "commit 返回值")', () => {
     expect(h.writes()).toBe(0);
   });
 
-  it('commit before load resolves is refused (ruling F7: the commit part)', async () => {
+  it('commit before load resolves is refused', async () => {
     h = bootV2(atLevel({ lithium_data: record() }));
     expect(await h.store.commit(addItem('l2'))).toEqual({ status: 'read-only', readOnlyReason: null });
     const loading = h.store.load();
@@ -143,7 +142,7 @@ describe('commit results (§10.3 "commit 返回值")', () => {
     const store = await loaded(undefined, { waitTimeout: 50 });
     const other = await h.client.acquire('data', { holderId: 'other' });
     expect(await store.commit(addItem('l2'))).toEqual({ status: 'lock-timeout' });
-    expect(store.status()).toMatchObject({ readOnly: false, canWrite: true }); // D26: not read-only
+    expect(store.status()).toMatchObject({ readOnly: false, canWrite: true }); // lock-timeout is not read-only
     other.release();
     h.client.setUnavailable(true);
     expect(await store.commit(addItem('l2'))).toEqual({ status: 'lock-unavailable' });
@@ -162,7 +161,7 @@ describe('commit results (§10.3 "commit 返回值")', () => {
   });
 });
 
-describe('a write landing after the store turned read-only (Task 8 review Minor 5)', () => {
+describe('a write landing after the store turned read-only', () => {
   it('adopts nothing and dispatches no data event', async () => {
     const store = await loaded(undefined, {
       failures: { set: async (obj, real) => { await real(obj); store.failClosed(); } },
@@ -174,7 +173,7 @@ describe('a write landing after the store turned read-only (Task 8 review Minor 
   });
 });
 
-describe('commit over a record it cannot chain on (review I3)', () => {
+describe('commit over a record it cannot chain on', () => {
   it.each([
     ['deleted', undefined, 'record-invalid'],
     ['broken', { schema: 1, cid: 7 }, 'record-invalid'],
@@ -190,7 +189,7 @@ describe('commit over a record it cannot chain on (review I3)', () => {
     const result = await store.commit(mutator);
 
     expect(result).toEqual({ status: 'aborted', reason });
-    expect(mutator).not.toHaveBeenCalled(); // D11: never on defaults
+    expect(mutator).not.toHaveBeenCalled(); // never on defaults
     expect(h.writes()).toBe(0);
     const reloaded = await store.load(); // the reload commit started (shared in-flight load)
     if (reason === 'record-unsupported') {
@@ -202,8 +201,8 @@ describe('commit over a record it cannot chain on (review I3)', () => {
   });
 });
 
-describe('the commit verdict after a lost grant (§4.4; Review Focus 2)', () => {
-  it('own cid is registered before set so an early event is not reported as other-page (I10)', async () => {
+describe('the commit verdict after a lost grant', () => {
+  it('own cid is registered before set so an early event is not reported as other-page', async () => {
     const store = await loaded(undefined, {
       failures: { set: (obj, real) => { seenOwn = store.isOwnCid(obj.lithium_data.cid); return real(obj); } },
     });
@@ -281,20 +280,20 @@ describe('the commit verdict after a lost grant (§4.4; Review Focus 2)', () => 
     const result = await store.commit(addItem('l2'));
     expect(result).toEqual({ status: 'ok', cid: stored().cid, rev: 4 });
     expect(store.snapshot().cid).toBe(result.cid);
-    // One coherent event whose cid is the snapshot's (Task 8 hand-off, folded in Task 9).
+    // One coherent event whose cid is the snapshot's.
     expect(h.events).toEqual([{ type: 'data', source: 'self', kind: 'edit', cid: result.cid }]);
   });
 
   it('set resolved but cid missing from anc is write-unknown', async () => {
     const store = await loaded(undefined, loseGrantDuringSet(() => {
-      // Another page wrote over it without chaining on it (no fork event is observed: Task 9).
+      // Another page wrote over it without chaining on it (no fork event is observed).
       h.cs._data.lithium_data = record({ inc: 'other', rev: 9, cid: 'x9', base: 'c3', anc: ['x9', 'c3'] });
     }));
     const result = await store.commit(addItem('l2'));
     expect(result).toMatchObject({ status: 'write-unknown', rev: 4 });
     expect(result.forked).toBeUndefined();
     expect(h.events.some((e) => e.source === 'self')).toBe(false);
-    expect(store.snapshot().cid).toBe('x9'); // the refresh result is accepted (D9)
+    expect(store.snapshot().cid).toBe('x9'); // the refresh result is accepted
   });
 
   it('anc truncation counts as ok', async () => {
@@ -328,7 +327,7 @@ describe('the commit verdict after a lost grant (§4.4; Review Focus 2)', () => 
 });
 
 describe('rebuild', () => {
-  it('writes a new ancestor chain (kind rebuild) and no sync representation (D5a)', async () => {
+  it('writes a new ancestor chain (kind rebuild) and no sync representation', async () => {
     const sync = {
       schema: 1, inc: 'si', seq: 1, baseUid: null, baseline: { kind: 'unknown' }, syncedCid: 'c2',
       pending: null, hold: null, inflight: null, writer: 'p',
@@ -344,14 +343,14 @@ describe('rebuild', () => {
     expect(h.events).toEqual([{ type: 'data', source: 'self', kind: 'rebuild', cid: result.cid }]);
   });
 
-  it('unchanged content writes nothing (D3)', async () => {
+  it('unchanged content writes nothing', async () => {
     const store = await loaded();
     expect(await store.rebuild(record().fields)).toMatchObject({ status: 'unchanged' });
     expect(h.writes()).toBe(0);
   });
 });
 
-describe('every write sets base to the cid read inside the lock (D29 premise)', () => {
+describe('every write sets base to the cid read inside the lock', () => {
   // The page loaded c3; by the time of the write another page has written c4 on top.
   const moved = () => {
     h.cs._data.lithium_data = record({ rev: 4, cid: 'c4', base: 'c3', anc: ['c4', 'c3', 'c2'] });
@@ -381,7 +380,7 @@ describe('every write sets base to the cid read inside the lock (D29 premise)', 
 });
 
 describe('status and lock discipline', () => {
-  it('fresh status after the first commit follows the documented rule (ruling F4: stays fresh)', async () => {
+  it('fresh status after the first commit follows the documented rule (stays fresh)', async () => {
     h = bootV2();
     expect((await h.store.load()).load).toBe('fresh');
     expect(await h.store.commit(addItem('l2'))).toMatchObject({ status: 'ok' });
@@ -389,7 +388,7 @@ describe('status and lock discipline', () => {
     expect(h.store.snapshot().pristine).toBe(false);
   });
 
-  it('public write calls never nest a lock acquisition (review I5)', async () => {
+  it('public write calls never nest a lock acquisition', async () => {
     // The load's rebuild branch (lossy record) takes exactly one lock.
     h = bootV2({ lithium_data: record({ fields: { ...defaults(), items: [link(), { type: 'bogus' }] } }) });
     await h.store.load();
@@ -402,16 +401,16 @@ describe('status and lock discipline', () => {
     await granted(h.store).updateSync((v) => v, { sessionId: null });
     await h.store.prefs.set({ blur: 3 });
     await h.store.quarantine.resolve('continue');
-    // The sync lock the test takes for updateSync (stage 3b A2-4) is the caller's, not the store's.
+    // The sync lock the test takes for updateSync is the caller's, not the store's.
     expect(h.acquires.filter((a) => a.lock === 'data')).toHaveLength(3);
   });
 
-  it('no write ever happens while the lock client is unavailable (D26)', async () => {
+  it('no write ever happens while the lock client is unavailable', async () => {
     const store = await loaded({ lithium_data: record(), lithium_quarantine: { origin: 'local', droppedCount: 1, backupKey: null, consent: null, at: 1 } });
     h.client.setUnavailable(true);
     expect(await store.commit(addItem('l2'))).toEqual({ status: 'lock-unavailable' });
     expect(await store.rebuild({ ...defaults() })).toEqual({ status: 'lock-unavailable' });
-    // No sync lock to be had either: a grant the caller would hold stands in (stage 3b A2-4).
+    // No sync lock to be had either: a grant the caller would hold stands in.
     const syncGrant = Object.freeze({ lock: 'sync', holderId: 'sync-test', invalidated: false });
     expect(await store.replace({ ...defaults() }, { sessionId: null, expectedCid: 'c3', sync: (v) => v, syncGrant })).toEqual({ status: 'lock-unavailable' });
     expect(await store.updateSync((v) => v, { sessionId: null, syncGrant })).toEqual({ status: 'lock-unavailable' });
@@ -446,7 +445,7 @@ describe('status and lock discipline', () => {
     other.release();
   });
 
-  it('prefs.set after a lost grant: ok only when a re-read shows the write (review Minor 2, 3)', async () => {
+  it('prefs.set after a lost grant: ok only when a re-read shows the write', async () => {
     let clobber = false;
     const store = await loaded(undefined, {
       failures: {
@@ -482,7 +481,7 @@ describe('status and lock discipline', () => {
     expect(h.client.grants()).toEqual([]);
   });
 
-  it('prefs.set works on a read-failed page (P-L3)', async () => {
+  it('prefs.set works on a read-failed page', async () => {
     h = bootV2({ startpage_wallpaper_blur: 2 }, {
       failures: { get: (keys, real) => (keys.includes('lithium_data') ? Promise.reject(new Error('boom')) : real(keys)) },
     });
@@ -500,7 +499,7 @@ describe('status and lock discipline', () => {
   });
 });
 
-describe('writes during a pending initialization (review B1; review #2 I1, #3 I1, m1; check #4)', () => {
+describe('writes during a pending initialization', () => {
   const WAIT = 100;
   let other;
 
@@ -547,8 +546,8 @@ describe('writes during a pending initialization (review B1; review #2 I1, #3 I1
   });
 
   it.each([
-    // The caller's session is the one the pending plan shows (A1-4), which the in-lock
-    // initialization writes (A3-1b).
+    // The caller's session is the one the pending plan shows, which the in-lock
+    // initialization writes.
     ['replace', (store) => granted(store).replace({ ...defaults() }, { sessionId: store.readAuth().sessionId, expectedCid: 'not-the-migrated-cid', sync: (v) => v }), { status: 'local-changed' }],
     ['updateSync', (store) => granted(store).updateSync((v) => ({ ...v, baseUid: 'u1' }), { sessionId: store.readAuth().sessionId }), { status: 'ok' }],
     ['prefs.set', (store) => store.prefs.set({ blur: 3 }), 'ok'],
@@ -606,7 +605,7 @@ describe('writes during a pending initialization (review B1; review #2 I1, #3 I1
     expect(store.status()).toMatchObject({ load: 'ok', pendingInit: null });
   });
 
-  // Task 8 review I1: the in-lock initialization's write is refused (grant lost before the issue).
+  // The in-lock initialization's write is refused (grant lost before the issue).
   function loseGrantOnLockedInitRead(times) {
     let left = times;
     return {
@@ -683,7 +682,7 @@ describe('writes during a pending initialization (review B1; review #2 I1, #3 I1
   });
 });
 
-describe('two pages against the real broker (stage-0 world)', () => {
+describe('two pages against the real broker (shared test world)', () => {
   let world;
   afterEach(() => {
     if (world) world.assertNoErrors();
@@ -697,7 +696,7 @@ describe('two pages against the real broker (stage-0 world)', () => {
     return page;
   }
 
-  it('two fresh pages loading at once never overwrite the first page\'s committed edit (review I3)', async () => {
+  it('two fresh pages loading at once never overwrite the first page\'s committed edit', async () => {
     world = createWorld({ seed: 'two-fresh-pages' });
     world.startBackground();
     const a = await openStorePage();

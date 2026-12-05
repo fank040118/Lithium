@@ -135,7 +135,7 @@ describe('specificity', () => {
 });
 
 describe('STATE_SETS', () => {
-  it('预设与 brief 一致', () => {
+  it('状态预设的内容正确', () => {
     const names = (s) => [...s].sort();
     expect(names(REST)).toEqual([]);
     expect(names(HOVER)).toEqual(['hover']);

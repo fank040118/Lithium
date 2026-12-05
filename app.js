@@ -47,31 +47,30 @@ let clocks = [];
 let mainGridColumns = DEFAULT_MAIN_GRID_COLUMNS;
 let currentFolderId = null;
 let dragState = null;
-// UI state about items holds ids only (spec §4.7): the item is resolved from the mirror when it is
+// UI state about items holds ids only: the item is resolved from the mirror when it is
 // needed, and a write names the id, so another page's edits to other items are never carried back.
 let editingItemId = null;   // the item the edit modal edits; null while adding one
 // What the edit modal showed for that item when it opened ({ type, name, url, icon }); the form's
-// DOM is the draft, and a save commits only the fields that differ from this (spec §4.7).
+// DOM is the draft, and a save commits only the fields that differ from this.
 let editingShown = null;
-let editingParentId = null; // the folder an add opened inside a folder goes to (fixed at open, Q10)
+let editingParentId = null; // the folder an add opened inside a folder goes to (fixed at open)
 let itemToDeleteId = null;
 let contextTargetId = null;
 let pendingIcon = '';
 let tempClocks = [];
 let toastTimer = null;
 
-// Data persistence goes through LithiumStore only (D1: the store is the single
+// Data persistence goes through LithiumStore only (the store is the single
 // writer of the synced fields and the wallpaper prefs). The data globals below
 // (items, customEngines, selectedEngineId, clocks, mainGridColumns) are a
-// mirror of the store snapshot (D9), assigned by applySnapshot() from the
+// mirror of the store snapshot, assigned by applySnapshot() from the
 // store's events. Write entries submit a LithiumMutations mutator through
 // runCommit(); what the page then shows comes back as a `data` event. No
-// entry edits the mirror in place: items are changed by id (spec §4.7, D13).
+// entry edits the mirror in place: items are changed by id.
 
 // Read-only notices already shown in the current outage (one per notice key):
 // repeated blocked edits must not spam the user. Re-armed once the store can
-// write again (rearmReadOnlyNotices), so a later outage is announced too
-// (ruling R-FIN6).
+// write again (rearmReadOnlyNotices), so a later outage is announced too.
 const _readOnlyNoticesShown = new Set();
 
 // The store took a write, or says it can write again: the next refusal is a
@@ -82,7 +81,7 @@ function rearmReadOnlyNotices() {
 
 // Commits `mutator` (LithiumMutations) through the store; every result but
 // 'ok' is reported. The sync layer follows the store's own data event (the new
-// record's cid is what makes the state dirty, stage 2 Task 13).
+// record's cid is what makes the state dirty).
 // `hooks.onPreconditionFailed(result)`: the entry's own answer to an
 // aborted('precondition-failed') (the clock panel's overwrite / discard
 // question). Resolves the CommitResult.
@@ -93,7 +92,7 @@ async function runCommit(mutator, opts, hooks = {}) {
   } else {
     reportCommitResult(result, {
       // "Save again" re-runs the same mutator (a fresh commit at the queue tail), only for a mutator
-      // declared idempotent (ruling R-T11h): a whole-field replay would revert other tabs' edits.
+      // declared idempotent: a whole-field replay would revert other tabs' edits.
       onRetry: mutator.idempotent === true ? () => runCommit(mutator, opts, hooks) : null,
       onPreconditionFailed: hooks.onPreconditionFailed,
     });
@@ -101,11 +100,11 @@ async function runCommit(mutator, opts, hooks = {}) {
   return result;
 }
 
-// Aborts the user caused by acting on something another page changed (spec §4.4).
+// Aborts the user caused by acting on something another page changed.
 const TARGET_MISSING_REASONS = Object.freeze(['target-missing', 'parent-missing']);
 
-// The notice for a page that refuses writes, by why it is read-only (Task 11
-// read-only reason table). A lock client that can never reconnect (the
+// The notice for a page that refuses writes, by why it is read-only.
+// A lock client that can never reconnect (the
 // extension was reloaded or updated) needs a page reload whatever the reason.
 // null: no reason yet (the first load is still running), nothing to say.
 // `status`: the refused write's status. A lock-unavailable result on a page that
@@ -139,7 +138,7 @@ function showReadOnlyNotice(status) {
   showToast(t(key), 'error');
 }
 
-// Tells the user about a non-ok write result (ruling F22) and puts the page
+// Tells the user about a non-ok write result and puts the page
 // back on what the store holds: what an entry showed ahead of the commit (a
 // slider value, a dropped item) must not stay on screen when the write did not
 // land. Accepts a status string (prefs.set) or
@@ -185,12 +184,12 @@ function reportCommitResult(result, { onRetry = null, onPreconditionFailed = nul
   showToast(t('store.toast.writeFailed'), 'error');
 }
 
-// ---- Focus rule F (stage 4 Task 3; firebase.js has the same pair) ----
+// ---- Focus return for dialogs (firebase.js has the same pair) ----
 // The store dialog and the quarantine prompt return focus on close like the
 // sync-conflict dialog (firebase.js `_isFocusReturnTarget` /
 // `_restoreFocusAfterDialog`). Two copies with different names on purpose:
 // both files are classic scripts sharing the global scope, and each test loader
-// loads only one of them (todos/firebase-js-split.md, shared UI helpers).
+// loads only one of them (shared UI helpers).
 
 // An element focus can go back to: still in the document, enabled and not
 // inside a hidden subtree. Never the body.
@@ -214,15 +213,15 @@ function restoreFocusAfterDialog(returnTo, wasInside) {
   document.getElementById('left-sidebar-handle')?.focus();
 }
 
-// ---- Store dialog (Penpot 04 Dialogs, row · store: `dialog / delete` without icon) ----
+// ---- Store dialog ----
 // One alert dialog for the store's questions (write outcome unknown, clocks
 // changed elsewhere): the static #store-dialog-overlay with a secondary button
 // (always) and a primary one (optional). A new question replaces the one on
 // display. `key` identifies what it is about.
 let _storeDialog = null; // { key, spec } while shown
-let _storeDialogReturnTo = null; // focus before the dialog opened (focus rule F)
+let _storeDialogReturnTo = null; // focus before the dialog opened
 
-// Bound once (I3): a click runs the action of the question shown at that moment,
+// Bound once: a click runs the action of the question shown at that moment,
 // so a question replacing another never leaves two handlers on a button.
 function bindStoreDialogButtons() {
   for (const role of ['secondary', 'primary']) {
@@ -294,7 +293,10 @@ function hideStoreDialog() {
   restoreFocusAfterDialog(returnTo, wasInside);
 }
 
-// ---- Write outcome unknown and data forks (spec §4.4 commit verdict, D29; R5-n4) ----
+// ---- Write outcome unknown and data forks ----
+// A write whose outcome is unknown may not have been saved, or may have been overwritten by another
+// tab's late write. The user can save the change again. Once a fork is seen for it, the dialog says
+// the write was overwritten (the user can still save it again; the page does not restore it by itself).
 // cids this page already asked about, and writes it already told of a fork of: one notice each.
 const _writeUnknownCids = new Set();
 const _forkNoticeCids = new Set();
@@ -304,7 +306,7 @@ const writeUnknownKey = (cid) => `write-unknown:${cid}`;
 function showWriteUnknownDialog(result, onRetry) {
   const cid = result.cid || null;
   if (cid !== null) {
-    // One notice per write (spec §4.4): asked already, or its fork already told.
+    // One notice per write: asked already, or its fork already told.
     if (_writeUnknownCids.has(cid) || _forkNoticeCids.has(cid)) return;
     _writeUnknownCids.add(cid);
   }
@@ -324,9 +326,9 @@ function showWriteUnknownDialog(result, onRetry) {
   });
 }
 
-// A write of this page was overwritten by another one (fork, D29). The open
+// A write of this page was overwritten by another one (a fork). The open
 // question about that write switches to the fork copy; otherwise one toast per
-// overwritten write. A read-only page says nothing (ruling R-T11a): it cannot
+// overwritten write. A read-only page says nothing: it cannot
 // act on it and already shows its read-only notice.
 function handleForkEvent(event) {
   if (!event.mine || LithiumStore.status().readOnly) return;
@@ -479,8 +481,8 @@ let _gridColumnsPreview = null;
 
 // persist=false: the slider is still moving (`input`), only the preview changes
 // (the mirror keeps the stored value). persist=true: the drag ended (`change`):
-// commits the value once (spec §4.4 "continuous controls commit when the
-// operation ends"); the page follows the store's data event.
+// commits the value once (a continuous control commits when the operation
+// ends); the page follows the store's data event.
 // A drag that ends without a `change` event (the value went back to where it
 // started, e.g. 8 -> 11 -> 8) still ends: on pointerup / pointercancel / blur,
 // checked after the gesture's own `change` could have run, the page goes back
@@ -549,7 +551,7 @@ function clearDataGlobals() {
   mainGridColumns = DEFAULT_MAIN_GRID_COLUMNS;
 }
 
-// Page-side fail-closed (spec §17 row 28, review I1): the page could not adopt
+// Page-side fail-closed: the page could not adopt
 // the stored data, so the store goes read-only (page-failed) and the mirror is
 // emptied: nothing is written or synced from globals that do not hold the real
 // data. The caller re-renders when it needs to.
@@ -565,9 +567,9 @@ let _appliedSnapshot = null;
 // Maps the store's frozen snapshot onto the mirror globals (the only place they
 // are assigned). The snapshot is deep-frozen but this file mutates
 // items/engines/clocks in place (non-strict mode would silently ignore writes
-// to frozen objects, `push`/`splice` throw), so everything is deep-cloned
-// (review I4). No data (read-only after a failed read) empties the globals: no
-// default fallback (spec §9 stage 1), the page is read-only (D11).
+// to frozen objects, `push`/`splice` throw), so everything is deep-cloned. No data
+// (read-only after a failed read) empties the globals: there is no default fallback, and the
+// page is read-only.
 function applySnapshot(snapshot) {
   const fields = snapshot ? snapshot.fields : null;
   if (fields === null) {
@@ -587,7 +589,7 @@ async function loadAll() {
   applySnapshot(LithiumStore.snapshot());
 }
 
-// Everything on the page that shows the synced fields (D9: the values the store read).
+// Everything on the page that shows the synced fields (the values the store read).
 function renderDataViews() {
   applyMainGridColumns(_gridColumnsPreview ?? mainGridColumns);
   render();
@@ -598,7 +600,7 @@ function renderDataViews() {
 }
 
 // Re-assigns the mirror from the store's current snapshot and re-renders. Page-
-// side fail-closed (spec §17 row 28): a mapping that throws turns the store
+// side fail-closed: a mapping that throws turns the store
 // read-only (page-failed) and the page empty, so nothing is written or synced
 // from globals that do not hold the real data. `force`: also when the snapshot
 // is the one already applied (the mirror may have been edited in place).
@@ -617,7 +619,7 @@ function resyncFromStore({ force = false } = {}) {
   renderDataViews();
 }
 
-// Q10 (spec §4.7, §6.2): what is open on an item that is gone from the mirror
+// What is open on an item that is gone from the mirror
 // (removed by another page) closes with a notice, its edit discarded; an open
 // folder that is gone returns the page to the main grid. Only over data the
 // store holds: a page emptied by a failed read is read-only, nothing was removed.
@@ -637,10 +639,10 @@ function closeUiOnMissingTargets() {
   }
 }
 
-// Store events (spec §4.4 "通知"): `data` from any source and `status` (a
+// Store events: `data` from any source and `status` (a
 // recovery load or a read-only transition may change the snapshot without a
 // data event) re-sync the page; `prefs` re-reads the wallpaper (cross-page).
-// Another page's change (or a refresh) during a drag cancels the drag (§6.2):
+// Another page's change (or a refresh) during a drag cancels the drag:
 // the drop would be planned on a grid the user no longer sees.
 function handleStoreEvent(event) {
   if (event.type === 'fork') handleForkEvent(event);
@@ -656,9 +658,9 @@ function handleStoreEvent(event) {
 }
 
 // Wallpaper and its blur/dim effects are preferences, independent of the data
-// status (P-L3): they load even when the data read failed.
-// A failed preference read shows 0 / no wallpaper but says so (addendum C
-// prefs row): the effect sliders are then disabled so they cannot commit the
+// status: they load even when the data read failed.
+// A failed preference read shows 0 / no wallpaper but says so:
+// the effect sliders are then disabled so they cannot commit the
 // zeros over the stored values.
 let _prefsReadFailed = false;
 // The effect slider being dragged ('blur' | 'dim' | null): a prefs event during
@@ -691,7 +693,7 @@ async function loadPrefs() {
 }
 
 // A wallpaper changed by another page (or by this one) is applied without a
-// reload (review m14). A failed read keeps what the page shows.
+// reload. A failed read keeps what the page shows.
 async function refreshPrefsFromStore() {
   const prefs = await LithiumStore.prefs.get();
   if (prefs.readFailed) return;
@@ -704,14 +706,14 @@ async function refreshPrefsFromStore() {
   applyWallpaperEffects();
 }
 
-// Writes the wallpaper preference. Never throws (addendum C, review m9):
+// Writes the wallpaper preference. Never throws:
 // resolves prefs.set's status, the callers report it and roll back.
 function saveWallpaper() {
   return LithiumStore.prefs.set({ wallpaper });
 }
 
 // Commits only the effect whose slider was released (`key`: 'blur' | 'dim';
-// addendum C prefs row): a slider never writes the other value. Nothing is
+// a slider never writes the other value. Nothing is
 // committed after a failed preference read. Resolves the status ('read-failed'
 // when nothing was committed for that reason).
 async function saveWallpaperEffect(key) {
@@ -883,7 +885,7 @@ function addEngine() {
   return pending;
 }
 
-// Q14: an empty stored list is a real state the store keeps as-is; only the
+// An empty stored list is a real state the store keeps as-is; only the
 // display (and the settings panel's starting point) falls back to the default
 // clock. `clocks` itself is never assigned from here, so nothing is written back.
 function getDisplayClocks() {
@@ -1309,7 +1311,7 @@ async function handleWallpaperUpload(e) {
     // Not persisted: show what is stored (another tab may have saved one meanwhile).
     wallpaper = previous;
     await refreshPrefsFromStore().catch((err) => console.warn('[Lithium] Failed to re-read preferences:', err));
-    // A failed write of a large image is almost always the quota (addendum C, review m3).
+    // A failed write of a large image is almost always the quota.
     if (result === 'write-failed') showToast(t('toast.wallpaperSaveFailedQuota'), 'error');
     else reportCommitResult(result);
   }
@@ -1579,7 +1581,7 @@ function render() {
       const overlay = $('#folder-overlay');
       const wasHidden = overlay.classList.contains('hidden');
       overlay.classList.remove('hidden');
-      // A rename in progress keeps its input and typing (ruling R-T12b); the title is rendered
+      // A rename in progress keeps its input and typing; the title is rendered
       // again when it ends. A title replaced for any other reason abandons the rename.
       const keepTitle = !wasHidden && _folderRename !== null && _folderRename.folderId === folder.id && _folderRename.input.isConnected;
       if (!keepTitle) _folderRename = null;
@@ -1652,7 +1654,7 @@ function closeFolderWithAnimation() {
 const FOLDER_NAME_MAX_LEN = 50;
 
 // The folder rename in progress ({ folderId, input }) or null: while it lasts, render() leaves the
-// folder title alone, so another page's write does not wipe the typing (ruling R-T12b).
+// folder title alone, so another page's write does not wipe the typing.
 let _folderRename = null;
 
 function enterFolderRenameMode() {
@@ -1688,7 +1690,7 @@ function enterFolderRenameMode() {
   const commit = () => {
     if (!end()) return;
     const next = input.value.trim().slice(0, FOLDER_NAME_MAX_LEN);
-    // By id (spec §6.2): applied to the folder as stored; one removed meanwhile aborts (Q10).
+    // By id: applied to the folder as stored; one removed meanwhile aborts.
     if (next && next !== originalName) runCommit(LithiumMutations.setItemFields(folderId, { name: next }));
     render();   // restores display span + rename button from the store; the data event shows the new name
   };
@@ -1752,7 +1754,7 @@ function showEditModal(item, isInsideFolder) {
 
 function hideEditModal() {
   // The icon cropper is only opened from this modal: it closes with it (cancelled), so a later
-  // confirm cannot set pendingIcon on a hidden modal (Q10, ruling R-FIN6).
+  // confirm cannot set pendingIcon on a hidden modal.
   _iconCropCancel?.();
   editingItemId = null;
   editingShown = null;
@@ -1790,22 +1792,22 @@ function getCurrentType() {
   return active ? active.dataset.type : 'link';
 }
 
-// ---- Store quarantine prompt (overview P9, spec §6.7; Penpot 04 Dialogs `Quarantine`) ----
+// ---- Store quarantine prompt ----
 // Driven by LithiumStore's `quarantine` events. 「暂不同步」 secondary, 「继续同步」 primary.
 let quarantinePromptDismissedAt = null; // `at` of the record the user chose "not now" for
-// The record the prompt shows (spec §17 row 31): a choice is made about THIS record, so resolve()
+// The record the prompt shows: a choice is made about THIS record, so resolve()
 // gets it as `prompted` and answers 'record-changed' if the stored one moved on since.
 let quarantinePromptRecord = null;
 let quarantineUiBound = false;
-let quarantinePromptReturnTo = null; // focus before the prompt opened (focus rule F)
+let quarantinePromptReturnTo = null; // focus before the prompt opened
 
 function getQuarantineStore() {
   const store = globalThis.LithiumStore;
   return store && store.quarantine ? store : null;
 }
 
-// With cloud backups referenced (cloudBackupKeys, M-2) the prompt says the cloud
-// has unrecognized content too: one "continue" covers both (user ruling 2026-12-03).
+// With cloud backups referenced (cloudBackupKeys) the prompt says the cloud
+// has unrecognized content too: one "continue" covers both.
 function renderQuarantinePromptText(q) {
   const body = $('#store-quarantine-body');
   if (!body) return;
@@ -1870,7 +1872,7 @@ async function handleQuarantineChoice(choice) {
     else syncQuarantineUi();
     return;
   }
-  // 'not-now' saves nothing, so it has nothing to report as failed (ledger T3).
+  // 'not-now' saves nothing, so it has nothing to report as failed.
   if (result !== 'ok' && choice === 'continue') {
     showToast(t('store.quarantine.writeFailed'), 'error');
     return;
@@ -1912,7 +1914,7 @@ function hideDeleteConfirm() {
 }
 
 // Resolves the CommitResult (undefined when nothing was to delete). A target
-// already removed elsewhere aborts as target-missing (Q10).
+// already removed elsewhere aborts as target-missing.
 function confirmDelete() {
   if (!itemToDeleteId) return undefined;
   const pending = runCommit(LithiumMutations.removeItemById(itemToDeleteId));
@@ -1937,9 +1939,9 @@ function handleSaveItem(e) {
 
   if (type === 'link' && (!url || !isValidUrl(url))) return undefined;
 
-  // An edit names the item's id and only the fields the user changed (spec §4.7): other items, and
+  // An edit names the item's id and only the fields the user changed: other items, and
   // other fields of this one, changed elsewhere survive; a target removed meanwhile aborts as
-  // target-missing (Q10). A new item gets its id here (an add re-run never adds a second copy) and
+  // target-missing. A new item gets its id here (an add re-run never adds a second copy) and
   // goes to the folder the modal was opened in; a folder removed meanwhile aborts as parent-missing.
   let pending;
   if (isExisting) {
@@ -2061,7 +2063,7 @@ function applyDragVisuals() {
 }
 
 // The drag records the rev it started on: the drop commits with it as expectRev
-// (spec §4.7), so a drop planned on a grid changed since writes nothing (stale).
+// so a drop planned on a grid changed since writes nothing (stale).
 function handleDragStart(e, id) {
   // The rev of the snapshot on display (not a newer one whose event has not been applied yet).
   dragState = { activeId: id, overId: null, action: null, rev: _appliedSnapshot?.rev };
@@ -2259,7 +2261,7 @@ function renderClockSettings() {
     : `<p class="clock-limit-msg">${escapeHtml(t('dialog.clockSettings.atLimit', { max: MAX_CLOCKS }))}</p>`);
 }
 
-// The stored clocks the open panel started from (Q5): a submit commits only
+// The stored clocks the open panel started from: a submit commits only
 // while the store still holds them.
 let clockPanelExpected = null;
 
@@ -2293,7 +2295,7 @@ function saveClockSettings() {
 }
 
 // Commits the clock list while the store still holds `expectedPrev`. If another
-// page changed the clocks since the panel opened, the user is asked (Q5):
+// page changed the clocks since the panel opened, the user is asked:
 // overwrite re-submits against the clocks stored now, discard keeps theirs.
 function commitClocks(expectedPrev, next) {
   return runCommit(LithiumMutations.setClocks(expectedPrev, next), undefined, {
@@ -2821,11 +2823,11 @@ function setupEventListeners() {
 }
 
 // Persistent read-failed notice at the sync hint's position (the status hint
-// row of `layout / sidebar`). Not a toast: a toast fades while the page stays empty and
-// read-only (review m11).
+// row of the sidebar). Not a toast: a toast fades while the page stays empty and
+// read-only.
 // Only for a failed read of the data (read-failed) or a page that could not
 // adopt it (page-failed); a pending initialization, lock-unavailable and
-// unsupported-schema are not "could not read" (addendum A, third round I4).
+// unsupported-schema are not "could not read".
 function syncReadFailedNotice() {
   const { readOnlyReason } = LithiumStore.status();
   const failed = readOnlyReason === 'read-failed' || readOnlyReason === 'page-failed';
@@ -2837,13 +2839,13 @@ async function init() {
     await loadAll();
   } catch (err) {
     // The store never rejects, so this is the page failing to adopt the data.
-    // Fail closed (review I1): the store goes page-failed, so nothing is
+    // Fail closed: the store goes page-failed, so nothing is
     // written, fbInit skips its pull and the notice below explains the empty
-    // page. No default fallback (spec 9 stage 1).
+    // page. No default fallback.
     console.error('[Lithium] Failed to load data:', err);
     failPageClosed();
   }
-  // From here on the page follows the store's events (D9).
+  // From here on the page follows the store's events.
   LithiumStore.subscribe(handleStoreEvent);
   try {
     await loadPrefs();

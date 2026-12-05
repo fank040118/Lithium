@@ -2,8 +2,8 @@ import { describe, it, expect, afterEach } from 'vitest';
 import { createWorld } from './helpers/world.js';
 import { lockPortKit } from './helpers/lockPorts.js';
 
-// Lock broker leases (spec §4.4 rules 4–7, n3; plan stage 2 Task 3), exercised through the real
-// background.js in the stage-0 world with bare page ports on the fake clock. Heartbeats are sent by
+// Lock broker leases, exercised through the real
+// background.js in the shared test world with bare page ports on the fake clock. Heartbeats are sent by
 // hand, so a port that sends none stands in for a frozen page.
 
 let world;
@@ -105,7 +105,7 @@ describe('background lock broker: leases and quiet period', () => {
     await disconnectRegrantsAtExpiryPlusQ('sync');
   });
 
-  it("sync lock regrant waits for the previous holder's in-flight write (I2, bare ports)", async () => {
+  it("sync lock regrant waits for the previous holder's in-flight write (bare ports)", async () => {
     startWorld();
     const { L_MS, Q_MS } = params();
     const commitMs = Q_MS - 500;

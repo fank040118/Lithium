@@ -1,12 +1,11 @@
-// Lithium data store: the write frame and the record writers (spec §4.3, §4.4 commit verdict; D2–D4,
-// D10, D14, D17; stage 2 Task 8). Split out of store.js (ruling R-T8a / R-T11b, Task 11c).
+// Lithium data store: the write frame and the record writers. Split out of store.js.
 //
-// Every write entry runs the same frame (review I5, review #2 I1, check #4):
-//   status().canWrite gate (prefs.set excepted, P-L3) -> acquire the data lock, outermost only,
+// Every write entry runs the same frame:
+//   status().canWrite gate (prefs.set excepted) -> acquire the data lock, outermost only,
 //   with a fresh holderId (or the sync grant's, lock order sync -> data) -> ensureInitializedLocked
 //   under that grant -> one locked read -> lithium_data record check (entries writing data or
 //   sync) -> the entry's logic -> one guardedWrite -> release -> the initialization's events,
-//   then the entry's own (D17).
+//   then the entry's own (events are dispatched only after the lock is released).
 // This file holds the frame (withWriteLock, writeLocked and their settling helpers, also used by
 // the quarantine API and prefs.set in store.js and by the other writers below) and the entries
 // commit and rebuild. The sync view's entries live in store-sync.js (ctx.sync), the landings and
@@ -31,7 +30,7 @@
       return { status: 'read-only', readOnlyReason: state.readOnlyReason };
     }
 
-    // Every grant of the write's call chain (rule 1): the sync grant first when one is held.
+    // Every grant of the write's call chain: the sync grant first when one is held.
     function chainGrants(grant, syncGrant) {
       return syncGrant ? [syncGrant, grant] : [grant];
     }
@@ -47,18 +46,18 @@
       } catch (err) {
         if (!isLockError(err)) throw err;
         if (err.code === 'lock-timeout') return { status: 'lock-timeout' };
-        if (err.code === 'lock-order') return { status: 'aborted', reason: 'lock-order' }; // a programming error (review I5)
+        if (err.code === 'lock-order') return { status: 'aborted', reason: 'lock-order' }; // a programming error
         return { status: 'lock-unavailable' }; // 'lock-unavailable', or 'aborted' by a disposed client
       }
     }
 
     // The frame. `body(grant, area)` resolves an internal result { status, ..., events? }; anything
     // it throws is write-failed. `gated` false (prefs.set): an in-lock initialization ending
-    // read-only does not stop the body (review #3 m3). A gated entry whose in-lock initialization
+    // read-only does not stop the body. A gated entry whose in-lock initialization
     // did not complete (pendingInit still set: the grant was lost before its write was issued) is
-    // lock-lost without running the body, so commit / rebuild redo instead of finding no record
-    // (Task 8 review I1). A lost grant is given back only once its writes settled (rule 2) before
-    // this resolves, so a caller may redo right away.
+    // lock-lost without running the body, so commit / rebuild redo instead of finding no record.
+    // A lost grant is given back only once its writes settled before this resolves, so a caller may
+    // redo right away.
     async function withWriteLock({ syncGrant = null, gated = true }, body) {
       const got = await acquireForWrite(syncGrant);
       if (!got.grant) return got;
@@ -81,15 +80,15 @@
         if (out.status === 'lock-lost') await grant.whenSettled();
         emitAll([...initEvents, ...(out.events || [])]);
       } finally {
-        ctx.events.release(); // what arrived meanwhile comes after the frame's own events (D17)
+        ctx.events.release(); // what arrived meanwhile comes after the frame's own events
       }
       return out;
     }
 
-    // One guardedWrite over the chain's grants (R-T5a: the only write-validity authority). Resolves
+    // One guardedWrite over the chain's grants (the only write-validity authority). Resolves
     //  'ok'; 'uncertain' (issued and resolved, but a grant was lost meanwhile: the caller decides,
-    //  §4.4); 'lock-lost' (nothing issued); 'read-only' (gated: the store turned read-only, e.g.
-    //  failClosed, before the issue); 'write-failed' (the write rejected).
+    //  see verdictAfterLostGrant); 'lock-lost' (nothing issued); 'read-only' (gated: the store
+    //  turned read-only, e.g. failClosed, before the issue); 'write-failed' (the write rejected).
     async function writeLocked(grants, fn, { gated = true } = {}) {
       let issued = false;
       let refused = false;
@@ -136,7 +135,7 @@
 
     // Settles once EVERY promise has settled, then rejects with the first rejection. Unlike
     // Promise.all it never reports a multi-op write settled while one op is still in flight, so
-    // the lock client keeps the grant until everything landed (rule 2, release after settle).
+    // the lock client keeps the grant until everything landed (a grant is released only after its writes settle).
     async function allLanded(promises) {
       const results = await Promise.allSettled(promises);
       const failed = results.find((r) => r.status === 'rejected');
@@ -171,7 +170,7 @@
       return { status: 'ok', cid: record.cid, rev: record.rev, events: [...adoptWritten(record, kind), ...onWritten()] };
     }
 
-    // §4.4 "授权失效后的 commit 判定" (R4-I1, R5-m3, R5-n4): the write was issued and resolved but a
+    // Commit verdict after a grant was lost: the write was issued and resolved but a
     // grant was lost meanwhile. Let queued storage events run first (one macrotask), refresh, then:
     // own cid in the current anc -> ok; else a fork observed for it -> write-unknown, forked; the
     // cid only pushed out of the ancestor window (same inc, rev >= own rev + anc length) -> ok;
@@ -191,7 +190,7 @@
       else if (forkedCids.has(record.cid)) result = { status: 'write-unknown', forked: true, ...ids };
       else if (current && current.inc === record.inc && current.rev >= record.rev + current.anc.length) result = { status: 'ok', ...ids };
       else result = { status: 'write-unknown', ...ids };
-      // One coherent data event (Task 8 hand-off): the refresh already adopted the current record
+      // One coherent data event: the refresh already adopted the current record
       // (an ok verdict needs that re-read); when it is this write, its self event replaces the
       // refresh event, and when a later write is on display, the refresh event stands.
       if (result.status === 'ok' && !state.readOnly && state.record && state.record.cid === record.cid) {
@@ -211,7 +210,7 @@
 
     // commit / rebuild. `produce(fields, ctx)` returns { fields } or { abort }. A grant lost before
     // the write was issued: redo from the start at the queue tail, with a fresh holderId, at most
-    // COMMIT_REDO_MAX times (§4.4).
+    // COMMIT_REDO_MAX times.
     async function runCommit(kind, produce, expectRev) {
       for (let attempt = 0; ; attempt += 1) {
         if (!status().canWrite) return readOnlyResult();
@@ -233,12 +232,12 @@
         produced = produce(N.deepClone(prev.fields), { rev: prev.rev, cid: prev.cid });
       } catch (err) {
         console.warn('[Lithium] Commit mutator threw, nothing written:', err);
-        return { status: 'aborted', reason: 'mutator-threw' }; // D14
+        return { status: 'aborted', reason: 'mutator-threw' };
       }
       if (produced.abort !== undefined) return { status: 'aborted', reason: String(produced.abort) };
       const n = N.normalize(produced.fields, 'local');
-      if (n.lossy) return { status: 'quarantined-lossy' }; // overview P12
-      if (N.canonicalJson(n.fields) === N.canonicalJson(prev.fields)) return { status: 'unchanged', cid: prev.cid, rev: prev.rev }; // D3
+      if (n.lossy) return { status: 'quarantined-lossy' };
+      if (N.canonicalJson(n.fields) === N.canonicalJson(prev.fields)) return { status: 'unchanged', cid: prev.cid, rev: prev.rev };
       const { record } = LithiumRecords.nextDataRecord(prev, {
         ...recordOptions(grant), kind, fields: n.fields,
         syncedCid: LithiumMigrate.syncViewFromRead(read).syncedCid,
@@ -261,23 +260,23 @@
       }, expectRev);
     }
 
-    // A new ancestor chain over `fields` (D5a): no sync representation is written. Unchanged
-    // content writes nothing (D3). `reason` is for the diagnostics log only.
+    // A new ancestor chain over `fields`: no sync representation is written. Unchanged
+    // content writes nothing. `reason` is for the diagnostics log only.
     async function rebuild(fields, { reason } = {}) {
       if (!isPlainObject(fields)) throw new TypeError('LithiumStore.rebuild: fields must be an object');
       console.debug('[Lithium] rebuild:', reason);
       return runCommit('rebuild', () => ({ fields: LithiumNormalize.deepClone(fields) }), undefined);
     }
 
-    // D8 (addendum A3-1, D row 13): the caller's sessionId is required, a non-empty string or null
-    // (no usable lithium_auth when the caller's session began).
+    // The caller's sessionId is required, a non-empty string or null (no usable lithium_auth when
+    // the caller's session began).
     function checkSessionId(name, sessionId) {
       if (!(sessionId === null || (typeof sessionId === 'string' && sessionId !== ''))) {
         throw new TypeError(`LithiumStore.${name}: sessionId must be a non-empty string or null`);
       }
     }
 
-    // D15, D16: a sync view write is made inside a sync task, holding its sync lock
+    // A sync view write is made inside a sync task, holding its sync lock
     // grant; one without it is a programming error, not an outcome (no write, no lock request).
     function checkSyncGrant(name, syncGrant) {
       if (!syncGrant || typeof syncGrant !== 'object') {

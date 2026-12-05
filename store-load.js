@@ -1,5 +1,5 @@
-// Lithium data store: the v2 load (spec §4.3 state matrix, §8; review B1, D26; stage 2 Task 7).
-// Split out of store.js (ruling R-T8a / R-T11b, Task 11c).
+// Lithium data store: the v2 load (the load state matrix and the legacy migration).
+// Split out of store.js.
 //
 // load() reads everything a load decides on in one read, classifies it (planLoad) and, when the
 // row needs a write (fresh, migration, lossy, shell), takes the data lock and decides again on the
@@ -13,7 +13,7 @@
 // (LithiumMigrate.planAuthFromLegacy) and lithium_sync from the transit keys
 // (LithiumMigrate.planSyncCompletion): a valid data record gets the 'complete' row (writes the
 // missing lithium_auth / lithium_sync and lithium_migration only, in one `set`), the other write rows
-// take the completion into their own `set` (D20). Every load outcome hands the auth value it read
+// take the completion into their own `set`. Every load outcome hands the auth value it read
 // or planned to ctx.auth (store-auth.js), which reports a changed view as { type: 'auth', source:
 // 'load' }, and the sync view it read or wrote to ctx.sync (no event: the first view a page sees).
 //
@@ -51,15 +51,15 @@
       return { from, to: LithiumRecords.MIGRATION_LEVEL, at: Date.now() };
     }
 
-    // The auth value a plan shows (A1-4: a pending plan shows the record it will write).
+    // The auth value a plan shows (a pending plan shows the record it will write).
     function shownAuth(read, auth) {
       return auth && auth.record ? auth.record : read[KEYS.auth];
     }
 
     // Everything a load decides on, in one read; plus the sp_ localStorage
-    // copies (only inside the extension, §17 row 21). Absent or unparsable sp_
+    // copies (only inside the extension). Absent or unparsable sp_
     // values are skipped / kept raw as before; a getItem that throws sets
-    // `spFailed` (ruling R-T7b), see planLoad.
+    // `spFailed`, see planLoad.
     async function readForLoad(area) {
       const read = await area.get([
         ...LithiumMigrate.READ_KEYS, KEYS.data, KEYS.migration, KEYS.transit, KEYS.auth, KEYS.quarantine, KEYS.sync,
@@ -77,7 +77,7 @@
       return { ...(read || {}), sp, spFailed };
     }
 
-    // Pure classification of one read (§4.3; review #2 I1; addendum A Task 7 row), in this order:
+    // Pure classification of one read, in this order:
     //  - lithium_data a valid record: schema > 1 -> 'unsupported-schema'; lossy fields -> 'lossy';
     //    else 'ok' (nothing is written, not even a changed-but-lossless normalization);
     //  - lithium_migration present -> 'shell' (the only row that rebuilds with defaults);
@@ -120,7 +120,7 @@
       }
       if (present(read[KEYS.migration])) {
         // With lithium_data missing there is nothing to back up: the record gets backupKey null
-        // (resolve then writes rawHash null, spec §17 row 29).
+        // (resolving the quarantine then writes rawHash null).
         return {
           row: 'shell',
           fields: defaultFields(),
@@ -131,9 +131,9 @@
           quarantineRecord,
         };
       }
-      // Ruling R-T7b: fresh / migration would write lithium_migration, after which sp_ is never
-      // read again. A genuine sp_ read error therefore writes nothing: read-failed, retried by the
-      // next load (spec §17 row 21 "失败保留重试"). Rows above never use sp_.
+      // Fresh / migration would write lithium_migration, after which sp_ is never read again. A
+      // genuine sp_ read error therefore writes nothing: read-failed, and the next load retries
+      // with the sp_ copies still in place. Rows above never use sp_.
       if (read.spFailed) return { row: 'read-failed' };
       if (present(data) || present(read[KEYS.transit]) || present(read[KEYS.auth]) || LithiumMigrate.hasLegacyData(read)) {
         const view = LithiumMigrate.legacyView(read);
@@ -142,11 +142,11 @@
       return { row: 'fresh', fields: defaultFields(), rawKey: '', quarantineRecord };
     }
 
-    // Ruling R-T7a (spec §17 row 31): a new local record replacing a PENDING one (consent null)
+    // A new local record replacing a PENDING one (consent null)
     // keeps every cloud backup reference the user has not consented to yet: the old
     // cloudBackupKeys, plus the old record's own backupKey when it was a cloud record; the last 3
     // are kept. An old LOCAL backupKey has no field to go to and its reference is dropped (the
-    // backup stays in storage, Q13). A consented record is replaced outright.
+    // backup stays in storage). A consented record is replaced outright.
     function inheritedCloudBackupKeys(old) {
       if (!old || old.consent !== null) return [];
       const keys = [...old.cloudBackupKeys];
@@ -155,7 +155,7 @@
     }
 
     // The write of an initialization row, built from the locked read: the record, and for a lossy
-    // result the backup and the quarantine record, all in ONE `set` (addendum C: no orphan backup).
+    // result the backup and the quarantine record, all in ONE `set` (no orphan backup).
     async function buildInitWrite(area, read, plan, grant) {
       const R = LithiumRecords;
       const opts = recordOptions(grant);
@@ -187,8 +187,8 @@
         set = { [KEYS.data]: record };
         quarantine = { droppedCount: plan.droppedCount, backup: plan.backup, hasBackup: plan.row === 'lossy' || plan.hasBackup };
       }
-      // D20: below the level, the auth and sync completion and the new level join
-      // the same `set`.
+      // Below the migration level, the auth and sync completion and the new level join the same
+      // `set`, so the migration lands in one write.
       if (plan.auth) {
         Object.assign(set, plan.auth.set, plan.syncSet || {}, { [KEYS.migration]: set[KEYS.migration] || levelMarker(read) });
       }
@@ -249,8 +249,8 @@
         if (ownAuth) ownAuth.revoke();
         ownSync.revoke();
       };
-      // The page failed closed while this ran (review Minor 1; A1-9: checked where the write is
-      // issued, inside guardedWrite): a page-failed store writes nothing.
+      // The page failed closed while this ran (checked where the write is issued,
+      // inside guardedWrite): a page-failed store writes nothing.
       let failed = false;
       try {
         await getLockClient().guardedWrite([grant], () => {
@@ -270,7 +270,7 @@
         revokeOwn();
         return { kind: 'page-failed' };
       }
-      // §8.1: the sp_ copies go only after the write that holds them succeeded.
+      // The sp_ copies go only after the write that holds them succeeded.
       removeLegacyLocalStorage(write.spRemove);
       return {
         kind: plan.row === 'fresh' ? 'fresh' : 'ok',
@@ -295,8 +295,8 @@
       state.pendingPlan = null;
     }
 
-    // Backoff retry of a pending initialization (review B1). The other trigger, another page's
-    // lithium_data event, is in dataEvents (ruling F5).
+    // Backoff retry of a pending initialization. The other trigger, another page's
+    // lithium_data event, is in dataEvents.
     function scheduleInitRetry() {
       if (retryTimer !== null || state.pendingInit === null) return;
       const delays = LITHIUM_LOCK_PARAMS.RECONNECT_BACKOFF_MS;
@@ -308,7 +308,7 @@
       }, ms);
     }
 
-    // Lock-timeout: not read-only (D26). Shows the plan's view, writes nothing, retries later.
+    // Lock-timeout (the data lock was not granted in time): not read-only. Shows the plan's view, writes nothing, retries later.
     function enterPending(plan) {
       if (state.readOnlyReason === 'page-failed') return [];
       const wasQuarantined = state.quarantined;
@@ -330,7 +330,7 @@
 
     // A writable loaded state. After a pending initialization the view on display may differ
     // from what was written (another page initialized first, or the legacy raw changed): then a
-    // `data` refresh event tells the page to apply the snapshot again (review #3 m2).
+    // `data` refresh event tells the page to apply the snapshot again.
     function applyLoaded(outcome) {
       if (state.readOnlyReason === 'page-failed') return [];
       const wasPending = state.pendingInit !== null;
@@ -374,11 +374,11 @@
       }
     }
 
-    // Shared first step of every write entry that holds the data lock (review #2 I1; Task 8 wires
-    // the entries): completes a pending initialization under the caller's grant, without waiting
-    // for (or joining) a separate retry. Resolves the events to dispatch AFTER the caller released
-    // the lock, before its own `data` event (check #4). If the store ends read-only, the caller
-    // returns { status: 'read-only', readOnlyReason } from status() (review #3 m1).
+    // Shared first step of every write entry that holds the data lock: completes a pending
+    // initialization under the caller's grant, without waiting for (or joining) a separate retry.
+    // Resolves the events to dispatch AFTER the caller released the lock, before its own `data`
+    // event. If the store ends read-only, the caller returns { status: 'read-only',
+    // readOnlyReason } from status().
     async function ensureInitializedLocked(grant) {
       if (state.pendingInit === null) return [];
       const plan = state.pendingPlan;
@@ -386,7 +386,7 @@
       try {
         outcome = await initLocked(grant, plan);
       } catch (err) {
-        // Fail closed (addendum A "store fail-closed"): anything unexpected is read-failed.
+        // Fail closed: anything unexpected is read-failed.
         console.error('[Lithium] Pending initialization failed, store is read-only:', err);
         outcome = { kind: 'read-failed' };
       }
@@ -394,7 +394,7 @@
       return settleOutcome(outcome, plan);
     }
 
-    // Single-flight (review #2 I1, #3 I1): at most one separately acquired retry in flight; other
+    // Single-flight: at most one separately acquired retry in flight; other
     // retry triggers share it. A write entry already holding the lock never waits for it.
     function retryPendingInit() {
       if (!retryInFlight) {
@@ -430,7 +430,7 @@
     }
 
     // Initial load whose row needs a write: take the data lock, then decide again on the locked
-    // re-read (review I3). Events go out after the release (D17).
+    // re-read. Events go out after the release.
     async function initUnderLock(plan) {
       let grant;
       try {
@@ -478,8 +478,7 @@
       }
       if (state.readOnlyReason === 'page-failed') return Promise.resolve(status());
       if (!loading) {
-        // Never rejects; anything unexpected after the read is read-failed (addendum A,
-        // "store fail-closed"; spec §17 row 26).
+        // Never rejects; anything unexpected after the read is read-failed (fail closed).
         loading = doLoadV2()
           .catch((err) => {
             console.error('[Lithium] Store load failed, store is read-only:', err);
@@ -502,13 +501,13 @@
       return loadV2();
     }
 
-    // D11: a read-only state, showing `fields` (null: no data) and no pending
-    // quarantine view (review m3: a quarantine prompt on a read-only page only
+    // A read-only state, showing `fields` (null: no data) and no pending
+    // quarantine view (a quarantine prompt on a read-only page only
     // has dead buttons). Stops a pending initialization. Returns the events to
     // dispatch; a page-failed store is never changed by anything but a reload.
     // `authRaw`: the auth value the read showed; undefined (no read, e.g. read-failed, or a
     // page failing closed) keeps the cached one. A page failing closed while an initialization
-    // was still owed remembers it (state.initAbandoned): its sign-out is refused (A1-6, m7).
+    // was still owed remembers it (state.initAbandoned): its sign-out is refused.
     function enterReadOnly(load, reason, fields, authRaw) {
       if (state.readOnlyReason === 'page-failed') return [];
       if (reason === 'page-failed' && state.pendingInit !== null) state.initAbandoned = true;

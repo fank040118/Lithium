@@ -5,9 +5,9 @@ import { seedStoreRecords } from './helpers/seedStoreRecords.js';
 // World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
 vi.setConfig({ testTimeout: 30000 });
 
-// Stage 2 Task 12: the item write entries commit by item id (spec §4.7, D13), Q10 (a target gone
-// elsewhere closes what is open on it, with a notice), and drag-and-drop carries expectRev. Multi-page
-// cases run in the stage-0 world (real newtab scripts, real lock broker, shared storage double).
+// The item write entries commit by item id; a target gone
+// elsewhere closes what is open on it, with a notice, and drag-and-drop carries expectRev. Multi-page
+// cases run in the shared test world (real newtab scripts, real lock broker, shared storage double).
 
 const ITEMS = [
   { id: 'l1', type: 'link', name: 'One', url: 'https://one.example/', size: '1x1' },
@@ -70,7 +70,7 @@ function openFolder(page, id) {
   page.run(`currentFolderId = '${id}'; render();`);
 }
 
-describe('item write entries keep a concurrent change to another item made on page B (spec §4.7)', () => {
+describe('item write entries keep a concurrent change to another item made on page B', () => {
   afterEach(() => S.assertWorldsClean());
 
   it('edit save does not overwrite a concurrent change to another item made on page B', async () => {
@@ -188,7 +188,7 @@ describe('item write entries keep a concurrent change to another item made on pa
   });
 });
 
-describe('edits apply by field (spec §4.7, §6.2; Task 12 review I3)', () => {
+describe('edits apply by field', () => {
   afterEach(() => S.assertWorldsClean());
 
   it('edit save keeps page B\'s concurrent change to another field of the same item', async () => {
@@ -213,7 +213,7 @@ describe('edits apply by field (spec §4.7, §6.2; Task 12 review I3)', () => {
   });
 });
 
-describe('folder rename while other pages write (ruling R-T12b)', () => {
+describe('folder rename while other pages write', () => {
   afterEach(() => S.assertWorldsClean());
 
   const renameInput = (page) => page.document.querySelector('#folder-title .folder-name-input');
@@ -272,10 +272,10 @@ describe('folder rename while other pages write (ruling R-T12b)', () => {
   });
 });
 
-describe('Q10: a target gone elsewhere (spec §4.7, §6.2)', () => {
+describe('a target gone elsewhere', () => {
   afterEach(() => S.assertWorldsClean());
 
-  // Review Focus 4.
+  // Save after a remote delete.
   it('save after remote delete aborts with target-missing and closes modal', async () => {
     const { world, a, b } = await twoPages();
     a.run("showEditModal(findItem(items, 'l1'), false); document.getElementById('edit-name').value = 'EditedOnA'");
@@ -303,7 +303,7 @@ describe('Q10: a target gone elsewhere (spec §4.7, §6.2)', () => {
     expect(toastText(a)).toBe(a.run("t('store.toast.targetMissing')"));
   });
 
-  // Ruling R-FIN6 (final review app m6): the icon cropper opened from the edit modal goes with it.
+  // The icon cropper opened from the edit modal goes with it.
   it('the icon cropper opened from the edit modal closes with it', async () => {
     const { world, a, b } = await twoPages();
     a.run("showEditModal(findItem(items, 'l1'), false); window._cropResult = 'open'; openIconCropper({ naturalWidth: 200, naturalHeight: 100, src: 'data:fake' }).then((r) => { window._cropResult = r; })");
@@ -340,7 +340,7 @@ describe('Q10: a target gone elsewhere (spec §4.7, §6.2)', () => {
     expect(toastText(a)).toBe(a.run("t('store.toast.folderDeleted')"));
   });
 
-  // Task 12 review I4: the new item never lands on the main grid instead of the folder chosen.
+  // The new item never lands on the main grid instead of the folder chosen.
   it('add-inside-folder modal closes when its folder is deleted elsewhere', async () => {
     const { world, a, b } = await twoPages();
     openFolder(a, 'f1');
@@ -366,7 +366,7 @@ describe('Q10: a target gone elsewhere (spec §4.7, §6.2)', () => {
     expect(stored(world).items.map((i) => i.id)).toEqual(['l1', 'l2']);
     expect(isHidden(a, 'edit-overlay')).toBe(true);
     expect(a.run('currentFolderId')).toBeNull();
-    // The abort (parent-missing = target-missing, F22) and the folder notice both apply; which one
+    // The abort (parent-missing = target-missing) and the folder notice both apply; which one
     // shows last depends on when B's data event reaches A.
     expect([a.run("t('store.toast.targetMissing')"), a.run("t('store.toast.folderDeleted')")]).toContain(toastText(a));
   });
@@ -404,7 +404,7 @@ describe('Q10: a target gone elsewhere (spec §4.7, §6.2)', () => {
   });
 });
 
-describe('drag and drop under remote changes (spec §4.7, §6.2)', () => {
+describe('drag and drop under remote changes', () => {
   afterEach(() => S.assertWorldsClean());
 
   it('remote change during drag cancels the drag', async () => {
@@ -433,7 +433,7 @@ describe('drag and drop under remote changes (spec §4.7, §6.2)', () => {
     expect(result).toMatchObject({ status: 'stale' });
     expect(stored(world).items.map((i) => i.id)).toEqual(['l1', 'l2', 'f1']);
     expect(world.storage.dump().lithium_data).toEqual(after); // A wrote nothing after B
-    expect(toastText(a)).toBe(''); // silent (ruling F22)
+    expect(toastText(a)).toBe(''); // silent
     expect(S.gridNames(a)).toEqual(['One', 'EditedOnB', 'Folder']); // re-rendered on what the store holds
   });
 });

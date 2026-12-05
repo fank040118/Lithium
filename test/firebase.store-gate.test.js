@@ -10,10 +10,10 @@ import { createInProcessLockClient } from './helpers/inProcessLockClient.js';
 import { seedStoreRecords } from './helpers/seedStoreRecords.js';
 import { assignSeed } from './helpers/firebaseRealStore.js';
 
-// Stage 1 Task 5: firebase.js respects the store (spec §9 stage 1, §6.7, D11, D12, S-L6).
+// firebase.js respects the store.
 //   - a read-only page never syncs: no startup pull, every queued task skips with storage-read-only;
 //   - a quarantined page pauses auto upload / auto pull ('quarantined'); a manual upload re-asks;
-//   - lossy cloud data is quarantined (cloud raw backed up in the landing's one set, stage 2 Task 11)
+//   - lossy cloud data is quarantined (cloud raw backed up in the landing's one set)
 //     instead of pruned and re-uploaded, never compares equal and never matches the in-flight snapshot.
 
 const CLOUD_TIME = '2024-06-02T00:00:00.000000000Z';
@@ -61,7 +61,7 @@ let counts;
 let writes; // keys of every storage.local.set, in order
 
 // Signed in, clean local state holding `localItems` (globals and the seeded lithium_data agree).
-// dirty: the seeded record is an unsynced edit instead (a dirty descendant, stage 2 Task 13).
+// dirty: the seeded record is an unsynced edit instead (a dirty descendant).
 async function boot({ localItems = [link('a')], gridColumns = 8, patch, dirty = false } = {}) {
   fb = loadFirebaseModule();
   counts = { get: 0, patch: 0 };
@@ -79,7 +79,7 @@ async function boot({ localItems = [link('a')], gridColumns = 8, patch, dirty = 
       }),
     ],
   }));
-  // A clean record: its syncedCid is its own cid (stage 2 Task 13).
+  // A clean record: its syncedCid is its own cid.
   assignSeed(storage._data, seedStoreRecords({
     items: localItems, engines: [], selected_engine: 'google', clocks: [], grid_columns: gridColumns,
   }, dirty ? { dirty: true } : { syncedCid: true }), { keepSignedInBaseline: true });
@@ -140,7 +140,7 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
-describe('read-only page (D11, S-L6)', () => {
+describe('read-only page', () => {
   it('read-only page never pulls, lands or raises a conflict', async () => {
     await boot({ localItems: [] });
     stubStore({ readOnly: true });
@@ -190,7 +190,7 @@ describe('read-only page (D11, S-L6)', () => {
   });
 });
 
-// Review M-3: account deletion stays refused on a read-only page (D11), with its own message.
+// Account deletion stays refused on a read-only page, with its own message.
 describe('account deletion on a read-only page', () => {
   it('says why instead of asking to confirm', async () => {
     const { showToast } = installUiMocks();
@@ -208,10 +208,9 @@ describe('account deletion on a read-only page', () => {
     expect(fb.fbIsSignedIn()).toBe(true);
   });
 
-  // Addendum A delete-account row (review I7, ruling F12): fbDeleteAccount itself refuses on every
-  // stage-2 read-only reason, before it clears the queue or sets the deleting flag.
+  // fbDeleteAccount itself refuses on every read-only reason, before it clears the queue or sets the deleting flag.
   it.each(['read-failed', 'page-failed', 'lock-unavailable', 'unsupported-schema'])(
-    'delete account is refused with readOnlyAction for every stage-2 read-only reason (%s)',
+    'delete account is refused with readOnlyAction for every read-only reason (%s)',
     async (reason) => {
       const { showToast } = installUiMocks();
       await boot();
@@ -245,7 +244,7 @@ describe('account deletion on a read-only page', () => {
     },
   );
 
-  // Stage 2 Task 13b (addendum A "统一谓词", check #4): a pending initialization is checked first and
+  // A pending initialization is checked first and
   // refused the same way, with its own message; `canWrite: false` alone counts as read-only.
   it('delete account during a pending initialization is refused with the initializing toast', async () => {
     const { showToast } = installUiMocks();
@@ -295,7 +294,7 @@ describe('account deletion on a read-only page', () => {
   });
 });
 
-describe('quarantined page (§6.7)', () => {
+describe('quarantined page', () => {
   it('quarantined page skips auto upload and auto pull with reason quarantined', async () => {
     await boot();
     stubStore({ quarantined: true, record: { origin: 'local', droppedCount: 1, consent: null } });
@@ -348,7 +347,7 @@ describe('quarantined page (§6.7)', () => {
   });
 });
 
-describe('lossy cloud data (D12, §6.7)', () => {
+describe('lossy cloud data', () => {
   it('lossy cloud landing quarantines, backs up the cloud raw and does not resync', async () => {
     await boot({ localItems: [link('a')] });
     const store = await realStore();
@@ -363,7 +362,7 @@ describe('lossy cloud data (D12, §6.7)', () => {
     expect(store.status().quarantined).toBe(true);
     // The cloud raw (with the entry that could not be represented) is backed up.
     expect(storage._data[q.backupKey].items).toEqual(cloudItems);
-    // Backup, quarantine record and landing in ONE set (addendum A row 1).
+    // Backup, quarantine record and landing in ONE set.
     const landing = writes.filter((keys) => keys.includes('lithium_data'));
     expect(landing).toHaveLength(1);
     expect(landing[0]).toEqual(expect.arrayContaining([q.backupKey, 'lithium_quarantine', 'lithium_data']));
@@ -445,8 +444,8 @@ describe('lossy cloud data (D12, §6.7)', () => {
     expect(fb.fbGetSyncConflict()).toMatchObject({ cloudLossy: false });
   });
 
-  // The backup and the landing are one set (stage 2 Task 11): it failing writes neither, and the
-  // page, a mirror of the store, keeps showing what is stored (no memory to put back, review m8).
+  // The backup and the landing are one set: it failing writes neither, and the
+  // page, a mirror of the store, keeps showing what is stored (no memory to put back).
   it('a failed cloud backup lands nothing', async () => {
     await boot({ localItems: [link('a')] });
     const store = await realStore();
@@ -474,7 +473,7 @@ describe('lossy cloud data (D12, §6.7)', () => {
     expect(fb._isDirty()).toBe(false);
   });
 
-  // Review I-1 (§6.7): a lossy cloud that meets a dirty local is backed up before the conflict is
+  // A lossy cloud that meets a dirty local is backed up before the conflict is
   // recorded, so choose-local can never overwrite the entries this version cannot read without a copy.
   it('lossy cloud over dirty local is backed up before the conflict is recorded', async () => {
     await boot({ localItems: [link('a')], dirty: true });
@@ -535,7 +534,7 @@ describe('lossy cloud data (D12, §6.7)', () => {
     expect(counts.patch).toBe(1);
   });
 
-  // Review M-5: choose-cloud lands a lossy cloud like any landing: backup first, quarantine, no resync.
+  // Choose-cloud lands a lossy cloud like any landing: backup first, quarantine, no resync.
   it('choose-cloud over a lossy cloud backs up, quarantines and does not resync', async () => {
     await boot({ localItems: [link('a')], dirty: true });
     const store = await realStore();
@@ -562,10 +561,10 @@ describe('lossy cloud data (D12, §6.7)', () => {
   });
 });
 
-// Review m1 (revision of the stage-1 grid_columns ruling): comparison and landing read the cloud's
+// Comparison and landing read the cloud's
 // grid_columns through the same normalize, so a numeric string is compared as the number a landing
 // would adopt. A differing parsed value is a real difference: dirty local → conflict, clean → land.
-describe('cloud grid_columns as a numeric string (review m1)', () => {
+describe('cloud grid_columns as a numeric string', () => {
   const gridDoc = (gridColumns) => {
     const doc = firestoreDoc(fb, { items: [link('a')] });
     // _fromFV JSON-parses a stringValue, so only a JSON string decodes to the string '9'.

@@ -17,14 +17,17 @@ import {
 } from './helpers/setupSignedInFirebase.js';
 import { canonLink } from './helpers/canonicalItems.js';
 
-// Stage 3b Task 3 against the globals store double (single page, no storage events: this page never
-// hears another page's sync write, i.e. the lock-free adoption of S2 is out of the picture):
-//  - D5c on the upload's I4 read (addendum A3-1): a stored sync view other than memory is adopted when
-//    D5c holds, else the upload goes to its recovery pull (recovery-needed, recoveryGet budget);
-//  - the in-flight append that ends segment 1 (A3-2) and its failure modes;
-//  - the hit rule of the persisted list (A3-2b item 5) and the D12 exception (spec §17 rows 29, 30);
-//  - the payloadHash digest (A3-3);
-//  - clear points written in the same set (A3-4b).
+// Against the globals store double (single page, no storage events: this page never hears another
+// page's sync write, i.e. the lock-free adoption on sync events is out of the picture):
+//  - the adoption rule on the upload's in-lock re-read right before its payload is taken: a stored
+//    sync view other than memory is adopted when the rule holds (no pending of this session, no
+//    hold or quarantine, a valid baseline, the synced record or a descendant of it), else the
+//    upload goes to its recovery pull (recovery-needed, recoveryGet budget);
+//  - the in-flight append that ends the upload's pre-send part, and its failure modes;
+//  - the hit rule of the persisted in-flight list (a lossy cloud hits it only with a cloud-origin
+//    consent whose rawHash equals the cloud raw);
+//  - the payloadHash digest;
+//  - clear points written in the same set.
 // The cross-page scenarios run in a world: test/firebase.d5c-inflight.test.js.
 
 const OTHER_TS = '2024-05-01T00:00:00.000000Z';
@@ -51,7 +54,7 @@ function cloudDoc(fb, items, updateTime = CLOUD_V2) {
 }
 
 // GET / PATCH through replaceable responders; `onToken` runs (awaited) inside the next token refresh,
-// i.e. between an upload's §8 re-read and its I4 read.
+// i.e. between an upload's early guard re-read and its in-lock re-read right before the payload.
 function network() {
   const net = { get: async () => jsonResponse(404, {}), patch: okPatch, log: [], patches: [], onToken: null };
   const token = tokenRoute();
@@ -108,8 +111,8 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
-describe('D5c on the I4 read (A3-1)', () => {
-  it('the §8 re-read no longer pre-empts D5c with a recovery pull', async () => {
+describe('the adoption rule on the in-lock re-read', () => {
+  it('the early guard re-read does not pre-empt the adoption rule with a recovery pull', async () => {
     const { fb, net, storage } = await setup();
     storeBaseline(storage, OTHER_TS); // another page uploaded; this page never heard of it
     expect(memRaw(fb)).toBe(SEED_UPDATE_TIME);
@@ -121,9 +124,9 @@ describe('D5c on the I4 read (A3-1)', () => {
     expect(memRaw(fb)).toBe(PATCH_TS);
   });
 
-  it('D5c is judged on the I4 read and a mismatch goes to the recovery pull', async () => {
+  it('the adoption rule is judged on the in-lock re-read and a mismatch goes to the recovery pull', async () => {
     const { fb, net, storage } = await setup();
-    // Between the §8 re-read and the I4 read: another page's write the D5c conditions refuse.
+    // Between the early guard re-read and the in-lock re-read: another page's write the adoption rule refuses.
     net.onToken = () => patchStoredSync(storage, { baseline: { kind: 'known', raw: OTHER_TS }, pending: storedSessionPending(storage) });
     net.get = async () => jsonResponse(200, cloudDoc(fb, [canonLink('cloud')], CLOUD_V2));
 
@@ -138,7 +141,7 @@ describe('D5c on the I4 read (A3-1)', () => {
     ['the baseline of another uid', (storage) => patchStoredSync(storage, { baseUid: 'other-uid' })],
     ['a record that does not descend from the stored synced cid', (storage) => patchStoredSync(storage, { syncedCid: 'elsewhere' })],
   ];
-  it.each(refusals)('D5c is refused for %s: no PATCH before the recovery GET', async (_name, change) => {
+  it.each(refusals)('the adoption rule refuses %s: no PATCH before the recovery GET', async (_name, change) => {
     const { fb, net, storage } = await setup();
     net.onToken = () => {
       storeBaseline(storage, OTHER_TS);
@@ -152,12 +155,12 @@ describe('D5c on the I4 read (A3-1)', () => {
     expect(memRaw(fb)).not.toBe(OTHER_TS);
   });
 
-  // D19 (stage 4, plan addendum A1-5, A1-10): a pending of another uid or session does not exist
+  // A pending belongs to one (uid, sessionId): a pending of another uid or session does not exist
   // for this page, so it refuses nothing; the adoption goes ahead as without one.
   it.each([
     ['another session', { sessionId: 'old-session' }],
     ['another uid', { uid: 'other-uid' }],
-  ])('a pending of %s does not refuse D5c', async (_name, over) => {
+  ])('a pending of %s does not refuse the adoption rule', async (_name, over) => {
     const { fb, net, storage } = await setup();
     net.onToken = () => patchStoredSync(storage, {
       baseline: { kind: 'known', raw: OTHER_TS }, pending: storedSessionPending(storage, over),
@@ -169,7 +172,7 @@ describe('D5c on the I4 read (A3-1)', () => {
     expect(net.patches[0].pre).toEqual({ updateTime: OTHER_TS });
   });
 
-  it('D5c is refused while the stored record is quarantined', async () => {
+  it('the adoption rule refuses while the stored record is quarantined', async () => {
     const { fb, net, storage, store } = await setup();
     let quarantined = false;
     wrapConsistent(store, (c) => ({ ...c, quarantined: quarantined || c.quarantined }));
@@ -185,12 +188,12 @@ describe('D5c on the I4 read (A3-1)', () => {
     expect(net.patches).toEqual([]);
   });
 
-  it('a D5c recovery spends the recoveryGet budget', async () => {
+  it('a recovery after a refused adoption spends the recoveryGet budget', async () => {
     const { fb, net, store } = await setup();
-    // Every read shows a stored view D5c refuses (another page keeps moving it, with a hold). Stage 4:
-    // the opaque `pending: { stage4: true }` this used reads as no pending now (D19: not of this
-    // session); a pending of this session in every read would stop the task at its dequeue guard
-    // (conflict-pending) before any D5c, so the hold (any non-null one refuses D5c) stands in.
+    // Every read shows a stored view the adoption rule refuses (another page keeps moving it, with a
+    // hold). An opaque `pending: { stage4: true }` would read as no pending (not of this session); a
+    // pending of this session in every read would stop the task at its dequeue guard
+    // (conflict-pending) before any adoption, so the hold (any non-null one refuses) stands in.
     wrapConsistent(store, (c) => ({
       ...c, sync: { ...c.sync, baseline: { kind: 'known', raw: OTHER_TS }, hold: { stage4: true } },
     }));
@@ -201,7 +204,7 @@ describe('D5c on the I4 read (A3-1)', () => {
     expect(net.log).toEqual(['GET']);
   });
 
-  it('a clean record after D5c adoption sends no PATCH', async () => {
+  it('a clean record after the adoption sends no PATCH', async () => {
     const { fb, net, storage } = await setup();
     // Another page uploaded exactly this record meanwhile.
     net.onToken = () => patchStoredSync(storage, { baseline: { kind: 'known', raw: OTHER_TS }, syncedCid: cidNow() });
@@ -243,7 +246,7 @@ describe('D5c on the I4 read (A3-1)', () => {
   });
 });
 
-describe('the in-flight append ends segment 1 (A3-2, A2-8)', () => {
+describe('the in-flight append ends the pre-send part of an upload', () => {
   it('appends { uid, payloadHash, cidAtStart } of the payload before the PATCH', async () => {
     const { fb, net, storage } = await setup();
     let atPatch = null;
@@ -310,7 +313,7 @@ describe('the in-flight append ends segment 1 (A3-2, A2-8)', () => {
   });
 });
 
-describe('payloadHash (A3-3)', () => {
+describe('payloadHash', () => {
   const sha = (v) => createHash('sha256').update(globalThis.LithiumNormalize.canonicalJson(v), 'utf8').digest('hex');
 
   it('payloadHash and rawHash use the same canonical SHA-256', async () => {
@@ -347,7 +350,7 @@ describe('payloadHash (A3-3)', () => {
   });
 });
 
-describe('the hit rule (A3-2b item 5)', () => {
+describe('the hit rule of the persisted in-flight list', () => {
   // A list entry of `uid` for `cidAtStart` whose payload is exactly `doc`.
   const entry = (fb, doc, cidAtStart, uid = TEST_UID) => ({ uid, cidAtStart, payloadHash: fb._payloadHashOf(doc.fields) });
 
@@ -364,7 +367,7 @@ describe('the hit rule (A3-2b item 5)', () => {
     expect(stored(storage)).toMatchObject({ syncedCid: cidNow(), inflight: null });
   });
 
-  it('a synced cid pushed out of the ancestry does not count as after the entry (m-3)', async () => {
+  it('a synced cid pushed out of the ancestry does not count as after the entry', async () => {
     const { fb, net, storage } = await setup();
     const doc = cloudDoc(fb, LOCAL);
     patchStoredSync(storage, { syncedCid: 'pushed-out', inflight: [entry(fb, doc, cidNow())] });
@@ -406,7 +409,7 @@ describe('the hit rule (A3-2b item 5)', () => {
     expect(r.outcome).toBe('applied');
   });
 
-  describe('D12: a lossy cloud (spec §17 rows 29, 30)', () => {
+  describe('a lossy cloud hits the in-flight list only with a cloud-origin consent whose rawHash equals the cloud raw', () => {
     async function lossySetup(quarantineRecord) {
       const ctx = await setup();
       const doc = cloudDoc(ctx.fb, LOSSY);
@@ -438,7 +441,7 @@ describe('the hit rule (A3-2b item 5)', () => {
   });
 });
 
-describe('clear points (A3-4b)', () => {
+describe('clear points', () => {
   it('_afterLocalChanged adoption clears inflight', async () => {
     const { fb, net, storage, store } = await setup();
     net.patch = networkFail;
@@ -473,7 +476,7 @@ describe('clear points (A3-4b)', () => {
   });
 });
 
-// A3-5 (S2 kept, review 4 m-5): another page's in-flight append is a sync event with no baseline
+// Another page's in-flight append is a sync event with no baseline
 // change; the lock-free adoption must not treat it as one.
 describe('a sync event that only changes the in-flight list', () => {
   const flush = async () => { for (let i = 0; i < 20; i += 1) await vi.advanceTimersByTimeAsync(0); };

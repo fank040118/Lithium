@@ -2,12 +2,12 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import { seedStoreRecords } from './helpers/seedStoreRecords.js';
 import * as S from './characterization/support.js';
 
-// Stage 4 Task 1 (plan addendum A1, rulings S1 / S2): one conflict / import pending per profile,
+// One conflict / import pending per profile,
 // stored in the sync record and mirrored by every page, against the cloud double and the real lock
-// broker in the stage-0 world, fake clock.
+// broker in the shared test world, fake clock.
 //  - it is written once, inside the sync lock, by the page whose task found it (its initiator); every
 //    other page's upload stops at its dequeue guard with no request;
-//  - only the initiator page opens the dialog on its own (A1-7); a manual trigger elsewhere re-opens
+//  - only the initiator page opens the dialog on its own; a manual trigger elsewhere re-opens
 //    it there;
 //  - a choice on any page clears it in the same write as its landing, and every page's dialog follows;
 //    an open dialog re-renders when another page records a newer version;
@@ -76,7 +76,7 @@ async function sharedConflict(n) {
   return { world, pages, opener, others: pages.filter((p) => p !== opener), pending, req0 };
 }
 
-describe('one pending for the profile (A1-3, A1-7)', () => {
+describe('one pending for the profile', () => {
   it('three visible pages: one PATCH, one GET, one stored pending, one dialog (the initiator\'s)', async () => {
     const { world, pages, opener, pending, req0 } = await sharedConflict(3);
 
@@ -111,7 +111,7 @@ describe('one pending for the profile (A1-3, A1-7)', () => {
   });
 });
 
-describe('a choice on one page settles every page (A1-5, A1-6)', () => {
+describe('a choice on one page settles every page', () => {
   it('a choice on another page closes the initiator\'s dialog', async () => {
     const { world, opener, others: [b] } = await sharedConflict(2);
     expect(dialogOpen(opener)).toBe(true);
@@ -190,7 +190,7 @@ describe('a choice on one page settles every page (A1-5, A1-6)', () => {
   });
 });
 
-describe('the sign-in page and a follower (A1-3 kept, A1-7)', () => {
+describe('the sign-in page and a follower', () => {
   it('the sign-in page opens the dialog when a follower recorded the pending first', async () => {
     const accounts = { 'y@example.com': { password: 'pw', uid: 'uid-y' } };
     const world = S.newWorld({ accounts });
@@ -221,8 +221,8 @@ describe('the sign-in page and a follower (A1-3 kept, A1-7)', () => {
 // The pending pill at the bottom right (left of the language toggle), on every page mirroring
 // the pending; it and the sidebar's Upload button open the dialog at once (no task, no request, no
 // lock), after the dequeue guard's checks. Clipping, stacking and colour are for the real browser
-// check of the stage 4 acceptance; here only visibility, the click and its not reaching the sidebar.
-describe('the pending pill and the direct open (A1-6)', () => {
+// check; here only visibility, the click and its not reaching the sidebar.
+describe('the pending pill and the direct open', () => {
   const pill = (page) => page.document.getElementById('sync-pending-pill');
   const pillShown = (page) => !pill(page).classList.contains('hidden');
   const sidebarOpen = (page) => page.document.getElementById('left-sidebar').classList.contains('is-open');
@@ -243,7 +243,7 @@ describe('the pending pill and the direct open (A1-6)', () => {
     for (const page of pages) expect(pillShown(page)).toBe(false);
   });
 
-  // Spec §17 row 93 ③: the click neither expands nor collapses the sidebar. The pill is outside
+  // The click neither expands nor collapses the sidebar. The pill is outside
   // it, so an open sidebar is the case that matters: app.js collapses it on a click outside.
   it('a click on another page opens the dialog without a task or request and leaves an open sidebar open', async () => {
     const { world, others: [b], pending } = await sharedConflict(2);
@@ -303,7 +303,7 @@ describe('the pending pill and the direct open (A1-6)', () => {
     expect(dialogOpen(b)).toBe(false);
   });
 
-  // Stage 4 Task 2 (A2-7, Task 1 review ruling): the pill follows the sidebar hint, which the pause
+  // The pill follows the sidebar hint, which the pause
   // notice replaces; a click that still reaches it (the pause began meanwhile) and the sidebar's
   // Upload button say so instead of opening.
   it('while the cloud format is too new the pill hides, and a click says so instead', async () => {
@@ -347,8 +347,8 @@ describe('the pending pill and the direct open (A1-6)', () => {
   });
 });
 
-// Stage 4 Task 2 (plan addendum A2, S3 / S4): a first sign-in's import ask across pages.
-describe('the first sign-in import ask across pages (A2-4, A2-7, A2-8)', () => {
+// A first sign-in's import ask across pages.
+describe('the first sign-in import ask across pages', () => {
   const pill = (page) => page.document.getElementById('sync-pending-pill');
   const pillShown = (page) => !pill(page).classList.contains('hidden');
   const statusText = (page) => page.document.getElementById('sync-status-text').textContent;

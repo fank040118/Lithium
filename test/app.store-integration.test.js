@@ -6,10 +6,9 @@ import { seedStoreRecords } from './helpers/seedStoreRecords.js';
 // World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
 vi.setConfig({ testTimeout: 30000 });
 
-// Stage 1 Task 4: app.js reads and writes through LithiumStore (spec §9 stage 1, §10.4, D11; overview
-// P10, user ruling Q14). Every test opens the full newtab page in a multi-page world, so app.js runs
+// app.js reads and writes through LithiumStore. Every test opens the full newtab page in a multi-page world, so app.js runs
 // against the real store.js, store-normalize.js and the shared chrome.storage double.
-// Stage 2 Task 11: the data is seeded as a lithium_data record (seedStoreRecords) and read back from
+// The data is seeded as a lithium_data record (seedStoreRecords) and read back from
 // it; a read failure is a failed read of lithium_data; writes are commits under the data lock, awaited
 // with runSettled (the lock round trip runs on the world clock).
 
@@ -41,7 +40,7 @@ function seededWorld(fields = {}, extra = {}) {
 }
 
 // lithium_data stays unreadable: a read-failed page retries its load on every local storage event
-// (stage 2 Task 9, spec §17 row 7), so a single injected failure would be recovered from at once.
+// (see the store's read-only recovery), so a single injected failure would be recovered from at once.
 function readFailedWorld(extra = {}) {
   const world = S.newWorld();
   world.storage.seed({ ...seedStoreRecords(fieldsOf(S.LOCAL_ITEMS)), ...extra });
@@ -54,7 +53,7 @@ function readFailedWorld(extra = {}) {
 describe('app.js on LithiumStore', () => {
   afterEach(() => S.assertWorldsClean());
 
-  // §9 stage 1 / §4.3 read-failed: the page shows nothing instead of defaults and says so, persistently.
+  // Read-failed: the page shows nothing instead of defaults and says so, persistently.
   it('read failure renders no default shortcuts and shows the read-failed notice', async () => {
     const world = readFailedWorld();
     const page = await world.openPage();
@@ -121,13 +120,13 @@ describe('app.js on LithiumStore', () => {
     expect(toastOf(page).textContent).toBe(page.run("t('store.toast.writeFailed')"));
     expect(toastOf(page).textContent).not.toBe('');
     expect(world.storage.dump().lithium_data.cid).toBe(cidBefore);
-    // The page went back to what the store holds (D9): the unsaved item is gone.
+    // The page went back to what the store holds: the unsaved item is gone.
     expect(page.run('items.some((i) => i.id === "n1")')).toBe(false);
     expect(S.gridNames(page)).not.toContain('New');
   });
 
-  // Review I4: the snapshot is deeply frozen; the mirror the page maps from it stays a plain copy, and
-  // the item edits (by id since stage 2 Task 12) land over it.
+  // The snapshot is deeply frozen; the mirror the page maps from it stays a plain copy, and
+  // the item edits (by id) land over it.
   it('rename, add and delete work on globals mapped from a frozen snapshot', async () => {
     const world = seededWorld();
     const page = await world.openPage();
@@ -168,7 +167,7 @@ describe('app.js on LithiumStore', () => {
     expect(items.find((i) => i.id === 'f1').children.map((c) => c.id)).toEqual(['k2']);
   });
 
-  // Q14: an empty stored list shows the default clock but never writes it back.
+  // An empty stored list shows the default clock but never writes it back.
   it('empty stored clocks display the default clock without writing it back', async () => {
     const world = seededWorld({ clocks: [] });
     const page = await world.openPage();
@@ -219,7 +218,7 @@ describe('app.js on LithiumStore', () => {
     expect(page.document.getElementById('engine-name').textContent).toBe('E1');
   });
 
-  // Stage 2 Task 13: the commit is a new record cid, which is what makes the state dirty.
+  // The commit is a new record cid, which is what makes the state dirty.
   it('grid columns are saved through the store as a new, unsynced record', async () => {
     const world = S.newWorld();
     world.storage.seed(seedStoreRecords(fieldsOf([...S.LOCAL_ITEMS, FOLDER]), { syncedCid: true }));
@@ -254,7 +253,7 @@ describe('app.js on LithiumStore', () => {
     expect(dataWrites(world).every((w) => w.file === 'store.js')).toBe(true);
   });
 
-  // Review M1: a failed prefs write must not leave the UI claiming the wallpaper is gone.
+  // A failed prefs write must not leave the UI claiming the wallpaper is gone.
   it('a failed wallpaper removal toasts write-failed and keeps the wallpaper applied', async () => {
     const world = seededWorld({}, { startpage_wallpaper: 'data:image/png;base64,AAAA' });
     const page = await world.openPage();
@@ -278,7 +277,7 @@ describe('app.js on LithiumStore', () => {
     expect(page.run('wallpaperBlur')).toBe(5);
   });
 
-  // Task 3's prompt becomes reachable now that loadAll() calls LithiumStore.load().
+  // The quarantine prompt is reachable because loadAll() calls LithiumStore.load().
   it('a lossy stored dataset opens the quarantine prompt on a real page', async () => {
     const world = S.newWorld();
     world.storage.seed({
@@ -309,9 +308,9 @@ describe('app.js on LithiumStore', () => {
   });
 });
 
-// Review I1: an unexpected throw while loading fails closed on a real page: read-failed, nothing is
+// An unexpected throw while loading fails closed on a real page: read-failed, nothing is
 // written, no startup pull, edits store nothing and the read-failed notice is shown.
-describe('load fails closed on a real page (review I1)', () => {
+describe('load fails closed on a real page', () => {
   afterEach(() => S.assertWorldsClean());
 
   const withFixture = (after, fixture) => {
@@ -330,7 +329,7 @@ describe('load fails closed on a real page (review I1)', () => {
   }
 
   // reason: 'read-failed' when the store failed itself, 'page-failed' when the page called
-  // failClosed() (spec §17 row 28).
+  // failClosed().
   async function expectFailedClosed(world, page, reason) {
     expect(page.run('LithiumStore.status()')).toEqual({
       load: 'read-failed', readOnly: true, readOnlyReason: reason, quarantined: false, pendingInit: null, canWrite: false,

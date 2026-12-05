@@ -5,8 +5,8 @@ import { seedStoreRecords } from '../helpers/seedStoreRecords.js';
 // World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
 vi.setConfig({ testTimeout: 30000 });
 
-// Characterization of the session chain as of stage 0 (spec §10.2): sign-out, account switch and the
-// cross-tab sign-out gap (K4).
+// Characterization of the session chain: sign-out, account switch and the
+// cross-tab sign-out gap (another page's sign-out must be followed, not undone by a late auth write-back).
 
 const AUTH_KEYS = ['_fb_refresh', '_fb_uid', '_fb_email_verified', '_fb_email'];
 const BASELINE_KEYS = ['_fb_cloud_update_time', '_fb_cloud_sync_ts'];
@@ -14,7 +14,7 @@ const BASELINE_KEYS = ['_fb_cloud_update_time', '_fb_cloud_sync_ts'];
 describe('session chain (current behavior)', () => {
   afterEach(() => S.assertWorldsClean());
 
-  // 阶段 3a 起按规格 §8.2 改变：认证键并入 lithium_auth（D8 的 sessionId CAS），登出时基线失效随认证记录一并处理；阶段 3b 起按规格 §4.6：基线与 _fb_sync_baseline_uid 并入同步记录（baseUid）
+  // 认证键并入 lithium_auth（以 sessionId 在数据锁内 CAS 写入），登出时基线失效随认证记录一并处理；基线与换号检测用的 uid 并入同步记录（baseUid）
   it('sign-out removes auth keys, makes the stored baseline Unknown, keeps baseline uid and synced cid', async () => {
     const world = S.newWorld();
     const doc = world.cloud.setDoc(S.UID, S.docFields(S.LOCAL_ITEMS));
@@ -28,16 +28,15 @@ describe('session chain (current behavior)', () => {
 
     const after = world.storage.dump();
     for (const key of AUTH_KEYS) expect(after).not.toHaveProperty(key);
-    // 阶段 3a Task 2：登出写入 lithium_auth 的已登出形（新 sessionId），旧认证键随后删除。
+    // 登出写入 lithium_auth 的已登出形（新 sessionId），旧认证键随后删除。
     expect(after.lithium_auth).toMatchObject({ signedOut: true });
     expect(after.lithium_auth.sessionId).not.toBe(before.lithium_auth.sessionId);
-    // 阶段 2 Task 14 起按规格 §17 第 10 条改变（复审 #2 m10）：基线置为 Unknown；阶段 3b 起基线在同步记录
-    // lithium_sync 中，登出只把 baseline 置为 Unknown，baseUid 与 syncedCid 保留（A1-1）；迁移保留的 v1 基线键
-    // 冻结不动（A0-4）。
+    // 登出只把同步记录 lithium_sync 的 baseline 置为 Unknown，baseUid 与 syncedCid 保留；迁移保留的 v1 基线键
+    // 冻结不动。
     for (const key of BASELINE_KEYS) expect(after[key]).toBe(before[key]);
     expect(after.lithium_sync.baseline).toEqual({ kind: 'unknown' });
     expect(S.syncBaseUid(after)).toBe(S.UID);
-    // Stage 2 Task 13: the synced cid survives sign-out with the record (the rev keys are migration-only).
+    // The synced cid survives sign-out with the record (the rev keys are migration-only).
     expect(after.lithium_sync.syncedCid).toBe(before.lithium_sync.syncedCid);
     expect(after.lithium_sync.syncedCid).toBe(after.lithium_data.cid);
     // The data itself is untouched by signing out.
@@ -47,7 +46,7 @@ describe('session chain (current behavior)', () => {
     expect(page.errors).toEqual([]);
   });
 
-  // 阶段 3b A0-4：迁移到层级 3 之后，任何写入都不再碰冻结的 v1 基线键、基线 uid 键和过渡记录。
+  // 迁移到层级 3 之后，任何写入都不再碰冻结的 v1 基线键、基线 uid 键和过渡记录。
   it('a level-3 lifecycle (migration, edit, upload, sign-out) never writes the frozen sync keys', async () => {
     const world = S.newWorld();
     const doc = world.cloud.setDoc(S.UID, S.docFields(S.LOCAL_ITEMS));
@@ -70,13 +69,13 @@ describe('session chain (current behavior)', () => {
   describe('switching account', () => {
     const accounts = { 'b@example.com': { password: 'pw', uid: 'uid-b' } };
     // Signed out, but the local data was last synced with uid-a (the baseline uid survives sign-out).
-    // 阶段 2 起按规格 §4.6 / D7 改变：干净与否由记录 cid 对 syncedCid 判定，故以阶段 2 形态预置（已同步的
-    // lithium_data）。旧键形态在登出状态下迁移为「不受信任」（无 uid，syncedCid 为 null），其数据按 B2 先比对，
-    // 与云端不同即为冲突，不再静默落地（见 test/firebase.cid-dirty.test.js）。
+    // 干净与否由记录 cid 对 syncedCid 判定，故以已同步的 lithium_data 记录预置。旧键形态在登出状态下迁移为
+    // 「不受信任」（无 uid，syncedCid 为 null），其数据先与云端比对，与云端不同即为冲突，不会静默落地
+    // （见 test/firebase.cid-dirty.test.js）。
     const signedOutOnUidA = { ...seedStoreRecords(S.docFields(S.LOCAL_ITEMS), { syncedCid: true, baseUid: 'uid-a' }) };
     const dirtyOnUidA = { ...seedStoreRecords(S.docFields(S.LOCAL_ITEMS), { dirty: true, baseUid: 'uid-a' }) };
 
-    // 阶段 3a 起按规格 §9：uid 变化时在同一次 set 中使旧基线失效（§17 #10）；阶段 3b 起按规格 §4.6：换号检测由 _fb_sync_baseline_uid 改为同步记录的 baseUid
+    // uid 变化时在同一次 set 中使旧基线失效；换号检测用同步记录的 baseUid
     it('switching account forces pull and lands the new account\'s cloud', async () => {
       const world = S.newWorld({ accounts });
       const doc = world.cloud.setDoc('uid-b', S.docFields(S.CLOUD_ITEMS));
@@ -101,7 +100,7 @@ describe('session chain (current behavior)', () => {
       expect(page.errors).toEqual([]);
     });
 
-    // 阶段 3a 起按规格 §9 改变：uid 变化时旧基线即失效（§17 #10），不再靠「强制拉取」绕过快路径；阶段 3b 起 baseUid 并入同步记录（§4.6）
+    // uid 变化时旧基线即失效，不再靠「强制拉取」绕过快路径；换号检测用同步记录的 baseUid
     it('the forced pull lands even when the cloud updateTime equals a stale local baseline', async () => {
       const world = S.newWorld({ accounts });
       const doc = world.cloud.setDoc('uid-b', S.docFields(S.CLOUD_ITEMS));
@@ -116,9 +115,8 @@ describe('session chain (current behavior)', () => {
       expect(page.run('fbGetSyncConflict()')).toBeNull();
     });
 
-    // 阶段 2 起按规格 §4.6 改变：脏判定改为 cid（D7）；冲突弹窗 UI 在阶段 5 拆分（§2.2）
-    // Ruling R-T13b (阶段 2 起按规格 B2 / D7 改变，用户可见)：登出状态下迁移的旧键数据不受信任（无 uid，
-    // syncedCid 为 null）；登录另一账号且本地与云端不同时弹冲突，不再静默以云端替换本地（基线为 c0fd06b 的静默落地）。
+    // 脏判定以记录 cid 为准。用户可见：登出状态下迁移的旧键数据不受信任（无 uid，
+    // syncedCid 为 null）；登录另一账号且本地与云端不同时弹冲突，不会静默以云端替换本地。
     it('a v1 device migrated while signed out asks instead of silently replacing its data on an account switch', async () => {
       const world = S.newWorld({ accounts });
       world.cloud.setDoc('uid-b', S.docFields(S.CLOUD_ITEMS));
@@ -153,7 +151,7 @@ describe('session chain (current behavior)', () => {
     });
   });
 
-  // 阶段 3a 起按 D8/D9 改变：他页登出经 sessionId / lithium_auth 事件传播，B 页随之变为未登录（修复 K4、S-H1）
+  // 他页登出经 sessionId / lithium_auth 事件传播，B 页随之变为未登录（不会再出现登出后另一页仍保持登录、并把认证写回的缺口）
   it('cross-tab sign-out is followed by the other page', async () => {
     const world = S.newWorld();
     const doc = world.cloud.setDoc(S.UID, S.docFields(S.LOCAL_ITEMS));
@@ -165,7 +163,7 @@ describe('session chain (current behavior)', () => {
     pageA.document.getElementById('sync-logout-btn').click();
     await world.clock.flush();
 
-    // The auth event reached B: it follows without a reload (D9).
+    // The auth event reached B: it follows without a reload.
     expect(world.storage.dump().lithium_auth).toMatchObject({ signedOut: true });
     expect(pageA.run('fbIsSignedIn()')).toBe(false);
     expect(pageB.run('fbIsSignedIn()')).toBe(false);
@@ -184,9 +182,8 @@ describe('session chain (current behavior)', () => {
     expect(world.storage.listenerErrors).toEqual([]);
   });
 
-  // The upgrade path of every existing user (final review, ledger "characterization seeds pre-make
-  // lithium_auth"): a v1 device signed in through the legacy _fb_* keys only, with clean data synced
-  // with this account. The real page migrates the auth into lithium_auth (level 2) and keeps the
+  // The upgrade path of every existing user: a v1 device signed in through the legacy _fb_* keys only,
+  // with clean data synced with this account. The real page migrates the auth into lithium_auth (level 2) and keeps the
   // trusted seeds (syncedCid, baseline uid); it stays signed in and uploads nothing.
   it('a device with only the legacy auth keys and v1 data opens signed in, migrated, seeds intact', async () => {
     const world = S.newWorld();
@@ -219,13 +216,12 @@ describe('session chain (current behavior)', () => {
   });
 });
 
-// Addendum B 0.9 (D18, review C1; user ruling 2026-12-03): a real account switch (a previous baseline
-// account other than the new one) to an account whose cloud is empty never uploads the previous
-// account's data on its own. A dirty or clean local record asks with the switch-empty dialog ("bring
-// the current shortcuts" / "start blank"); a pristine one adopts the empty cloud (syncedCid null).
-// A first sign-in on a device that never signed in is unchanged. Main-line defect fixed in stage 3a
-// Task 0; the cross-page following version is Task 2's.
-describe('account switch to an empty cloud (addendum B 0.9)', () => {
+// A real account switch (a previous baseline account other than the new one) to an account whose
+// cloud is empty never uploads the previous account's data on its own. A dirty or clean local record
+// asks with the switch-empty dialog ("bring the current shortcuts" / "start blank"); a pristine one
+// adopts the empty cloud (syncedCid null). A first sign-in on a device that never signed in asks too,
+// with its own variant (the import ask, below).
+describe('account switch to an empty cloud', () => {
   afterEach(() => S.assertWorldsClean());
 
   const accounts = { 'b@example.com': { password: 'pw', uid: 'uid-b' } };
@@ -246,7 +242,7 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
   const edit = (world, page) => S.runSettled(world, page, 'setMainGridColumns(10, true)');
   // A signed-in page whose local data belongs to uid-a, as the new account `uid` (S.UID, its refresh
   // token seeded) with the startup pull failed: the switch is still to be judged. A server error,
-  // which the first-pull backoff does not retry (stage 3b A4-4 item 4; a network failure is).
+  // which the first-pull backoff does not retry (a network failure is).
   async function signedInOnUidA(kind) {
     const world = S.newWorld();
     world.storage.seed({ ...onUidA[kind](), ...S.authKeys() });
@@ -286,8 +282,8 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
   // literal entries) over the stored record and the next seq.
   const rawSyncWrite = (patch) => `chrome.storage.local.get('lithium_sync').then(({ lithium_sync: s }) =>
     chrome.storage.local.set({ lithium_sync: { ...s, seq: s.seq + 1, ${patch} } }))`;
-  // Stage 4: the pending is stored (the sync record's pending, plan addendum A1-1); a test sets one
-  // by writing it there, and every page follows it through the sync event (A1-6).
+  // The pending is stored (the sync record's pending); a test sets one
+  // by writing it there, and every page follows it through the sync event.
   const storedPendingWrite = (pending) => rawSyncWrite(`pending: (${pending})(s.pending)`);
 
   // Holds this page's next `nth` _readSyncStorage (counting from now) after (`after`) or before its
@@ -371,9 +367,9 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
     expect(world.cloud.getDoc('uid-b').fields.grid_columns).toBe(10);
   });
 
-  // Final fix 3: an Absent baseline of this account (its cloud has no document) says so instead of
+  // An Absent baseline of this account (its cloud has no document) says so instead of
   // "Syncing..." forever, without a made-up time; the first upload shows the synced time.
-  describe('the status of an account whose cloud is empty (final fix 3)', () => {
+  describe('the status of an account whose cloud is empty', () => {
     const status = (page) => $(page, 'sync-status-text').textContent;
     const cloudEmptyShown = (page) => {
       expect(json(page, '_getCloudBaseline().baseline')).toEqual({ kind: 'absent' });
@@ -491,8 +487,7 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
     expect(patches(world)).toHaveLength(0);
   });
 
-  // Stage 4 S3 (replaces 3a's "a first sign-in still uploads without asking", §17 row 68): a device
-  // that never synced asks too, with its own variant; the import uploads after the choice.
+  // A device that never synced asks too, with its own variant; the import uploads after the choice.
   it('a first sign-in on a device that never signed in asks before importing local data into an empty cloud', async () => {
     const world = S.newWorld({ accounts });
     world.storage.seed(seedStoreRecords(S.docFields(S.LOCAL_ITEMS), { dirty: true }));
@@ -515,7 +510,7 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
     expect(S.syncBaseUid(stored(world))).toBe('uid-b');
   });
 
-  // R4-4 regression (unchanged from f2cf3ba): the keep-local payload check is not part of the store
+  // Regression: the keep-local payload check is not part of the store
   // state refusal, so a first sign-in's pristine record over an empty cloud behaves as before:
   // adopted without asking, nothing sent until the first edit, which is then imported once.
   it('a first sign-in with a pristine local record still imports into an empty cloud as before', async () => {
@@ -611,7 +606,7 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
     const { world, page } = await switchedPages('dirty');
     const before = stored(world).lithium_data;
     // The cloud filled and the stored pending's facts were rewritten under the same id, so this
-    // dialog does not re-render (it re-renders only on another id, A1-6).
+    // dialog does not re-render (it re-renders only on another id).
     const doc = world.cloud.setDoc('uid-b', S.docFields(S.CLOUD_ITEMS));
     await S.runSettled(world, page, storedPendingWrite(`(p) => ({ ...p, info: { ...p.info, cloudState: 'doc',
       cloudRaw: ${JSON.stringify(doc.updateTime)}, cloudShortcutCount: 2 } })`));
@@ -670,8 +665,8 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
     expect(conflictOf(page)).toBeNull();
   });
 
-  // Stage 4 (A2-6 ④, review 2 n1): a sign-in under a quarantine no longer raises the switch dialog
-  // over the quarantine prompt (3a did); the consent pulls at once and asks.
+  // A sign-in under a quarantine does not raise the switch dialog
+  // over the quarantine prompt; the consent pulls at once and asks.
   it('a switch to an empty cloud under a quarantine asks nothing until the consent, then asks at once', async () => {
     const world = S.newWorld({ accounts });
     world.storage.seed(seedStoreRecords(S.docFields([...S.LOCAL_ITEMS, { id: 'x', type: 'mystery', name: 'Future' }]), { dirty: true, baseUid: 'uid-a' }));
@@ -695,7 +690,7 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
   });
 
   it('start blank over a pending quarantine is not skipped as quarantined', async () => {
-    // The switch ask is recorded first; a quarantine appears after it (stage 4 A2-6: under one, the
+    // The switch ask is recorded first; a quarantine appears after it (under one, the
     // ask is not raised at all).
     const { world, page } = await switchedPages('dirty');
     expect(conflictOf(page)).toMatchObject({ isAccountSwitch: true, cloudState: 'not-found' });
@@ -726,7 +721,7 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
     expect(patches(world)).toHaveLength(0);
   });
 
-  describe('across pages (R3-2, R3-3, R4-4, R4-5)', () => {
+  describe('across pages', () => {
     it.each([
       ['start blank', 'sync-conflict-use-cloud', 0],
       ['keep-local import', 'sync-conflict-use-local', 1],
@@ -748,7 +743,7 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
 
     it('a stale keep-local on a page whose record became pristine uploads nothing', async () => {
       const { world, pages: [a, b] } = await switchedPages('dirty', { pages: 2 });
-      // B's store follows A's write; its sync-view handling (following the stored pending, A1-6) is
+      // B's store follows A's write; its sync-view handling (following the stored pending) is
       // left out, so its dialog still offers keep-local with the cid it rendered.
       b.run('_afterSyncEvent = async () => {}');
       await clickSettled(world, a, 'sync-conflict-use-cloud');
@@ -762,13 +757,13 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
       expect(world.cloud.getDoc('uid-b')).toBeNull();
     });
 
-    // Stage 3b A2-1 (D16): another page's start blank can no longer land between keep-local's start
+    // Another page's start blank can no longer land between keep-local's start
     // and its payload snapshot; it waits for the sync lock keep-local's task holds.
     it('a start blank on another page waits for keep-local\'s task, which uploads first', async () => {
       const { world, pages: [a, b] } = await switchedPages('dirty', { pages: 2 });
       watchToasts(a);
       watchToasts(b);
-      // B's choose-local: the dequeue guard's read is the first, its own §8 re-read the second.
+      // B's choose-local: the dequeue guard's read is the first, its early guard re-read the second.
       holdStorageRead(b, 2, { after: false });
       $(b, 'sync-conflict-use-local').click();
       await world.clock.advance(200);
@@ -802,8 +797,8 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
       holdStorageRead(a, 2, { after: true });
       $(a, 'sync-conflict-use-cloud').click();
       await world.clock.advance(200);
-      // Every sync task's view write waits for the sync lock A's task holds (stage 3b A2-4); the only
-      // writer that may still change the view meanwhile is an auth write (updateAuth, D5b). A raw
+      // Every sync task's view write waits for the sync lock A's task holds; the only
+      // writer that may still change the view meanwhile is an auth write (updateAuth, which writes under the data lock only). A raw
       // write stands in for such a change, so the view check (the defence) stays covered.
       await S.runSettled(world, b, rawSyncWrite("syncedCid: 'moved-by-b'"));
 
@@ -827,8 +822,8 @@ describe('account switch to an empty cloud (addendum B 0.9)', () => {
       $(a, 'sync-conflict-use-cloud').click();
       await world.clock.advance(200);
       // Another page resolved the switch: the view names the new account and the stored pending is
-      // cleared in the same write (stage 4, A1-5; before stage 4 A inferred the resolution from the
-      // account alone, a rule retired by S2). A raw write stands in for that resolution
+      // cleared in the same write (the resolution is not inferred from the
+      // account alone, account alone). A raw write stands in for that resolution
       // outside the sync lock (see the test above).
       await S.runSettled(world, b, rawSyncWrite("baseUid: 'uid-b', pending: null"));
       await world.clock.advance(200);

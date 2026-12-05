@@ -3,9 +3,9 @@ import { loadAppModule } from './helpers/loadAppModule.js';
 import { installAppDomFixture } from './helpers/appDomFixture.js';
 import { createMockChromeStorage } from './helpers/mockChromeStorage.js';
 
-// P0 data-boundary hardening, Task 2: renderIcon tolerance for items without a
+// Data-boundary hardening: renderIcon tolerance for items without a
 // children array, and selector-value escaping for drag visuals. (The items-shape
-// wrapper and its group were removed in stage 2 Task 11; the shape-repair cases
+// wrapper and its group were removed; the shape-repair cases
 // live in test/store.normalize.test.js.)
 //
 // Tests that need chrome.storage attach createMockChromeStorage to

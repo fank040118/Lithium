@@ -163,7 +163,7 @@
 
   // Deterministic JSON for structural comparison: sort keys of plain objects
   // recursively, keep array order, then stringify. Same algorithm as
-  // firebase.js _canonicalJson (which delegates here from stage 1 Task 5).
+  // firebase.js _canonicalJson (which now delegates here).
   function canonicalJson(v) {
     const canon = (x) => {
       if (Array.isArray(x)) return x.map(canon);
@@ -178,7 +178,8 @@
   }
 
   // SHA-256 (FIPS 180-4) of a byte array, as lowercase hex. Synchronous on purpose: an upload's
-  // payloadHash is taken inside the I4 block's synchronous segment, which
+  // payloadHash is taken inside the upload's synchronous segment (from reading the record to
+  // issuing the in-flight write; the request itself goes out after updateSync's await), which
   // crypto.subtle (always asynchronous) cannot be part of. Payloads are bounded (~90 KB).
   const SHA256_K = new Uint32Array([
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -223,9 +224,10 @@
     return Array.from(h, (x) => x.toString(16).padStart(8, '0')).join('');
   }
 
-  // SHA-256 (hex) of the UTF-8 canonicalJson(value): the one digest of the D12
-  // exception's two sides, a quarantine backup's rawHash (store.js) and an upload's payloadHash
-  // (firebase.js). Synchronous (see sha256Hex).
+  // SHA-256 (hex) of the UTF-8 canonicalJson(value): the one digest used on both
+  // sides of the quarantine consent exception (a consent only counts while the raw text is
+  // unchanged): a quarantine backup's rawHash (store.js) and an upload's payloadHash (firebase.js).
+  // Synchronous (see sha256Hex).
   function sha256Canonical(value) {
     return sha256Hex(new TextEncoder().encode(canonicalJson(value)));
   }
@@ -280,20 +282,19 @@
     }
 
     let type = entry.type;
-    // Stage-1 ruling (controller), to be recorded in spec §17: a null type
-    // carries no content, so it is treated like a missing one.
+    // A null type carries no content, so it is treated like a missing one.
     if (type === undefined || type === null) {
       type = 'link';
     } else if (!ITEM_TYPES.includes(type)) {
-      // §9 stage 1: unknown types are not coerced; they are dropped and the
-      // loss is surfaced to the caller (quarantine + ask).
+      // Unknown types are not coerced; they are dropped and the loss is surfaced to the caller
+      // (quarantine + ask).
       lose(ctx, 'items.unknown-type');
       return null;
     }
 
     if (type === 'weather' && !hasFiniteCity(entry.city)) {
-      // §8.2: numeric validation comes first, a weather item without a usable
-      // location cannot be fetched or rendered.
+      // Numeric validation comes first: a weather item without a usable location cannot be fetched
+      // or rendered.
       lose(ctx, 'items.weather-city');
       return null;
     }
@@ -401,7 +402,7 @@
 
   // Normalizes the five synced fields of `raw` for the given origin
   // ('local' | 'cloud' | 'migration') according to the lossy-classification
-  // table (overview P1). Pure with respect to its input and to external state;
+  // table. Pure with respect to its input and to external state;
   // NOT deterministic: missing or duplicate ids are filled with random ones, so
   // two calls on the same raw may differ in those ids.
   //
@@ -437,8 +438,7 @@
     if (src.selected_engine === undefined) {
       fields.selected_engine = cloud ? undefined : DEFAULT_SELECTED_ENGINE;
     } else if (!isNonEmptyString(src.selected_engine)) {
-      // Stage-1 ruling (controller), to be recorded in spec §17: an invalid
-      // cloud scalar is "no opinion" (undefined), changed but not lossy.
+      // An invalid cloud scalar is "no opinion" (undefined), changed but not lossy.
       fields.selected_engine = cloud ? undefined : DEFAULT_SELECTED_ENGINE;
       reshape(ctx);
     } else {
@@ -450,8 +450,7 @@
     if (src.grid_columns === undefined) {
       fields.grid_columns = cloud ? undefined : DEFAULT_MAIN_GRID_COLUMNS;
     } else {
-      // Stage-1 ruling (controller), to be recorded in spec §17: numeric
-      // strings are parsed like the old clampMainGridColumns (parseInt, then
+      // Numeric strings are parsed like the old clampMainGridColumns (parseInt, then
       // clamp) and count as changed; anything still not finite is an invalid
       // scalar: cloud -> undefined ("no opinion"), otherwise the default 8.
       let value = src.grid_columns;
@@ -478,11 +477,10 @@
     };
   }
 
-  // Overview P3: after normalization the content equals the factory defaults.
+  // True when, after normalization, the content equals the factory defaults.
   // The default folder name is accepted in every registered language, so a
   // language switch never turns untouched defaults into "edited" data.
-  // Stage-1 ruling (controller), to be recorded in spec §17: input whose
-  // normalization is lossy is never pristine, so "pristine" can never license
+  // Input whose normalization is lossy is never pristine, so "pristine" can never license
   // silently overwriting data that held unrecognized entries.
   function isPristineContent(fields) {
     const normalized = normalize(fields, 'local');

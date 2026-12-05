@@ -1,5 +1,5 @@
-// Bare page ports talking to the real background lock broker in the stage-0 world (stage 2
-// Tasks 3-4). `getWorld` returns the current test's world, so one kit serves a whole test file.
+// Bare page ports talking to the real background lock broker in the multi-page test world.
+// `getWorld` returns the current test's world, so one kit serves a whole test file.
 // Every message a port receives is stamped with the fake monotonic time it arrived at.
 export function lockPortKit(getWorld) {
   const w = () => getWorld();

@@ -123,7 +123,7 @@ describe('events', () => {
     }
   });
 
-  it('delayNext lets event precede or follow resolve, the write always committed first (T4)', async () => {
+  it('delayNext lets event precede or follow resolve, the write always committed first', async () => {
     const { clock, storage } = setup();
     const order = [];
     storage.api('o').local.onChanged.addListener(() => order.push('event'));
@@ -289,7 +289,7 @@ describe('events', () => {
     expect(storage.pendingReordered('o')).toBe(0);
   });
 
-  it('chrome same-value check ignores object key order (m1)', async () => {
+  it('chrome same-value check ignores object key order', async () => {
     const { storage } = setup();
     const o = listen(storage, 'o');
     const w = storage.api('w').local;
@@ -316,7 +316,7 @@ describe('events', () => {
     expect(clock.errors.map((e) => [e.ctxId, e.source, e.error.message])).toEqual([['o', 'storage-listener', 'boom']]);
   });
 
-  it('a throwing listener does not skip the other listeners and the writer still settles (I6)', async () => {
+  it('a throwing listener does not skip the other listeners and the writer still settles', async () => {
     const { clock, storage } = setup();
     const seen = [];
     const area = storage.api('w').local;
@@ -331,7 +331,7 @@ describe('events', () => {
 });
 
 describe('flush with chained storage calls', () => {
-  it('flush returns only after a get, get, set, get chain has finished (m9)', async () => {
+  it('flush returns only after a get, get, set, get chain has finished', async () => {
     const { clock, storage } = setup();
     storage.seed({ a: 1 });
     const area = storage.api('page').local;
@@ -416,7 +416,7 @@ describe('fault injection', () => {
     await storage.api('w').local.set({ a: 2 }); // only the one call hangs
   });
 
-  it('hangNext returns a handle: the hung write lands later and can resolve after that (R-LOCK8)', async () => {
+  it('hangNext returns a handle: the hung write lands later and can resolve after that', async () => {
     const { clock, storage } = setup();
     const events = listen(storage, 'o');
     const hung = storage.hangNext('set');
@@ -603,7 +603,7 @@ describe('session area', () => {
   });
 });
 
-describe('settlement goes through clock.deliver (spec §10.1, C1)', () => {
+describe('settlement goes through clock.deliver', () => {
   it('a get made by a frozen context resolves only on thaw', async () => {
     const { clock, storage } = setup();
     storage.seed({ k: 1 });
@@ -659,7 +659,7 @@ describe('settlement goes through clock.deliver (spec §10.1, C1)', () => {
     expect(clock.heldLabels('p')).toEqual(['storage-resolve']);
   });
 
-  it('a discarded context never resumes and its later calls do nothing (I1)', async () => {
+  it('a discarded context never resumes and its later calls do nothing', async () => {
     const { clock, storage } = setup();
     let resumed = false;
     storage.api('p').local.get('k').then(() => { resumed = true; });

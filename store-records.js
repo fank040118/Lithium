@@ -1,14 +1,15 @@
-// Lithium data-record layer (pure: no storage, no DOM, no locks). Stage 2 Task 6.
+// Lithium data-record layer (pure: no storage, no DOM, no locks).
 //
 // Single authority for:
-//  - the storage keys of the record store and the data-record shape (spec 4.2);
-//  - how the next data record is derived from the one read under the lock: inc / rev / base by
-//    n5 and D21, the ancestor window by spec 4.6, new anc for rebuild and migration (D5a), the
-//    synthetic cloud cid for landing and migration (spec 4.6 落地行, 8.2 信任 v1);
-//  - the classification of a lithium_data onChanged event (spec 4.4 通知, D29, R5-I2);
-//  - the auth record (lithium_auth, spec 4.2; stage 3a Task 1): its two shells, how the next one
-//    is derived (inc / seq by D21, sessionId by D8) and the ordering of its onChanged events;
-//  - the sync record (lithium_sync, spec 4.2): its shell, how the next one is
+//  - the storage keys of the record store and the data-record shape;
+//  - how the next data record is derived from the one read under the lock: inc / rev / base
+//    continue the read value (same inc, rev + 1, base = its cid), the ancestor window, a new anc
+//    for rebuild and migration, the synthetic cloud cid for landing and migration;
+//  - the classification of a lithium_data onChanged event (drop, fork detection, ordering);
+//  - the auth record (lithium_auth): its two shells, how the next one is derived (inc / seq
+//    continue the read value, sessionId changes on sign-in, sign-up and sign-out) and the ordering
+//    of its onChanged events;
+//  - the sync record (lithium_sync): its shell, how the next one is
 //    derived from a sync view (inc / seq as the auth record) and the ordering of its events.
 // Callers (store-migrate.js, store.js and its parts) normalize the fields and own every storage
 // access.
@@ -19,11 +20,12 @@
   'use strict';
 
   const SCHEMA = 1;
-  // The migration level written to lithium_migration.to (addendum A0-1): a separate number from the
-  // data schema. 2 = the auth record exists (stage 3a); 3 = lithium_sync is written, or not needed
-  // (a fresh store).
+  // The migration level written to lithium_migration.to: a separate number from SCHEMA (the shape
+  // version of lithium_data): the level counts completed migration steps, the schema changes only
+  // when the record shape does.
+  // 2 = the auth record exists; 3 = lithium_sync is written, or not needed (a fresh store).
   const MIGRATION_LEVEL = 3;
-  // The lithium_auth schema this code reads and writes; a higher one is 'unsupported' (spec 4.3).
+  // The lithium_auth schema this code reads and writes; a higher one is 'unsupported'.
   const AUTH_SCHEMA = 1;
   // The lithium_sync schema this code reads and writes; a later or non-integer one is unsupported,
   // any other value an invalid sync record.
@@ -39,7 +41,7 @@
     migration: 'lithium_migration',
     backupPrefix: 'lithium_backup_',
   });
-  // 'reset' (addendum B 0.9, "start blank" on a switch to an empty cloud): default fields as a
+  // 'reset' ("start blank" on a switch to an empty cloud): default fields as a
   // pristine record that chains on the one read under the lock (no fork for other pages).
   const KINDS = Object.freeze(['edit', 'rebuild', 'landing', 'migration', 'fresh', 'reset']);
 
@@ -75,13 +77,13 @@
     return isObject(raw.fields);
   }
 
-  // n5 (spec 17 row 14): an old value is "valid" for chaining and fork detection iff it has a
+  // An old value is "valid" for chaining and fork detection iff it has a
   // string cid; every write based on it takes base = that cid.
   function hasValidCid(raw) {
     return isObject(raw) && typeof raw.cid === 'string';
   }
 
-  // Spec 4.6: keep from the new cid back to syncedCid (inclusive) plus K more; without syncedCid
+  // Ancestor window: keep from the new cid back to syncedCid (inclusive) plus K more; without syncedCid
   // in the window keep K + 1; never more than MAX. A syncedCid pushed out reads as not-descended.
   function nextAnc(prevAnc, newCid, syncedCid, window) {
     const K = window && window.K;
@@ -118,12 +120,12 @@
 
   const FIXED_PRISTINE = Object.freeze({ fresh: true, reset: true, edit: false, landing: false, rebuild: false });
 
-  // Derives the record to write from `prev`, the value read under the data lock (spec 4.3: base is
+  // Derives the record to write from `prev`, the value read under the data lock (base is
   // the cid read in the lock, rev is the read rev + 1). Returns the record and, when
   // syntheticCloud, the synthetic cid the caller stores as syncedCid.
-  //   kind 'migration' (F1): `pristine` is required (overview P3). `rev` / `editTs` carry the
-  //   legacy _fb_edit_rev + 1 / _fb_local_edit_ts (spec 8.2); `rev` is only accepted when prev has
-  //   no valid cid, since otherwise n5 fixes it at prev.rev + 1.
+  //   kind 'migration': `pristine` is required. `rev` / `editTs` carry the legacy
+  //   _fb_edit_rev + 1 / _fb_local_edit_ts; `rev` is only accepted when prev has no valid cid,
+  //   since otherwise it is fixed at prev.rev + 1.
   function nextDataRecord(prev, options) {
     const {
       fields, kind, pageId, grant, syncedCid = null, params, wallNow,
@@ -133,7 +135,7 @@
 
     const chained = hasValidCid(prev);
     if (chained && revOverride !== undefined) {
-      throw new RangeError('rev override is not allowed over a record with a valid cid (n5: rev = read rev + 1)');
+      throw new RangeError('rev override is not allowed over a record with a valid cid (rev = read rev + 1)');
     }
     const prevRev = chained && isNonNegativeInteger(prev.rev) ? prev.rev : null;
     const cid = newId();
@@ -165,10 +167,11 @@
     return { record, syntheticCid };
   }
 
-  // Spec 4.4 通知, in this order (R5-I2):
+  // Classification of a lithium_data onChanged event, in this order:
   //  1. same value (Firefox fires for unchanged writes) -> drop, before anything else;
   //  2. fork: the overwritten value had a cid and the new write neither repeats nor chains on it
-  //     (D29; inc is not compared). Detection does not stop step 3;
+  //     (this is how a late write over another page's value is detected; inc is not compared).
+  //     Detection does not stop step 3;
   //  3. ordering against the cache.
   // `drop` marks step 1 only; `action` is what to do with the cache. A removed or malformed new
   // value is never a fork and is resolved by refresh. Own cids report source 'self'.
@@ -198,9 +201,9 @@
     return !Number.isSafeInteger(schema) || schema > current;
   }
 
-  // ---- the auth record (spec 4.2 lithium_auth row) ---------------------------------------------
+  // ---- the auth record (lithium_auth) ---------------------------------------------
 
-  // A stored value whose schema this code does not know (spec 4.3: read as signed out, never
+  // A stored value whose schema this code does not know (read as signed out, never
   // written). Checked before the shell, whose shape a newer schema may have changed.
   function isUnsupportedAuthRecord(raw) {
     return isObject(raw) && isUnsupportedSchema(raw.schema, AUTH_SCHEMA);
@@ -231,11 +234,11 @@
   }
 
   // Derives the auth record to write from `prev`, the value read under the data lock. `next` is
-  // { uid, refresh, email, emailVerified } (signed in) or { signedOut: true }. D21: seq is the read
-  // seq + 1 on the read inc; without a usable prev, a new inc and seq 1. D8: `newSession` (sign-in,
+  // { uid, refresh, email, emailVerified } (signed in) or { signedOut: true }. seq is the read
+  // seq + 1 on the read inc; without a usable prev, a new inc and seq 1. `newSession` (sign-in,
   // sign-up, sign-out) takes a new sessionId; otherwise (token refresh, emailVerified) the read one
   // is kept, and a new one only when there is none. A same-session write may omit emailVerified
-  // (a token refresh, final review m5): the stored flag of the same account is kept, false without
+  // (a token refresh): the stored flag of the same account is kept, false without
   // one; a new session must state it. Throws TypeError for a malformed `next`.
   function nextAuthRecord(prev, given, { newSession, pageId } = {}) {
     if (typeof newSession !== 'boolean') throw new TypeError('auth record: newSession must be a boolean');
@@ -262,12 +265,12 @@
     };
   }
 
-  // Ordering of a lithium_auth onChanged event against the cached record (A1-8, D21):
+  // Ordering of a lithium_auth onChanged event against the cached record:
   //  - the same (inc, seq) as the overwritten value (Firefox fires for unchanged writes) -> drop;
   //  - same inc as the cache and a larger seq -> accept (a usable record only);
   //  - anything else (another inc, an equal or older seq, a removed, malformed or unsupported value)
-  //    -> refresh: re-read the auth key, whose result is accepted (D9).
-  // `ownKeys` holds `${inc}:${seq}` of this page's writes: source 'self' (D17).
+  //    -> refresh: re-read the auth key, whose result is accepted as is (an event is only a hint).
+  // `ownKeys` holds `${inc}:${seq}` of this page's writes: source 'self'.
   function classifyAuthEvent(oldValue, newValue, { cache, ownKeys }) {
     const sameSession = isObject(oldValue) && isObject(newValue) && oldValue.sessionId === newValue.sessionId;
     return classifySeqEvent(oldValue, newValue, { cache, ownKeys, usable: usableAuthRecord, same: sameSession });
@@ -287,7 +290,7 @@
     return { drop: false, action: 'refresh', source };
   }
 
-  // ---- the sync record (spec 4.2 lithium_sync row) ----------------------------------------------
+  // ---- the sync record (lithium_sync) ----------------------------------------------
 
   function isValidBaseline(b) {
     if (!isObject(b)) return false;
@@ -351,7 +354,7 @@
   // Shell check of { schema, inc, seq, baseUid, baseline, syncedCid, pending, hold, inflight, writer }
   // (`writer` is diagnostics only; the pending's shape is the read mapping's, isValidSyncShell). Any
   // schema other than SYNC_SCHEMA is invalid: it reads as an
-  // Unknown baseline with no syncedCid (spec 4.3 同步记录非法); an unsupported one
+  // Unknown baseline with no syncedCid; an unsupported one
   // (isUnsupportedSyncRecord) is in addition never rewritten.
   function isValidSyncRecord(raw) {
     if (!isObject(raw)) return false;
@@ -361,7 +364,7 @@
     return isValidSyncShell(raw);
   }
 
-  // A lithium_sync of a schema this build does not know (isUnsupportedSchema; as D11 for the data
+  // A lithium_sync of a schema this build does not know (isUnsupportedSchema; as for the data
   // and auth records): read as the default view, never rewritten: the sync writes are read-only and
   // updateAuth writes lithium_auth only.
   function isUnsupportedSyncRecord(raw) {
@@ -373,7 +376,7 @@
   }
 
   // Derives the sync record to write from `prev`, the value read under the data lock, and `view`, a
-  // SyncView. D21 as nextAuthRecord: seq is the read seq + 1 on the read inc; without a usable prev,
+  // SyncView. As nextAuthRecord: seq is the read seq + 1 on the read inc; without a usable prev,
   // a new inc and seq 1. Throws TypeError for a view of another shape (a malformed pending included).
   function nextSyncRecord(prev, view, { pageId } = {}) {
     if (!isObject(view) || !isValidSyncFields(view)) throw new TypeError('sync record: invalid sync view');

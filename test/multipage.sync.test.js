@@ -3,9 +3,9 @@ import { seedStoreRecords } from './helpers/seedStoreRecords.js';
 import { createLockLedger } from './helpers/lockLedger.js';
 import * as S from './characterization/support.js';
 
-// Stage 3b Task 6: two-page sync scenarios (spec §9 stage 3b row, §10.3; plan Task 6, addendum A6).
+// Two-page sync scenarios.
 // Signed-in newtab pages of one profile (app.js + firebase.js) against the cloud double and the real
-// lock broker in the stage-0 world, fake clock. Every page's cloud requests are tapped (tapRequests),
+// lock broker in the shared test world, fake clock. Every page's cloud requests are tapped (tapRequests),
 // so a scenario can tell which page sent what and whether two PATCHes were ever in flight at once.
 vi.setConfig({ testTimeout: 60000 });
 
@@ -106,7 +106,7 @@ async function advanceUntil(world, cond, { stepMs = 10, maxMs = 120000 } = {}) {
 
 const idle = (world, pages) => advanceUntil(world, () => pages.every((p) => !debugOf(p).syncBusy), { stepMs: 50 });
 
-describe('K5: edits on two pages upload without a conflict (§9 stage 3b)', () => {
+describe('edits on two pages upload without a conflict', () => {
   it('A edits, then B edits: both uploads go through, no conflict, never two PATCHes at once', async () => {
     const { world, pages: [a, b], net } = await signedInPages(2);
     const n0 = net.log.length;
@@ -127,7 +127,7 @@ describe('K5: edits on two pages upload without a conflict (§9 stage 3b)', () =
   });
 });
 
-describe('a concurrent PATCH only after a lost lease, caught by the precondition (R5-m6, Task 2 m5)', () => {
+describe('a concurrent PATCH only after a lost lease, caught by the precondition', () => {
   // A's PATCH is held on the wire while A is frozen past its lease, so the broker hands the sync
   // lock to B (after L + Q = 23 s), whose upload lands first; then A's held PATCH reaches the cloud
   // and its precondition rejects it (400, server side). A never sees that 400: its 20 s request
@@ -143,7 +143,7 @@ describe('a concurrent PATCH only after a lost lease, caught by the precondition
     const n0 = net.log.length;
     const gate = gateNextPatch(world);
 
-    // B hidden: it runs no sync task, so A's upload is the one on the wire (A4-3 would let B take it).
+    // B hidden: it runs no sync task, so A's upload is the one on the wire (a visible B would upload the edit too).
     b.hide();
     await S.runSettled(world, a, editItem('l1', { name: 'FromA' }));
     await advanceUntil(world, () => gate.held);
@@ -171,7 +171,7 @@ describe('a concurrent PATCH only after a lost lease, caught by the precondition
   }
 
   // A edits again (B hidden, so A uploads it): A goes on from B's version, the cross-page
-  // fast-forward (the view A adopted from B's sync event, or D5c on the I4 read, A3-1): one PATCH
+  // fast-forward (the view A adopted from B's sync event, or the fast-forward adoption on the task's own consistent read): one PATCH
   // whose precondition is B's version, no GET, no compare dialog.
   async function nextEditFastForwards({ world, a, b, net, afterB }) {
     b.hide();
@@ -210,10 +210,10 @@ describe('a concurrent PATCH only after a lost lease, caught by the precondition
   });
 });
 
-// K3 (§9 stage 3b): the upload judges from one in-lock read whether the stored record is the synced
+// The upload judges from one in-lock read whether the stored record is the synced
 // one (nothing to send) and whether it descends from it; a record that does not is compared with
-// the cloud before any PATCH. (The fork version, with differing content, is multipage.data A3.)
-describe('K3: the fast path judges the synced cid from one read, a non-descendant compares first', () => {
+// the cloud before any PATCH. (The fork version, with differing content, is test/multipage.data.test.js, "a write landing later than Q after the lease ran out".)
+describe('the fast path judges the synced cid from one read, a non-descendant compares first', () => {
   it('a page that missed the other page\'s upload sends nothing: the stored record is the synced one', async () => {
     const { world, pages: [a, b], net } = await signedInPages(2);
     // A misses every storage event of B's edit and upload (so it schedules nothing either).
@@ -233,7 +233,7 @@ describe('K3: the fast path judges the synced cid from one read, a non-descendan
   it('a record that does not descend from the synced cid is compared before any PATCH; equal content is adopted', async () => {
     const { world, pages: [a, b], net } = await signedInPages(2);
     b.hide();
-    // A stage-2 page (no store) moves the synced cid off the chain of the stored record.
+    // A store-less page (no store) moves the synced cid off the chain of the stored record.
     await S.runSettled(world, a, `chrome.storage.local.get('lithium_sync').then(({ lithium_sync: s }) =>
       chrome.storage.local.set({ lithium_sync: { ...s, seq: s.seq + 1, syncedCid: 'cid-not-on-the-chain' } }))`);
     await world.clock.advance(10);
@@ -250,12 +250,12 @@ describe('K3: the fast path judges the synced cid from one read, a non-descendan
   });
 });
 
-// Spec §9, D6 / S6, stage 4 (plan addendum A1): the pending is stored and shared by every page of
-// the profile. Once one page has recorded it no page uploads (each one's upload stops at its dequeue
-// guard, conflict-pending, with no request), and only the page that recorded it opened the dialog
-// (A1-7). Before stage 4 (3b) the pending was per page: every visible page paid its own rejected
-// PATCH and compare GET and held and showed its own conflict.
-describe('the pending is shared by every page (S6, stage 4 A1)', () => {
+// The pending is stored and shared by every page of the profile. Once one page has recorded it no
+// page uploads (each one's upload stops at its dequeue guard, conflict-pending, with no request),
+// and only the page that recorded it opened the dialog. The pending is not per page: otherwise
+// every visible page would pay its own rejected PATCH and compare GET, and hold and show its own
+// conflict.
+describe('the pending is shared by every page', () => {
   it('a pending recorded on page A stops page B\'s upload without a request', async () => {
     const { world, pages: [a, b], net } = await signedInPages(2);
     b.hide();
@@ -312,11 +312,11 @@ describe('the pending is shared by every page (S6, stage 4 A1)', () => {
   });
 });
 
-// §9 stage 3b: after the migration only a device whose v1 state is not trusted compares. A trusted
+// After the migration only a device whose v1 state is not trusted compares. A trusted
 // dirty v1 device (edit rev past the synced rev, this account's valid baseline) becomes a dirty
 // descendant of a synthesized synced cid and uploads over its baseline; an untrusted one (here: the
 // raw baseline is missing, only its ms survives) has no synced cid and compares first.
-describe('after the migration only an untrusted device compares (§9 stage 3b)', () => {
+describe('after the migration only an untrusted device compares', () => {
   const LOCAL = [{ ...L1, name: 'LocalEdit' }, L2];
   async function v1Pages(extra) {
     const world = S.newWorld();
@@ -351,11 +351,11 @@ describe('after the migration only an untrusted device compares (§9 stage 3b)',
   });
 });
 
-// §10.3 "等锁期间切号" across pages (addendum A2-10, A6; the single-page versions are in
+// A session change while a task waits for the sync lock, across pages (the single-page versions are in
 // firebase.sync-lock.test.js): page B holds the real sync lock (through the broker) while page A's
 // task waits for it; the session changes on B, A follows, and A's task ends session-changed once it
 // would get the lock, with no request and no write of its own.
-describe('§10.3: the session changes on another page while a task waits for the sync lock', () => {
+describe('the session changes on another page while a task waits for the sync lock', () => {
   // B takes the sync lock as a sync task would and keeps it until window.__releaseSync().
   async function holdSyncLockOn(world, page) {
     page.run(`globalThis.__syncHeld = false;
@@ -395,9 +395,9 @@ describe('§10.3: the session changes on another page while a task waits for the
     expect(result().r).toMatchObject({ skipped: true, reason: 'session-changed' });
     expect(net.log.slice(n0).filter((e) => e.page === a.id && e.op === 'PATCH')).toEqual([]);
     expect(writesBy(world, a, w0).filter((w) => w.keys.includes('lithium_data'))).toEqual([]);
-    // Stage 4: the old session's task wrote nothing. Every lithium_sync write of A comes after the
+    // The old session's task wrote nothing. Every lithium_sync write of A comes after the
     // last auth write (B's sign-out, or its sign-in to uid-b): after the switch, A's follow pull of
-    // the new session records the switch pending in the sync record (A1-3; before stage 4 it lived
+    // the new session records the switch pending in the sync record (stored, not kept
     // in A's memory); after a sign-out A has no session to write for.
     const after = world.storage.writes.slice(w0);
     const lastAuth = after.findLastIndex((w) => w.area === 'local' && w.keys.includes('lithium_auth'));
@@ -475,9 +475,9 @@ describe('§10.3: the session changes on another page while a task waits for the
   });
 });
 
-// The switch to an empty cloud, "start blank", end to end under the real sync lock (todo
-// store-s3b-sync-lock-carry, acceptance 2): A's reset is written while A's task holds the broker's
-// sync lock; the other page follows; the first edit after it imports once into the new account.
+// The switch to an empty cloud, "start blank", end to end under the real sync lock: A's reset is
+// written while A's task holds the broker's sync lock; the other page follows; the first edit after
+// it imports once into the new account.
 describe('start blank on a switch to an empty cloud, under the sync lock (two pages)', () => {
   it('the reset is written under the page\'s sync grant, both pages follow, and the first edit imports once', async () => {
     const accounts = { 'b@example.com': { password: 'pw', uid: 'uid-b' } };
@@ -537,13 +537,13 @@ describe('start blank on a switch to an empty cloud, under the sync lock (two pa
   });
 });
 
-// Review Focus / §10.5 on the fake clock: one page hidden for 10 minutes while the other edits. The
+// On the fake clock: one page hidden for 10 minutes while the other edits. The
 // hidden page starts no network sync; once shown it only catches up (no request for data the
 // visible page already uploaded), and no two PATCHes are ever in flight at once.
 describe('a page hidden for 10 minutes, then shown (fake clock)', () => {
   it('sends nothing while hidden, catches up when shown, and never PATCHes concurrently', async () => {
     const { world, pages: [a, b], net } = await signedInPages(2);
-    // A edits and is hidden before its debounce: the visible page uploads A's edit (A4-3).
+    // A edits and is hidden before its debounce: the visible page uploads A's edit.
     await S.runSettled(world, a, editItem('l1', { name: 'A-before-hide' }));
     a.hide();
     const hiddenAt = net.log.length;

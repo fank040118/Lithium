@@ -10,10 +10,9 @@ import {
   storedBaselineRaw,
 } from './helpers/setupSignedInFirebase.js';
 
-// Spec §6.3 (an upload whose outcome is unknown), §7.3 (an in-flight snapshot
-// hit while a conflict is pending counts as "same content"), §10.1-9/12/14.
-// Stage 3b Task 3 (addendum A3-2b, S3): the snapshot is the persisted list
-// lithium_sync.inflight, appended before every PATCH; the in-memory record is gone.
+// An upload whose outcome is unknown, and an in-flight snapshot hit while a conflict is pending
+// (which counts as "same content"). The snapshot is the persisted list
+// lithium_sync.inflight, appended before every PATCH.
 
 const RAW_KEY = '_fb_cloud_update_time';
 const CLOUD_V1 = '2024-06-02T00:00:00.000000Z';
@@ -65,9 +64,8 @@ async function flush() {
   for (let i = 0; i < 20; i += 1) await vi.advanceTimersByTimeAsync(0);
 }
 
-// (Stage 2 Task 13: different globals are a new cid against the synced one.)
-// A copy: a test editing the globals in place must not change LOCAL_ITEMS for the next one
-// (upload-precondition-followups §1.2).
+// (Different globals are a new cid against the synced one.)
+// A copy: a test editing the globals in place must not change LOCAL_ITEMS for the next one.
 async function seedDirty(fb, storage, items = LOCAL_ITEMS) {
   globalThis.items = structuredClone(items);
 }
@@ -145,8 +143,8 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
-describe('recording the in-flight snapshot (§6.3)', () => {
-  it('1. PATCH network failure → a later auto pull of that payload adopts it without landing, clean', async () => {
+describe('recording the in-flight snapshot', () => {
+  it('PATCH network failure → a later auto pull of that payload adopts it without landing, clean', async () => {
     const { fb, net, storage } = await setup();
     net.patch = networkFail;
     await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'network' });
@@ -167,7 +165,7 @@ describe('recording the in-flight snapshot (§6.3)', () => {
     expect(inflight()).toBeNull();
   });
 
-  it('2. an edit after the failed PATCH stays dirty and is re-uploaded once against the adopted raw', async () => {
+  it('an edit after the failed PATCH stays dirty and is re-uploaded once against the adopted raw', async () => {
     const { fb, net, storage } = await setup();
     net.patch = networkFail;
     await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'network' });
@@ -207,13 +205,13 @@ describe('recording the in-flight snapshot (§6.3)', () => {
     expect(fb._isDirty()).toBe(true);
   });
 
-  it('3. a PATCH timeout (20s) keeps the entry appended before the PATCH (§10.1-12)', async () => {
+  it('a PATCH timeout (20s) keeps the entry appended before the PATCH', async () => {
     const { fb, net } = await setup();
     net.patch = hang;
     let err = null;
     fb.syncToCloud().catch((e) => { err = e; });
     await flush();
-    // A3-2: on record before the request went out.
+    // On record before the request went out.
     expect(net.patches).toHaveLength(1);
     expect(inflight()).toEqual([entryOf(fb, LOCAL_ITEMS, net.patches[0])]);
     await vi.advanceTimersByTimeAsync(TIMEOUT_MS);
@@ -226,11 +224,11 @@ describe('recording the in-flight snapshot (§6.3)', () => {
     expect(fb._isDirty()).toBe(false);
   });
 
-  it('4. a 200 without updateTime rejects firestore and keeps the entry', async () => {
+  it('a 200 without updateTime rejects firestore and keeps the entry', async () => {
     const { fb, net } = await setup();
     net.patch = async () => jsonResponse(200, {});
     await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'firestore' });
-    // The payload hashed is the body sent: the stored record's fields, normalized (stage 3b A2-7).
+    // The payload hashed is the body sent: the stored record's fields, normalized.
     expect(net.patches[0].body.fields.items).toEqual(fb._toFV(JSON.stringify(
       globalThis.LithiumNormalize.normalize({ items: LOCAL_ITEMS }, 'local').fields.items)));
     expect(inflight()).toEqual([entryOf(fb, LOCAL_ITEMS, net.patches[0])]);
@@ -248,7 +246,7 @@ describe('recording the in-flight snapshot (§6.3)', () => {
     expect(fb._isDirty()).toBe(false);
   });
 
-  it('a definite HTTP error keeps the list; a later successful PATCH clears it (A3-2b item 3)', async () => {
+  it('a definite HTTP error keeps the list; a later successful PATCH clears it', async () => {
     const { fb, net } = await setup();
     net.patch = async () => jsonResponse(500, { error: { status: 'INTERNAL', message: 'boom' } });
     await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'firestore' });
@@ -263,7 +261,7 @@ describe('recording the in-flight snapshot (§6.3)', () => {
     expect(inflight()).toBeNull();
   });
 
-  it('8. after two failures, a cloud equal to the first payload is still a hit (the list keeps both)', async () => {
+  it('after two failures, a cloud equal to the first payload is still a hit (the list keeps both)', async () => {
     const { fb, net } = await setup();
     net.patch = networkFail;
     await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'network' });
@@ -283,7 +281,7 @@ describe('recording the in-flight snapshot (§6.3)', () => {
     expect(inflight()).toBeNull();
   });
 
-  it('9. _resetSession keeps the stored list (it belongs to the profile); only a sign-out clears it', async () => {
+  it('_resetSession keeps the stored list (it belongs to the profile); only a sign-out clears it', async () => {
     const { fb, net } = await setup();
     net.patch = networkFail;
     await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'network' });
@@ -300,7 +298,7 @@ describe('recording the in-flight snapshot (§6.3)', () => {
     fb.syncToCloud().catch((e) => { err = e; });
     await flush();
     expect(inflight()).toHaveLength(1);
-    await fb.fbSignOut(); // clears the list in the sign-out's own write (A1-4)
+    await fb.fbSignOut(); // clears the list in the sign-out's own write
     expect(inflight()).toBeNull();
     const before = JSON.stringify(globalThis.chrome._data.lithium_sync);
     await vi.advanceTimersByTimeAsync(TIMEOUT_MS);
@@ -310,8 +308,8 @@ describe('recording the in-flight snapshot (§6.3)', () => {
   });
 });
 
-describe('in-flight snapshot while a conflict is pending (§7.3)', () => {
-  it('5. choose-cloud does not check the snapshot: it lands as usual', async () => {
+describe('in-flight snapshot while a conflict is pending', () => {
+  it('choose-cloud does not check the snapshot: it lands as usual', async () => {
     const { fb, net, storage } = await setupConflict();
     net.patch = networkFail;
     await expect(fb.fbResolveSyncConflict('local')).resolves.toEqual({ ok: false, code: 'network' });
@@ -326,11 +324,11 @@ describe('in-flight snapshot while a conflict is pending (§7.3)', () => {
     expect(globalThis.render).toHaveBeenCalled();
     expect(landingKeys()).toContain('lithium_data');
     expect(fb.fbGetSyncConflict()).toBeNull();
-    // The landing cleared the list in its own write (A3-4b).
+    // The landing cleared the list in its own write.
     expect(inflight()).toBeNull();
   });
 
-  it('6. a hit while pending → pending cleared, dialog closed, clean, no landing, no hook', async () => {
+  it('a hit while pending → pending cleared, dialog closed, clean, no landing, no hook', async () => {
     const { fb, net, storage } = await setupConflict();
     net.patch = networkFail;
     await expect(fb.fbResolveSyncConflict('local')).resolves.toEqual({ ok: false, code: 'network' });
@@ -352,7 +350,7 @@ describe('in-flight snapshot while a conflict is pending (§7.3)', () => {
     expect(hook).not.toHaveBeenCalled();
   });
 
-  it('6b. a hit while pending after a later edit → pending cleared without a new dialog, dirty, re-uploaded', async () => {
+  it('a hit while pending after a later edit → pending cleared without a new dialog, dirty, re-uploaded', async () => {
     const { fb, net, storage } = await setupConflict();
     net.patch = networkFail;
     await expect(fb.fbResolveSyncConflict('local')).resolves.toEqual({ ok: false, code: 'network' });
@@ -378,7 +376,7 @@ describe('in-flight snapshot while a conflict is pending (§7.3)', () => {
     expect(hook).not.toHaveBeenCalled();
   });
 
-  it('7. choose-local timed out but landed → choosing local again: precondition fails, recovery hits, ok (§10.1-9)', async () => {
+  it('choose-local timed out but landed → choosing local again: precondition fails, recovery hits, ok', async () => {
     const { fb, net, storage } = await setupConflict();
     const landingKeys = trackStorageWrites(storage);
     globalThis.render = vi.fn();
@@ -407,7 +405,7 @@ describe('in-flight snapshot while a conflict is pending (§7.3)', () => {
     expect(fb._getCloudBaseline().baseline).toMatchObject({ kind: 'known', raw: CLOUD_V2 });
   });
 
-  it('7b. same, with an edit after the timeout → the retry PATCH uploads it against the adopted raw', async () => {
+  it('same, with an edit after the timeout → the retry PATCH uploads it against the adopted raw', async () => {
     const { fb, net } = await setupConflict();
     net.patch = networkFail;
     await expect(fb.fbResolveSyncConflict('local')).resolves.toEqual({ ok: false, code: 'network' });

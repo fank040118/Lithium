@@ -27,7 +27,7 @@ export function firestoreGetRoute(responder) {
   };
 }
 
-// I3 guard (spec §3.1): every PATCH must carry a Firestore precondition. A
+// Guard: every PATCH must carry a Firestore precondition. A
 // violation is recorded rather than thrown — a throw inside the fetch double
 // would surface as a `network` error and be swallowed by the sync paths — and
 // asserted by the global afterEach in test/setup/preconditionGuard.js.
@@ -71,7 +71,7 @@ export function firestorePatchRoute(responder, { requirePrecondition = true } = 
 export const SEED_UPDATE_TIME = '2024-01-01T00:00:00.000000Z';
 export const SEED_UPDATE_MS = Date.parse('2024-01-01T00:00:00Z');
 
-// The sync record (stage 3b: lithium_sync) of the baseline account TEST_UID.
+// The sync record (lithium_sync) of the baseline account TEST_UID.
 function baselineSeed(baseline) {
   let kind = { kind: 'unknown' };
   if (baseline === 'absent') kind = { kind: 'absent' };
@@ -81,16 +81,16 @@ function baselineSeed(baseline) {
 
 // baseline: raw updateTime string (Known), 'absent', or null (Unknown).
 // store: installs the LithiumStore double over the app globals (globalsStore.js), which the
-// landing needs since stage 2 Task 11; pass false when the test brings its own store.
+// landing needs; pass false when the test brings its own store.
 // synced (with the double): the initial globals are the synced record (syncedCid = their cid), the
-// clean starting point; a test then makes the state dirty by changing the globals (Task 13).
+// clean starting point; a test then makes the state dirty by changing the globals.
 // gridColumns: the initial mainGridColumns (part of the synced record).
 export async function setupSignedInFirebase(fb, { extraRoutes = [], baseline = SEED_UPDATE_TIME, store = true, synced = true, gridColumns = 4 } = {}) {
   const storage = createMockChromeStorage({
-    // Stage 3a Task 2: the auth record the store migrated the legacy keys into.
+    // The auth record the store migrated the legacy keys into.
     lithium_auth: authRecord({ uid: TEST_UID }),
-    // The sync record of a signed-in install (baseline account TEST_UID; the stage-2 migration seeds
-    // it from _fb_uid, review I7; _loadAuth no longer does, stage 2 Task 14).
+    // The sync record of a signed-in install (baseline account TEST_UID; the migration seeds it from
+    // _fb_uid, and _loadAuth no longer does).
     ...baselineSeed(baseline),
   });
   globalThis.chrome = storage;
@@ -117,7 +117,7 @@ export async function setupSignedInFirebase(fb, { extraRoutes = [], baseline = S
   return { storage, uid: TEST_UID };
 }
 
-// Stage 2 Task 13 (dirtiness is cid vs syncedCid): the synced cid in storage, and whether it is the
+// Dirtiness is cid vs syncedCid: the synced cid in storage, and whether it is the
 // current record's (the globals store double's cid of the globals).
 export const storedSyncedCid = (storage) => storage._data.lithium_sync?.syncedCid ?? null;
 export const isSyncedNow = (storage) => storedSyncedCid(storage) === globalThis.LithiumStore.snapshot().cid;
@@ -136,17 +136,17 @@ export async function markSynced(fb) {
   await fb._loadCloudBaseline();
 }
 
-// Sets the persisted cloud baseline to the Known `raw` through the store's sync view (stage 2 ruling
-// F8; replaces the removed _setCloudBaseline) and loads it into fb's memory.
+// Sets the persisted cloud baseline to the Known `raw` through the store's sync view (replaces the removed
+// _setCloudBaseline) and loads it into fb's memory.
 export async function setBaseline(fb, raw) {
   const store = globalThis.LithiumStore;
-  // As a sync task would: under the sync lock, with its grant (stage 3b A2-4).
+  // As a sync task would: under the sync lock, with its grant.
   const r = await granted(store).updateSync((view) => ({ ...view, baseline: { kind: 'known', raw } }), { sessionId: store.readAuth().sessionId });
   if (r.status !== 'ok') throw new Error(`setBaseline: ${r.status}`);
   await fb._loadCloudBaseline();
 }
 
-// ---- the stored sync record (stage 3b: lithium_sync replaces the v1 baseline keys and the transit
+// ---- the stored sync record (lithium_sync replaces the v1 baseline keys and the transit
 // record) as the tests read and patch it directly ----------------------------------------------------
 
 export const storedSync = (storage) => storage._data.lithium_sync;
@@ -166,7 +166,7 @@ export function patchStoredSync(storage, patch) {
   storage._data.lithium_sync = { ...prev, seq: prev.seq + 1, ...patch };
 }
 
-// A pending of the stage 4 shape (plan addendum A1-2, B-1) of the stored lithium_auth's session, as
+// A pending of the stored lithium_auth's session, as
 // another page would record it; `over` replaces fields.
 export function storedSessionPending(storage, over = {}) {
   const auth = storage._data.lithium_auth || {};

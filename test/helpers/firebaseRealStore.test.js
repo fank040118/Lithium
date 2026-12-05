@@ -3,8 +3,7 @@ import { assignSeed } from './firebaseRealStore.js';
 import { syncRecord } from './seedStoreRecords.js';
 
 // assignSeed writes the seed as given; keeping the signed-in baseline over a seeded lithium_sync
-// without a baseline account is an explicit option (stage 4 Task 0, plan addendum B-6;
-// store-s3b-minors.md item 5).
+// without a baseline account is an explicit option.
 const SIGNED_IN_SYNC = Object.freeze(syncRecord({ baseUid: 'test-uid', baseline: { kind: 'known', raw: '2024-01-01T00:00:00.000000Z' } }));
 
 describe('assignSeed', () => {

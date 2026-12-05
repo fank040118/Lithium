@@ -7,14 +7,12 @@ import { createWorld } from './helpers/world.js';
 // World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
 vi.setConfig({ testTimeout: 30000 });
 
-// Stage 2 Task 7: loadV2, the lithium_data load state matrix (spec §4.3; review I3, B1; review #2
-// I1, m11; review #3 m2; addendum A "store / page fail-closed", "unified predicate", Task 7 row;
-// addendum C orphan-backup and backup-key rows; rulings F2, F4, F5, F16, F17).
+// loadV2, the lithium_data load state matrix.
 
 const link = (over = {}) => ({ id: 'l1', type: 'link', name: 'L', url: 'https://a.test', icon: '', size: '1x1', ...over });
 const NOW = 1_800_000_000_000;
-// A store at the current migration level (stage 3a: 2), so a valid record loads on the 'ok' row.
-const LEVEL = Object.freeze({ from: 'v1', to: 3, at: 1 }); // the current migration level (stage 3b)
+// A store at the current migration level, so a valid record loads on the 'ok' row.
+const LEVEL = Object.freeze({ from: 'v1', to: 3, at: 1 });
 
 let cs;
 let store;
@@ -64,7 +62,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('status (addendum A unified predicate)', () => {
+describe('status', () => {
   it('starts as loading, not writable', () => {
     boot();
     expect(store.status()).toEqual({
@@ -80,7 +78,7 @@ describe('status (addendum A unified predicate)', () => {
   });
 });
 
-describe('load state matrix (spec §4.3)', () => {
+describe('load state matrix', () => {
   it('a throwing read is read-failed with zero writes', async () => {
     boot({ lithium_data: record() }, { failures: { get: reject('boom') } });
     const status = await store.load();
@@ -194,7 +192,7 @@ describe('load state matrix (spec §4.3)', () => {
     expect(cs._data).not.toHaveProperty('_fb_sync_baseline_uid'); // no seed over a newer login
     expect(cs._data).not.toHaveProperty('lithium_quarantine');
 
-    // No legacy data at all, only transit: still a migration (not fresh), default fields, pristine by P3.
+    // No legacy data at all, only transit: still a migration (not fresh), default fields, pristine.
     unloadStoreModule();
     boot({ lithium_sync_transit: transit });
     expect((await store.load()).load).toBe('ok');
@@ -285,7 +283,7 @@ describe('load state matrix (spec §4.3)', () => {
   });
 });
 
-describe('a new local quarantine over an existing record (ruling R-T7a, spec §17 row 31)', () => {
+describe('a new local quarantine over an existing record', () => {
   const lossyData = () => record({ fields: { ...defaults(), items: [link(), { type: 'bogus' }] } });
   const pending = (over) => ({ origin: 'cloud', droppedCount: 2, backupKey: 'lithium_backup_c', consent: null, at: 1, ...over });
 
@@ -333,7 +331,7 @@ describe('a new local quarantine over an existing record (ruling R-T7a, spec §1
   });
 });
 
-describe('parseQuarantine (spec §17 rows 29, 31)', () => {
+describe('parseQuarantine', () => {
   const loadWith = async (q) => {
     boot({ lithium_data: record(), lithium_quarantine: q });
     await store.load();
@@ -391,7 +389,7 @@ describe('sp_ localStorage and the baseline uid seed', () => {
     expect(localStorage.getItem('sp_startpage_items')).not.toBeNull();
   });
 
-  it('a throwing sp_ read is read-failed with zero writes, and the next load migrates the sp_ data (ruling R-T7b)', async () => {
+  it('a throwing sp_ read is read-failed with zero writes, and the next load migrates the sp_ data', async () => {
     localStorage.setItem('sp_startpage_items', JSON.stringify([link({ id: 'sp' })]));
     const getItem = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('denied'); });
     boot({ startpage_engines: [] });
@@ -424,7 +422,7 @@ describe('sp_ localStorage and the baseline uid seed', () => {
     boot({ startpage_items: [link()], _fb_uid: 'u1', _fb_refresh: 'tok' });
     await store.load();
     expect(setSpy).toHaveBeenCalledTimes(1);
-    // Stage 3b (A0-2): the seed is lithium_sync.baseUid; the baseline uid key is not written.
+    // The seed is lithium_sync.baseUid; the baseline uid key is not written.
     expect(setSpy.mock.calls[0][0].lithium_sync.baseUid).toBe('u1');
     expect(cs._data).not.toHaveProperty('_fb_sync_baseline_uid');
   });
@@ -446,7 +444,7 @@ describe('lock outcomes', () => {
     expect((await store.load()).load).toBe('ok');
   });
 
-  describe('lock-timeout (review B1)', () => {
+  describe('lock-timeout', () => {
     const WAIT = 100;
     let other;
 
@@ -481,7 +479,7 @@ describe('lock outcomes', () => {
       expect(setSpy).toHaveBeenCalledTimes(1);
       expect(cs._data.lithium_data.fields.items).toEqual([link()]);
       // Same view: no refresh. The planned auth shell is shown while pending and written with the
-      // same sessionId (A1-4), so it is reported once.
+      // same sessionId, so it is reported once.
       expect(events).toEqual(['status', 'auth:load', 'status']);
     });
 
@@ -547,7 +545,7 @@ describe('lock outcomes', () => {
       expect(store.status()).toMatchObject({ load: 'ok', pendingInit: null });
       expect(setSpy).not.toHaveBeenCalled();
       expect(store.snapshot().fields.items).toEqual([link({ id: 'x', name: 'Other' })]);
-      // auth:load: the pending plan showed the auth shell the migration would have written (A1-4);
+      // auth:load: the pending plan showed the auth shell the migration would have written;
       // the other page's initialization wrote none.
       expect(events).toEqual(['status', 'auth:load', 'status', 'data:refresh', 'auth:load']);
     });
@@ -620,7 +618,7 @@ describe('lock outcomes', () => {
   });
 });
 
-describe('fail-closed (addendum A; rulings F17)', () => {
+describe('fail-closed', () => {
   const throwingNormalize = () => {
     const N = globalThis.LithiumNormalize;
     globalThis.LithiumNormalize = Object.freeze({ ...N, normalize() { throw new Error('normalize bug'); } });
@@ -664,7 +662,7 @@ describe('fail-closed (addendum A; rulings F17)', () => {
   });
 });
 
-describe('two pages against the real broker (stage-0 world)', () => {
+describe('two pages against the real broker (shared test world)', () => {
   let world;
   afterEach(() => {
     if (world) world.assertNoErrors();
@@ -699,7 +697,7 @@ describe('two pages against the real broker (stage-0 world)', () => {
     // The generated item id shows both pages hold the one record that was written.
     expect(fieldsOf(a)).toEqual(stored.fields);
     expect(fieldsOf(b)).toEqual(stored.fields);
-    // Both snapshots carry the cid of that one record (snapshot() exposes it from Task 8).
+    // Both snapshots carry the cid of that one record.
     const cidOf = (p) => p.run('LithiumStore.snapshot().cid');
     expect(cidOf(a)).toBe(stored.cid);
     expect(cidOf(b)).toBe(stored.cid);

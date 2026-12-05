@@ -14,19 +14,19 @@ import * as S from './characterization/support.js';
 // World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
 vi.setConfig({ testTimeout: 30000 });
 
-// Stage 2 Task 15: randomized interleaving (spec §10.3 "随机交错"). 3–5 store pages against the real
-// lock broker in the stage-0 world, 200 rounds of random operations: append-only commits (review
-// I10: each adds one item `m-<page>-<n>`, never edits or deletes, so the verdict is unambiguous),
+// Randomized interleaving. 3–5 store pages against the real
+// lock broker in the shared test world (helpers/world.js), 200 rounds of random operations: append-only commits
+// (each adds one item `m-<page>-<n>`, never edits or deletes, so the verdict is unambiguous),
 // freezes (sometimes past L, sometimes inside the page's own commit), thaws in a random delivery
 // order, page close / reopen, event delays, background kill + restart (sometimes kept down, sometimes
-// while a write is in flight), storage.session write failures, delayed sets in both T4 orders and
-// delayed reads. Premise (§10.3): those landing delays are below Q, and the heartbeats follow rule 8
-// (the shipped lock-params).
-// Fault operations drive the failure branches the oracle judges (review fix round 1): a rejected
+// while a write is in flight), storage.session write failures, delayed sets in both orders of the set's storage event and its resolution, and
+// delayed reads. Premise: those landing delays are below Q (L is the lease, Q the wait before a lost lease is regranted), and the heartbeats follow
+// the shipped lock-params.
+// Fault operations drive the failure branches the oracle judges: a rejected
 // set (write-failed), aborting / throwing mutators (aborted), a page frozen past L + Q on each of its
-// three grants (lock-lost: A1 and both redos), a write resolved while its page is frozen past L + Q
+// three grants (lock-lost: the first attempt and both redos), a write resolved while its page is frozen past L + Q
 // whose verdict re-read fails (write-unknown), and a set hung beyond L + Q (BEYOND the premise; the
-// page stops renewing after L - delta, ruling R-T15a) that then lands late (a fork, D29) or is
+// page stops renewing after L - delta) that then lands late (a fork) or is
 // rejected. The last test asserts that the default seeds reach each of these between them.
 // Two variants: store-only pages (fast, many seeds), and signed-in newtab pages (app.js +
 // firebase.js) against a cloud double, so uploads and pulls interleave with everything above.
@@ -42,12 +42,12 @@ vi.setConfig({ testTimeout: 30000 });
 // cloud never loses an item between versions (no older snapshot PATCHed over a newer version), only
 // ever holds items some stored record had, and every PATCH carried a precondition.
 //
-// Stage 3b Task 6 (sync variant only; the store variant's operations and seeds are unchanged): a
+// Sync variant only (the store variant's operations and seeds are unchanged): a
 // manual upload, another device rewriting the cloud (Cloud.setDoc appending an `x-<n>` item), a
 // page hidden for a while and shown again, and a page closed right after its commit (before its own
 // upload). Checked on top: no non-descendant upload (each PATCH over a Known cloud version, sent
 // while its page holds a valid sync grant, uploads a record that is or descends from the stored
-// synced cid: a non-descendant is compared first, D7 / K3); another device's items may be missing
+// synced cid: a non-descendant is compared first); another device's items may be missing
 // from storage only while a page holds a conflict; and unless a page ends with a pending conflict,
 // the dirty record is
 // eventually uploaded by some visible page (the stored record is the synced one, the cloud holds
@@ -66,27 +66,27 @@ const ROUNDS = Number(process.env.ROUNDS) || 200;
 const MAX_PAGES = 5;
 const MIN_PAGES = 2;
 const DEFAULT_ITEM = { id: 'l1', type: 'link', name: 'Base', url: 'https://base.test/', size: '1x1' };
-// Results whose item must not be in storage (§4.4; Task 8: lock-lost means the write was never issued).
+// Results whose item must not be in storage (lock-lost means the write was never issued).
 const NOT_WRITTEN = new Set([
   'lock-lost', 'write-failed', 'aborted', 'lock-timeout', 'lock-unavailable', 'read-only', 'stale',
   'unchanged', 'quarantined-lossy',
 ]);
 const THAW_LABELS = ['timer', 'storage', 'storage-resolve', 'port-message', 'port-disconnect'];
 const SYNC_THAW_LABELS = [...THAW_LABELS, 'fetch-resolve', 'crypto-resolve'];
-// Who may write which local keys (D1 writer funnel; stage 2 Global Constraints): the store owns
+// Who may write which local keys (the writer funnel): the store owns
 // lithium_* and the sync view; in the sync variant firebase.js writes its auth keys and the cache
 // modules their caches, nothing else.
 const STORE_FILE = /^store(-[a-z]+)*\.js$/;
 const OTHER_WRITERS = /^(firebase|iconCache|weather)\.js$/;
 
-// Outcomes the default store seeds must reach between them (review: the phantom-write oracle is
+// Outcomes the default store seeds must reach between them (the phantom-write oracle is
 // only meaningful if these occur). Filled by the store runs, checked by the last test.
 const MUST_REACH = ['lock-lost', 'write-unknown', 'write-failed', 'aborted', 'late-fork'];
 const aggregate = { runs: 0, counts: {} };
-// The same for the sync seeds (Task 6): every new operation, a descent check that ran, and a run
+// The same for the sync seeds: every new operation, a descent check that ran, and a run
 // that closed a page holding an unuploaded edit and still ended with that edit in the cloud.
 const SYNC_MUST_REACH = ['manualUpload', 'otherDevice', 'offChain', 'offChainCompared', 'hide', 'closedDirty', 'descentChecked', 'closedDirtyThenSynced'];
-// The context of a stage-2 page's raw sync view write (offChain): allowed by the writer check.
+// The context of a store-less page's raw sync view write (offChain): allowed by the writer check.
 const LEGACY_WRITER = 'legacy-page';
 const syncAggregate = { runs: 0, counts: {} };
 
@@ -198,7 +198,7 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
   const freezeOnIssue = new Set(); // unknownVerdict: freeze the page as its next lithium_data set is issued
 
   // Every store write, checked the moment it is issued, against two independent views:
-  //  - the ledger rebuilt from the port traffic (rule 1): the grant is this page's, not lost, proven
+  //  - the ledger rebuilt from the port traffic: the grant is this page's, not lost, proven
   //    less than L - delta ago on both clocks (a lithium_data record names its grant; any other
   //    store write needs some such data grant of the page);
   //  - the live broker: the grant is its current data holder when it is the same instance, and a
@@ -253,7 +253,7 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
     checkGrant(pageId, (current || valid[0]).grantId, (current || valid[0]).instanceId);
   }
 
-  // The storage chain, as an always-listening observer context sees it (D29 at the storage level):
+  // The storage chain, as an always-listening observer context sees it (a fork detected at the storage level):
   // every new record chains on the one it replaced; no cid is ever written twice.
   const seenCids = new Set([storage.dump().lithium_data.cid]);
   // Every record's ancestry as stored (the descent oracle below judges from these, not the page).
@@ -277,7 +277,7 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
         return;
       }
       // Beyond the premise: the edits only the overwritten record had are lost, which the oracle
-      // accepts because this fork is surfaced (D29).
+      // accepts because this fork is surfaced.
       const kept = new Set((newValue.fields.items || []).map((i) => i.id));
       const lost = (oldValue.fields && oldValue.fields.items ? oldValue.fields.items : []).map((i) => i.id).filter((id) => !kept.has(id));
       lateForks.push({ cid: newValue.cid, lost });
@@ -285,9 +285,9 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
     }
   });
 
-  // No non-descendant upload (plan Task 6; D7, K3): a PATCH over a Known cloud version uploads the
-  // record its in-flight entry names (cidAtStart, persisted in the same task right before the PATCH,
-  // A3-2), and that record must be the stored synced one or descend from it; a record that does not
+  // No non-descendant upload: a PATCH over a Known cloud version uploads the
+  // record its in-flight entry names (cidAtStart, persisted in the same task right before the PATCH),
+  // and that record must be the stored synced one or descend from it; a record that does not
   // is compared with the cloud first (a landing or an adoption then makes the synced cid one of its
   // ancestors). Judged only while the page holds a valid sync grant: after a lost lease another
   // page may move the synced cid, and the precondition is what stops that PATCH (multipage.sync).
@@ -412,7 +412,7 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
   let offChainSeq = 0;
 
   // A hung set lands (or fails) when its time comes: past L + Q, so another page may have written
-  // in between (a late landing, A3 / R-LOCK8), or its commit sees a lost grant and a rejection.
+  // in between (a late landing), or its commit sees a lost grant and a rejection.
   function settleHangs(all = false) {
     for (const h of [...hangs]) {
       if (!all && clock.now() < h.dueAt) continue;
@@ -446,7 +446,7 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
     note(`freeze ${entry.page.id} for ${ms}`);
   }
 
-  // Sometimes longer than the lease (A1, revoke + Q), sometimes short.
+  // Sometimes longer than the lease (the lease is revoked, and after Q another page may be granted), sometimes short.
   const freezeMs = () => (rng.chance(0.5) ? rng.int(L, L + 15000) : rng.int(200, L - 1));
 
   const actions = {
@@ -478,7 +478,7 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
       actions.commit();
     },
     // Beyond the premise: the next set hangs, longer than L + Q (the page stops renewing its grant
-    // after L - delta, ruling R-T15a), then lands (a late landing: a fork if another page wrote
+    // after L - delta), then lands (a late landing: a fork if another page wrote
     // meanwhile) or is rejected (write-failed after a lost grant).
     lateSet() {
       const handle = storage.hangNext('set');
@@ -489,7 +489,7 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
       actions.commit();
     },
     // The write is issued and resolves while its page is frozen past L + Q; on thaw the grant is
-    // lost, so the verdict re-reads, and that read fails: write-unknown (§4.4 verdict).
+    // lost, so the verdict re-reads, and that read fails: write-unknown (the verdict).
     // No other random action runs until the set is issued (or the commit ends without one).
     async unknownVerdict() {
       const entry = actions.commit();
@@ -503,7 +503,7 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
       }
       freezeOnIssue.delete(entry.page.id);
     },
-    // A1 three times in a row: the page is frozen past L + Q the moment it receives its grant, on
+    // Lock lost three times in a row: the page is frozen past L + Q the moment it receives its grant, on
     // the first try and on both redos (COMMIT_REDO_MAX), so every grant has been revoked before the
     // write: lock-lost, nothing written. No other random action runs until that commit settled
     // (a background kill in between re-sends the request and breaks the pattern).
@@ -530,7 +530,7 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
       world.session.failWrites(n);
       note(`session failWrites ${n}`);
     },
-    // The background dies while a (slow, below Q) write is in flight: unsettled hello, settled (rule 6).
+    // The background dies while a (slow, below Q) write is in flight: unsettled hello, settled.
     async killDuringWrite() {
       const commitMs = rng.int(500, Q - 500);
       storage.delayNext('set', { commitMs });
@@ -550,7 +550,7 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
       note(`(${steps} steps)`);
       freezeFor(entry, freezeMs());
     },
-    // Reads are not writes: a slow locked read may outlast the lease (A1), no premise bounds it.
+    // Reads are not writes: a slow locked read may outlast the lease, no premise bounds it.
     delayGet() {
       const settleMs = rng.chance(0.5) ? rng.int(0, 3000) : rng.int(L - 5000, L + 5000);
       storage.delayNext('get', { settleMs });
@@ -574,7 +574,7 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
       note(`close ${page.id}`);
       page.close();
     },
-    // Sync variant (Task 6). A manual upload on a visible page (its result is the page's own
+    // Sync variant. A manual upload on a visible page (its result is the page's own
     // business: refused, compared or sent, the oracle judges what reaches the cloud).
     manualUpload() {
       const entries = active().filter((e) => e.hiddenUntil === null);
@@ -598,8 +598,8 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
       tally.otherDevice += 1;
       note(`other device writes ${id} (${next.updateTime})`);
     },
-    // A stage-2 page (no store, no lock) rewrites the sync view with a synced cid that is not on the
-    // stored record's chain (D7: partial write, shell rebuild): the record is now a dirty
+    // A store-less page (no store, no lock) rewrites the sync view with a synced cid that is not on the
+    // stored record's chain (as after a partial write or a shell rebuild): the record is now a dirty
     // non-descendant, which the next upload must compare first. Only while no page is in a sync
     // task (a raw write racing the store's own would lose its update) and no set fault is armed
     // (the storage double hands it to the next set, whoever issues it).
@@ -624,7 +624,7 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
       entry.page.hide();
     },
     // A commit, then the page closes a few steps later: before its own upload debounce, so another
-    // visible page has to upload the edit (A4-3).
+    // visible page has to upload the edit.
     async commitAndClose() {
       if (live.length <= MIN_PAGES) await openPage();
       const entry = actions.commit();
@@ -649,7 +649,7 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
       storage.delayEvents(page.id, ms);
     },
     delaySet() {
-      // Below Q (premise); the two T4 orders: event before resolve, resolve before event.
+      // Below Q (premise); both orders of the set's storage event and its resolution: event before resolve, resolve before event.
       const commitMs = rng.int(0, Q - 500);
       const lag = rng.int(1, 2000);
       if (rng.chance(0.5)) {
@@ -679,10 +679,11 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
     delayGet: 3, killBackground: 2, abortCommit: 2, failSet: 2, lateSet: 2, unknownVerdict: 2, starve: 1,
     sessionFail: 1, killDuringWrite: 2,
   };
-  // Another device's write meets a dirty record almost always, and 3b has no periodic pull, so the
-  // run then ends with conflicts (correctly: each page compares on its own, S6); so does an edit
-  // after an off-chain write. Only some runs have these, so that the others can show the dirty
-  // record ending uploaded.
+  // Another device's write meets a dirty record almost always, and the sync engine has no periodic
+  // pull, so the run then ends with a pending conflict (correctly: it is stored in the sync record
+  // and the other pages follow it; no page re-pulls on its own); so does an edit after an
+  // off-chain write. Only some runs have these, so that the others can show the dirty record
+  // ending uploaded.
   const otherDevices = sync && (typeof seed === 'number' ? seed % 2 === 0 : rng.chance(0.5)); // even seeds
   const WEIGHTS = sync
     ? { ...BASE_WEIGHTS, manualUpload: 3, otherDevice: otherDevices ? 1 : 0, offChain: otherDevices ? 2 : 0, hide: 4, commitAndClose: 3 }
@@ -715,7 +716,7 @@ async function runRandom(seed, { rounds = ROUNDS, sync = false } = {}) {
   settleHangs(true);
   failGetPages.clear();
   // Sync variant: one last edit whose page closes as soon as it is saved, before its own upload
-  // debounce, with no edit after it: only another visible page can upload it (A4-3).
+  // debounce, with no edit after it: only another visible page can upload it.
   if (sync) {
     if (live.length <= MIN_PAGES) await openPage();
     const entry = actions.commit('', rng.pick(live));
@@ -843,7 +844,7 @@ function check(run) {
 // version never lacks an item of an older one: a shrink is an older snapshot PATCHed over a newer
 // cloud version (no compare). Every version is the items of some record this device stored (no
 // phantom upload); the cloud never holds an item storage lacks; every PATCH had a precondition.
-// Items a late landing's fork took out of storage (surfaced, D29) are exempt from both item checks:
+// Items a late landing's fork took out of storage (surfaced as a fork) are exempt from both item checks:
 // they may have been uploaded before the fork, and a later upload no longer carries them.
 function checkCloud(run, localCounts, lostToFork) {
   const problems = [];
@@ -865,7 +866,7 @@ function checkCloud(run, localCounts, lostToFork) {
     if (id.startsWith('x-') && conflicts) continue;
     if (!localCounts.has(id) && !lostToFork.has(id)) problems.push(`cloud item ${id} is not in storage`);
   }
-  // Task 6: with no conflict pending, the dirty record was uploaded by some visible page (a page
+  // With no conflict pending, the dirty record was uploaded by some visible page (a page
   // closed before its own upload included): storage is synced and the cloud holds exactly its items.
   // Judged right after the quiesce (before the probes upload on every page) and at the end.
   const synced = (dump, cloudItems, when) => {
@@ -923,7 +924,7 @@ async function runAndCheck(seed, opts) {
   return run;
 }
 
-describe('randomized multi-page interleaving, store pages (spec §10.3; stage 2 Task 15)', () => {
+describe('randomized multi-page interleaving, store pages', () => {
   for (const seed of seedList(DEFAULT_SEEDS)) {
     it(`store seed ${seed}: committed edits survive, no fork, every write under the holder's grant`, async () => {
       const run = await runAndCheck(seed, {});
@@ -949,7 +950,7 @@ describe('randomized multi-page interleaving, store pages (spec §10.3; stage 2 
   });
 });
 
-describe('randomized multi-page interleaving, signed-in newtab pages with uploads (spec §10.3; stage 2 Task 15)', () => {
+describe('randomized multi-page interleaving, signed-in newtab pages with uploads', () => {
   for (const seed of seedList(DEFAULT_SYNC_SEEDS)) {
     it(`sync seed ${seed}: the store invariants hold and the cloud never goes back`, async () => {
       const run = await runAndCheck(seed, { sync: true });
@@ -967,10 +968,10 @@ describe('randomized multi-page interleaving, signed-in newtab pages with upload
     }, 60000);
   }
 
-  // Task 6: between them the default sync seeds run every new operation, check the descent of real
+  // Between them the default sync seeds run every new operation, check the descent of real
   // uploads, and end synced after closing a page that held an unuploaded edit. Skipped when not
   // every default seed ran.
-  it('the default sync seeds together reach every operation and outcome Task 6 adds', (ctx) => {
+  it('the default sync seeds together reach every operation and outcome the sync variant adds', (ctx) => {
     if (syncAggregate.runs < DEFAULT_SYNC_SEEDS.length) ctx.skip();
     if (process.env.RANDOM_SUMMARY) console.log(`default sync seeds: ${JSON.stringify(syncAggregate.counts)}`);
     const missing = SYNC_MUST_REACH.filter((k) => !syncAggregate.counts[k]);

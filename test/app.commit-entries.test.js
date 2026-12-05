@@ -12,10 +12,10 @@ import { createInProcessLockClient } from './helpers/inProcessLockClient.js';
 // World-based tests boot whole pages; under a loaded machine the 5 s default flakes.
 vi.setConfig({ testTimeout: 30000 });
 
-// Stage 2 Task 11 (11a): the switch to lithium_data. The non-item write entries commit through
-// LithiumMutations, the page is a mirror of the store snapshot re-rendered from its events (D9), and
-// a cloud landing goes through LithiumStore.replace (D10, review I2). Multi-page cases run in the
-// stage-0 world (real newtab scripts, real lock broker, shared storage double).
+// The switch to lithium_data. The non-item write entries commit through
+// LithiumMutations, the page is a mirror of the store snapshot re-rendered from its events (an event is only a hint; the page re-reads the stored value), and
+// a cloud landing goes through LithiumStore.replace (a non-user landing only applies if the record is still the expected one). Multi-page cases run in the
+// shared test world (real newtab scripts, real lock broker, shared storage double).
 
 const stored = (world) => S.storedFields(world.storage.dump());
 const CLOCK_A = { id: 'ca', tz: 'Asia/Shanghai', key: 'beijing' };
@@ -46,7 +46,7 @@ async function twoPages(fields = {}, extra = {}) {
   return { world, a, b };
 }
 
-describe('non-item write entries keep another page\'s concurrent change (spec §4.7)', () => {
+describe('non-item write entries keep another page\'s concurrent change', () => {
   afterEach(() => S.assertWorldsClean());
 
   it('select/add/delete engine on page A keeps page B\'s concurrent clock change', async () => {
@@ -111,7 +111,7 @@ describe('non-item write entries keep another page\'s concurrent change (spec §
   });
 });
 
-describe('the page follows the store (D9)', () => {
+describe('the page follows the store', () => {
   afterEach(() => S.assertWorldsClean());
 
   it('remote change re-renders without a reload', async () => {
@@ -178,7 +178,7 @@ describe('the page follows the store (D9)', () => {
   });
 });
 
-describe('cloud landing through replace (D10, review I2)', () => {
+describe('cloud landing through replace', () => {
   afterEach(() => S.assertWorldsClean());
 
   // A signed-in device whose stored baseline is the cloud's current version (the startup pull takes the
@@ -213,7 +213,7 @@ describe('cloud landing through replace (D10, review I2)', () => {
     expect(page.run('items.map((i) => i.id)')).toEqual(['c1', 'c2']);
   });
 
-  // Review I2 / ruling R-T11g (stage 2 Task 13): B's commit is a record with a new cid, dirty against
+  // B's commit is a record with a new cid, dirty against
   // the synced cid the moment it lands; A judges its pull on the record and the synced cid read fresh.
   // B's edit is never landed over: the pull ends in a conflict.
   it('another page committing during the GET: its edit survives as a conflict, never landed over', async () => {
@@ -254,7 +254,7 @@ describe('cloud landing through replace (D10, review I2)', () => {
     expect(a.run('fbGetSyncConflict()')).not.toBeNull();
   });
 
-  // Ruling R-T11g window (2): B's commit has landed, and nothing else of B's has run after it (no
+  // Race window (2): B's commit has landed, and nothing else of B's has run after it (no
   // marker of any kind was written: the store's commit alone, not runCommit). A pulls right away,
   // whether or not it has heard of the write: the record's cid alone makes it dirty.
   it('an edit committed but not yet marked by its page is not landed over (cid vs syncedCid)', async () => {
@@ -273,7 +273,7 @@ describe('cloud landing through replace (D10, review I2)', () => {
     expect(a.run('fbGetSyncConflict()')).not.toBeNull();
   });
 
-  // Ruling R-T11g window (1): the old persisted rev pair was last-writer-wins across pages, so page C's
+  // Race window (1): the old persisted rev pair was last-writer-wins across pages, so page C's
   // successful upload of an older snapshot wrote "clean" over page B's newer unsynced edit, and page
   // A then landed a cloud version over it. The synced cid names the uploaded record: B's record stays
   // dirty after C's upload, and A's pull compares it into a conflict.
@@ -310,7 +310,7 @@ describe('cloud landing through replace (D10, review I2)', () => {
     expect(a.run('fbGetSyncConflict()')).not.toBeNull();
   });
 
-  // Addendum A m7 (stage 2 Task 13b): the quarantine page A records reaches page B through the store's
+  // The quarantine page A records reaches page B through the store's
   // quarantine event; B's dequeue guard reads it, so B's own edit is not uploaded before consent.
   it('quarantine recorded on page A pauses page B\'s auto upload', async () => {
     const { world, pages: [a, b] } = await syncedWorld({ pages: 2 });
@@ -327,7 +327,7 @@ describe('cloud landing through replace (D10, review I2)', () => {
     expect(S.storedFields(world.storage.dump()).grid_columns).toBe(10);
   });
 
-  // Ruling R-T13e (R-T13c, review m1): consent on a cloud lossy landing uploads the normalized form
+  // Consent on a cloud lossy landing uploads the normalized form
   // once, from the page that consented; the other page sees the quarantine lift and leaves it.
   it('consent on a cloud lossy landing uploads once, from the consenting page only', async () => {
     const { world, pages: [a, b] } = await syncedWorld({ pages: 2 });
@@ -361,7 +361,7 @@ describe('cloud landing through replace (D10, review I2)', () => {
     expect(a.run('fbGetSyncConflict()')).toBeNull();
     expect(b.run('fbGetSyncConflict()')).toBeNull();
     expect(stored(world).items).toEqual(S.CLOUD_ITEMS);
-    // Stage 3b A2-1 (D16): the two forced pulls no longer overlap (the sync lock); B's runs after A's
+    // The two forced pulls no longer overlap (the sync lock); B's runs after A's
     // landing and, forced, lands the same content once more over A's record (no conflict).
     expect(world.storage.writes.filter((w) => w.area === 'local' && w.keys.includes('lithium_data') && w.file === 'store.js')).toHaveLength(2);
     await world.clock.advance(100);
@@ -400,7 +400,7 @@ describe('cloud landing through replace (D10, review I2)', () => {
   });
 });
 
-describe('write results on the page (ruling F22)', () => {
+describe('write results on the page', () => {
   beforeEach(() => {
     globalThis.t = (key) => key; // i18n stub: loadAppModule does not load i18n.js
   });
@@ -446,7 +446,7 @@ describe('write results on the page (ruling F22)', () => {
     app.syncReadFailedNotice();
     expect(hint().classList.contains('hidden')).toBe(true);
 
-    // pendingInit: another holder keeps the lock past the load's wait (lock-timeout, D26).
+    // pendingInit: another holder keeps the lock past the load's wait (lock-timeout).
     lockClient = createInProcessLockClient({ waitTimeout: 30 });
     const held = await lockClient.acquire('data', { holderId: 'other-page' });
     globalThis.chrome = { storage: { local: createMockChromeStorage({}).storage.local } };
@@ -464,7 +464,7 @@ describe('write results on the page (ruling F22)', () => {
   });
 });
 
-// ---- Task 11b: the UX on top of runCommit ----------------------------------------------------
+// ---- The UX on top of runCommit ----------------------------------------------------
 
 // One page on the app module (no world): the store over a mock storage, the page subscribed like init().
 async function bootUnit({ seed = seedStoreRecords({}), lockClient, failGet } = {}) {
@@ -507,7 +507,7 @@ function scriptedCommits(results) {
   return calls;
 }
 
-describe('Task 11b: write-unknown and forks (spec §4.4 verdict, D29; R5-n4, R-T11a)', () => {
+describe('write-unknown and forks', () => {
   afterEach(() => {
     document.body.innerHTML = '';
     delete globalThis.chrome;
@@ -573,7 +573,7 @@ describe('Task 11b: write-unknown and forks (spec §4.4 verdict, D29; R5-n4, R-T
   });
 });
 
-describe('Task 11b fix round: save again only for idempotent mutators (ruling R-T11h)', () => {
+describe('save again only for idempotent mutators', () => {
   afterEach(() => {
     document.body.innerHTML = '';
     delete globalThis.chrome;
@@ -596,7 +596,7 @@ describe('Task 11b fix round: save again only for idempotent mutators (ruling R-
     };
   }
 
-  // Rulings R-T12a / R-FIN1: an add is not offered either (a re-run would bring back an item or
+  // An add is not offered either (a re-run would bring back an item or
   // engine deleted elsewhere).
   it.each([
     ['setItemFields', () => globalThis.LithiumMutations.setItemFields('l1', { name: 'Renamed' })],
@@ -656,7 +656,7 @@ describe('Task 11b fix round: save again only for idempotent mutators (ruling R-
   });
 });
 
-describe('Task 11b: read-only notices by reason', () => {
+describe('read-only notices by reason', () => {
   afterEach(() => {
     document.body.innerHTML = '';
     delete globalThis.chrome;
@@ -676,7 +676,7 @@ describe('Task 11b: read-only notices by reason', () => {
     expect(document.getElementById('store-read-failed-hint').classList.contains('hidden')).toBe(true);
   });
 
-  // Ruling R-FIN6 (final review app m2): a notice is shown once per outage, not once per page
+  // A notice is shown once per outage, not once per page
   // lifetime, so a second outage is not a silent rollback.
   it('a read-only lock-unavailable page that recovers shows the notice again on the next outage', async () => {
     const lockClient = createInProcessLockClient();
@@ -722,7 +722,7 @@ describe('Task 11b: read-only notices by reason', () => {
   });
 });
 
-describe('Task 11b: clock panel question (Q5)', () => {
+describe('clock panel question', () => {
   afterEach(() => S.assertWorldsClean());
 
   async function changedElsewhere() {
@@ -755,7 +755,7 @@ describe('Task 11b: clock panel question (Q5)', () => {
   });
 });
 
-describe('Task 11b: sliders (spec §4.4 continuous controls; addendum C prefs row)', () => {
+describe('sliders (a continuous control commits when its operation ends)', () => {
   afterEach(() => S.assertWorldsClean());
 
   const slide = (page, id, value, type) => {
@@ -836,7 +836,7 @@ describe('Task 11b: sliders (spec §4.4 continuous controls; addendum C prefs ro
   });
 });
 
-describe('Task 11b: wallpaper results (addendum C, review m3 / m9)', () => {
+describe('wallpaper results', () => {
   afterEach(() => {
     document.body.innerHTML = '';
     delete globalThis.chrome;
@@ -896,7 +896,7 @@ describe('Task 11b: wallpaper results (addendum C, review m3 / m9)', () => {
   });
 });
 
-describe('Task 11b: quarantine prompt (spec §17 row 31; addendum A quarantine API row, M-2)', () => {
+describe('quarantine prompt', () => {
   afterEach(() => {
     document.body.innerHTML = '';
     delete globalThis.chrome;
@@ -953,13 +953,16 @@ describe('Task 11b: quarantine prompt (spec §17 row 31; addendum A quarantine A
   });
 });
 
-// ---- Stage 4 Task 3: the store dialog as `dialog / delete` (Penpot 04 Dialogs, row · store) ----
+// ---- The store dialog ----
 // Write Unknown 「忽略 / 重新保存」, Clocks Changed 「放弃 / 覆盖」: static markup, the secondary
-// button first and focused, Escape = the secondary button, focus rule F on close.
+// button first and focused, Escape = the secondary button. On the visible -> hidden change the
+// focus goes back to where it was before the dialog opened, but only if it was inside the dialog
+// when it closed or is lost; a focus the user moved elsewhere is not taken, and an
+// unusable target (or a focus() that does not take) falls back to the sidebar handle.
 
 const NEWTAB_BODY = /<body[^>]*>([\s\S]*)<\/body>/i.exec(readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../newtab.html'), 'utf8'))[1];
 
-describe('Stage 4 Task 3: the store dialog (Penpot row · store; focus rule F)', () => {
+describe('the store dialog (focus return rule)', () => {
   afterEach(() => {
     document.body.innerHTML = '';
     delete globalThis.chrome;
@@ -1005,7 +1008,7 @@ describe('Stage 4 Task 3: the store dialog (Penpot row · store; focus rule F)',
       expect(secondary, where).not.toBeNull();
       expect(primary, where).not.toBeNull();
       expect([...actions.children].indexOf(secondary) < [...actions.children].indexOf(primary), where).toBe(true);
-      expect(overlay.querySelector('svg'), where).toBeNull(); // no icon (Penpot: trash icon hidden)
+      expect(overlay.querySelector('svg'), where).toBeNull(); // no icon
     };
     const page = document.createElement('div');
     page.innerHTML = NEWTAB_BODY;

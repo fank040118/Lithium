@@ -11,8 +11,7 @@ import {
 } from './helpers/setupSignedInFirebase.js';
 import { authRecord } from './helpers/seedStoreRecords.js';
 
-// Spec §5.1 (account deletion row, "partial failure"), §7.3 step 2, §10.1-9:
-// fbDeleteAccount runs as an executor task. Queueing it drops every
+// Account deletion with a partial failure: fbDeleteAccount runs as an executor task. Queueing it drops every
 // not-started task (session-changed) and sets the deleting flag; while the
 // flag is set no upload may be sent — above all no exists=false import that
 // would recreate the document before it is deleted. The flag is cleared in a
@@ -81,7 +80,7 @@ async function flush() {
 
 // Local state with one unsynced edit, without arming the debounce timer.
 async function seedDirty(fb, storage, items = [{ id: 'local' }]) {
-  // Stage 2 Task 13: different globals are a new cid against the synced one.
+  // Different globals are a new cid against the synced one.
   globalThis.items = items;
 }
 
@@ -215,7 +214,7 @@ describe('fbDeleteAccount as an executor task', () => {
 
     const del = fb.fbDeleteAccount();
     await flush();
-    // The review probe: two tasks queued behind the deletion. Whichever of
+    // Two tasks queued behind the deletion. Whichever of
     // them still sees the flag after the failure is a microtask detail.
     const pull = fb.syncFromCloud({ mode: 'forced' });
     const upload = fb.syncToCloud();
@@ -292,10 +291,10 @@ describe('fbDeleteAccount as an executor task', () => {
     await expect(fb.fbDeleteAccount()).resolves.toBeUndefined();
     expect(log).toEqual(['DELETE', 'ACCOUNT_DELETE']);
     expect(fb.fbIsSignedIn()).toBe(false);
-    // A2-8: the signed-out record, CAS on the task's session.
+    // The signed-out record, compare-and-swap on the task's session.
     expect(storage._data.lithium_auth).toMatchObject({ signedOut: true });
     expect(globalThis.LithiumStore.calls.updateAuth.at(-1)).toEqual({ next: { signedOut: true }, expectSessionId: 'seed-session', newSession: true });
-    // Stage 2 Task 14 (spec §17 row 10): flagged invalid through the store's sync view, keys kept.
+    // Flagged invalid through the store's sync view, keys kept.
     expect(storage._data.lithium_sync.baseline).toEqual({ kind: 'unknown' });
     expect((await globalThis.LithiumStore.readSyncView()).view.baseline).toEqual({ kind: 'unknown' });
     expect(deleting(fb)).toBe(false);

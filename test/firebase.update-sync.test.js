@@ -13,12 +13,12 @@ import {
 import { authRecord } from './helpers/seedStoreRecords.js';
 import { granted } from './helpers/syncLockWrites.js';
 
-// Stage 2 Task 14: firebase.js writes the baseline and the sync metadata ONLY through
+// firebase.js writes the baseline and the sync metadata ONLY through
 // LithiumStore.updateSync and reads them ONLY through LithiumStore.readSyncView (the store owns the
-// keys: the two v1 baseline keys, the baseline uid and lithium_sync_transit, ruling F9).
+// keys: the two v1 baseline keys, the baseline uid and lithium_sync_transit).
 
 const UID_KEY = '_fb_sync_baseline_uid';
-// Stage 3b: lithium_sync replaces the v1 baseline keys, the baseline uid and the transit record.
+// lithium_sync replaces the v1 baseline keys, the baseline uid and the transit record.
 const SYNC_KEYS = ['lithium_sync', '_fb_cloud_update_time', '_fb_cloud_sync_ts', UID_KEY, 'lithium_sync_transit'];
 const OTHER_TS = '2024-05-01T00:00:00.000000Z';
 const PATCH_TS = '2024-06-03T00:00:00.000000Z';
@@ -55,7 +55,7 @@ describe('adoption through updateSync', () => {
     expect(await fb.syncToCloud({ force: true })).toMatchObject({ ok: true, skipped: false });
 
     expect(log).toEqual(['PATCH']);
-    // Stage 3b A2-8: the write before the PATCH (under the task's sync grant), then the adoption.
+    // The write before the PATCH (under the task's sync grant), then the adoption.
     expect(globalThis.LithiumStore.calls.updateSync.length - updates).toBe(2);
     const syncSets = setSpy.mock.calls.map(([v]) => v).filter(touchesSyncKeys);
     expect(syncSets).toHaveLength(2);
@@ -65,7 +65,7 @@ describe('adoption through updateSync', () => {
     });
   });
 
-  // Addendum B 0.9 (D6): an adoption without a synced cid keeps the stored one only while the view
+  // An adoption without a synced cid keeps the stored one only while the view
   // already names this account; a view of another account (or none: a first sign-in) has a synced
   // cid that describes no version of this account's cloud, so it is cleared.
   it('adopting a cloud version for another account clears syncedCid', async () => {
@@ -73,7 +73,7 @@ describe('adoption through updateSync', () => {
     const { storage } = await setupSignedInFirebase(fb);
     const store = globalThis.LithiumStore;
     const sessionId = store.readAuth().sessionId;
-    // The double does not check the grant beyond its presence (stage 3b A2-4).
+    // The double does not check the grant beyond its presence.
     const ctx = { alive: () => true, sessionId, syncGrant: Object.freeze({ lock: 'sync' }) };
     // _adoptCloudVersion is not in the loader's export list: called as the classic-script global.
     const transit = () => storage._data.lithium_sync;
@@ -117,7 +117,7 @@ describe('adoption through updateSync', () => {
   });
 });
 
-describe('§8 re-read through readConsistent (stage 3b A2-6)', () => {
+describe('re-read through readConsistent', () => {
   const KNOWN = () => globalThis._knownBaseline(SEED_UPDATE_TIME);
   const ABSENT = { kind: 'absent' };
   const UNKNOWN = { kind: 'unknown' };
@@ -126,10 +126,10 @@ describe('§8 re-read through readConsistent (stage 3b A2-6)', () => {
   // stores an invalid record), mem, expected, expected with exemptValueDiff]
   const UNKNOWN_SYNC = { sync: { baseline: { kind: 'unknown' } } };
   const rows = [
-    // Stage 3a Task 2: another page signed out (lithium_auth signed out, a new session).
+    // Another page signed out (lithium_auth signed out, a new session).
     ['auth cleared', { lithium_auth: authRecord({ signedOut: true, sessionId: 'other-session' }) }, 'known', 'baseline-cleared', 'baseline-cleared'],
     ['auth cleared', { lithium_auth: authRecord({ signedOut: true, sessionId: 'other-session' }) }, 'unknown', 'baseline-cleared', 'baseline-cleared'],
-    // A2-6: another page signed in to a new session (this page has not followed it yet).
+    // Another page signed in to a new session (this page has not followed it yet).
     ['session changed', { lithium_auth: authRecord({ uid: 'other-uid', sessionId: 'other-session' }) }, 'known', 'session-changed', 'session-changed'],
     ['session changed', { lithium_auth: authRecord({ sessionId: 'other-session' }) }, 'unknown', 'session-changed', 'session-changed'],
     // The legacy keys alone are no auth (only lithium_auth counts past the migration).
@@ -138,11 +138,12 @@ describe('§8 re-read through readConsistent (stage 3b A2-6)', () => {
     ['baseline Unknown', UNKNOWN_SYNC, 'known', 'baseline-cleared', 'baseline-cleared'],
     ['baseline Unknown', UNKNOWN_SYNC, 'absent', 'baseline-cleared', 'baseline-cleared'],
     ['baseline Unknown', UNKNOWN_SYNC, 'unknown', 'baseline-pull', 'proceed'],
-    // Spec §4.3 invalid-sync-record row: an invalid lithium_sync reads as the default view (Unknown).
+    // An invalid lithium_sync reads as the default view (Unknown).
     ['invalid sync record', { sync: null }, 'known', 'baseline-cleared', 'baseline-cleared'],
     ['invalid sync record', { sync: null }, 'unknown', 'baseline-pull', 'proceed'],
     ['valid stored', {}, 'unknown', 'baseline-pull', 'proceed'],
-    // Stage 3b A3-1 (review 1 I3): a differing stored value proceeds; the upload's I4 read judges D5c.
+    // A differing stored value proceeds; the upload's in-lock re-read right before its payload
+    // judges whether to adopt it.
     ['differs', { sync: { baseline: { kind: 'known', raw: OTHER_TS } } }, 'known', 'proceed', 'proceed'],
     ['absent vs known', { sync: { baseline: { kind: 'absent' } } }, 'known', 'proceed', 'proceed'],
     ['known vs absent', {}, 'absent', 'proceed', 'proceed'],
@@ -183,7 +184,7 @@ describe('§8 re-read through readConsistent (stage 3b A2-6)', () => {
 });
 
 describe('auth load and sign-out', () => {
-  it('_loadAuth does not seed the baseline uid (moved into the stage-2 migration, review I7)', async () => {
+  it('_loadAuth does not seed the baseline uid (moved into the migration)', async () => {
     const fb = loadFirebaseModule();
     const { storage } = await setupSignedInFirebase(fb);
     patchStoredSync(storage, { baseUid: null });
@@ -207,7 +208,7 @@ describe('auth load and sign-out', () => {
 
     for (const [keys] of removeSpy.mock.calls) for (const k of keys) expect(SYNC_KEYS).not.toContain(k);
     for (const k of ['_fb_refresh', '_fb_uid', '_fb_email_verified', '_fb_email']) expect(storage._data).not.toHaveProperty(k);
-    // Stage 3b (A1-1): the baseline is Unknown; the account and the synced cid are kept.
+    // The baseline is Unknown; the account and the synced cid are kept.
     expect(storage._data.lithium_sync).toMatchObject({
       baseline: { kind: 'unknown' }, baseUid: TEST_UID, syncedCid: before.lithium_sync.syncedCid,
     });
@@ -215,7 +216,7 @@ describe('auth load and sign-out', () => {
     expect(fb._getCloudBaseline()).toEqual({ baseline: { kind: 'unknown' }, lastCloudTs: 0 });
   });
 
-  // Stage 3a Task 2 (A2-8): the baseline flag and the signed-out record are ONE updateAuth; the
+  // The baseline flag and the signed-out record are ONE updateAuth; the
   // sign-out no longer goes through updateSync. The page-level outcomes (signing-out pane, refused
   // writes, another page's sign-in during the wait) are in test/firebase.session-follow.test.js.
   it('_clearAuth writes the sign-out through updateAuth only', async () => {
@@ -231,7 +232,7 @@ describe('auth load and sign-out', () => {
   });
 });
 
-describe('sync view load across a session change (13b Minor)', () => {
+describe('sync view load across a session change', () => {
   it('a read in flight across a session change is not adopted; the view is re-read', async () => {
     const fb = loadFirebaseModule();
     const { storage } = await setupSignedInFirebase(fb);

@@ -17,9 +17,8 @@ import {
 } from './helpers/setupSignedInFirebase.js';
 import { authRecord } from './helpers/seedStoreRecords.js';
 
-// Spec §7.3 "pull-class tasks while a conflict is pending", §5.1 choose-local /
-// choose-cloud as executor tasks, §6.2 / §6.4 choose-local failures, §10.2
-// _pullAfterSignIn by reason.
+// Pull-class tasks while a conflict is pending, choose-local / choose-cloud as executor tasks,
+// choose-local failures, and _pullAfterSignIn by reason.
 
 const RAW_KEY = '_fb_cloud_update_time';
 const MS_KEY = '_fb_cloud_sync_ts';
@@ -30,8 +29,8 @@ const PATCH_TS = '2024-06-03T00:00:00.000000Z';
 const OTHER_TAB_TS = '2024-05-01T00:00:00.000000Z';
 const OTHER_TAB_MS = Date.parse('2024-05-01T00:00:00Z');
 
-// Canonical fixtures (canonLink items, grid 8 on both sides): since stage 1 Task 5 firebase.js
-// compares and lands through LithiumNormalize (spec §4.6), so a reshaped value would be re-uploaded.
+// Canonical fixtures (canonLink items, grid 8 on both sides): firebase.js
+// compares and lands through LithiumNormalize, so a reshaped value would be re-uploaded.
 const LOCAL_ITEMS = [canonLink('local')];
 const CLOUD_ITEMS = [canonLink('cloud')];
 
@@ -78,7 +77,7 @@ async function flush() {
   for (let i = 0; i < 20; i += 1) await vi.advanceTimersByTimeAsync(0);
 }
 
-// (Stage 2 Task 13: different globals are a new cid against the synced one.)
+// (Different globals are a new cid against the synced one.)
 async function seedDirty(fb, storage, items = LOCAL_ITEMS) {
   globalThis.items = items;
 }
@@ -109,7 +108,7 @@ function mountOpenDialog() {
   return overlay;
 }
 
-// The four pull kinds of §7.3. Baseline and recovery pulls are internal pulls
+// The four pull kinds. Baseline and recovery pulls are internal pulls
 // of an upload task; run them as their own task so the rule is observed alone.
 function runPull(fb, kind) {
   if (kind === 'auto' || kind === 'fast-path') return fb._runPullTask();
@@ -148,9 +147,9 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
-describe('pulls while a conflict is pending (§7.3)', () => {
+describe('pulls while a conflict is pending', () => {
   describe.each(PULL_KINDS)('%s pull', (kind) => {
-    // fast-path: the baseline equals the GET time in nanoseconds (§4).
+    // fast-path: the baseline equals the GET time in nanoseconds.
     const baseline = kind === 'fast-path' ? CLOUD_V1 : undefined;
     const nextRaw = kind === 'fast-path' ? CLOUD_V1 : CLOUD_V2;
 
@@ -176,9 +175,9 @@ describe('pulls while a conflict is pending (§7.3)', () => {
         expect(storedBaselineRaw(storage)).toBe(baseline ?? SEED_UPDATE_TIME);
         expect(fb._isDirty()).toBe(!clean);
         if (nextRaw === CLOUD_V1) {
-          // The same cloud version as the stored pending (stage 4, A1-3 step 2): it is kept as it is
+          // The same cloud version as the stored pending: it is kept as it is
           // (its id, its initiator, its counts: one updateTime is one content) and an automatic pull
-          // opens nothing. Before stage 4 the page-private pending was re-recorded from every GET.
+          // opens nothing. (A page-private pending would be re-recorded from every GET.)
           expect(fb.fbGetSyncConflict()).toEqual(pendingBefore);
           expect(hook).not.toHaveBeenCalled();
         } else {
@@ -215,7 +214,7 @@ describe('pulls while a conflict is pending (§7.3)', () => {
     net.get = getDoc(cloudDoc(fb, LOCAL_ITEMS, CLOUD_V2));
     let edited = false;
     // Right after the landing's data write (the page re-renders from it): an edit cannot interleave
-    // with the write itself since stage 2 Task 11 (both hold the data lock).
+    // with the write itself (both hold the data lock).
     globalThis.render = () => {
       if (edited) return;
       edited = true;
@@ -505,9 +504,9 @@ describe('choose-cloud as an executor task', () => {
     expect(fb._isDirty()).toBe(true);
   });
 
-  // Stage 1 Task 5: a read-only page never reaches the import any more (the dequeue guard skips
-  // every task on it, D11), so the import's own guard is exercised by the other upload block it
-  // carries: a quarantined local state is not uploaded before consent (§6.7, D12).
+  // A read-only page never reaches the import (the dequeue guard skips
+  // every task on it), so the import's own guard is exercised by the other upload block it
+  // carries: a quarantined local state is not uploaded before consent.
   it('import blocked by a quarantine → quarantined, 0 PATCH, local still dirty', async () => {
     const fb = loadFirebaseModule();
     const { net } = await setupConflict(fb);
@@ -524,9 +523,8 @@ describe('choose-cloud as an executor task', () => {
     expect(fb._isDirty()).toBe(true);
   });
 
-  // §9 stage 1 / D11 (stage 1 Task 5): this used to assert that choose-cloud lands over a
-  // read-failed page and lifts its firewall. A read-only page now never lands and only a
-  // reload lifts it: choose-cloud is skipped before any request.
+  // A read-only page never lands and only a reload lifts it: choose-cloud is skipped before any
+  // request.
   it('on a read-only page choose-cloud neither lands nor lifts read-only', async () => {
     const fb = loadFirebaseModule();
     const { net } = await setupConflict(fb);
@@ -575,9 +573,9 @@ describe('no self-wait: resolutions never call the public entry points', () => {
   });
 });
 
-// Each pull runs as after a sign-in, which leaves the stored baseline Unknown (stage 3b A4-4 item 3b:
-// a sign-in pull over this session's valid baseline would skip its GET).
-describe('_pullAfterSignIn decides by the pull reason (§10.2)', () => {
+// Each pull runs as after a sign-in, which leaves the stored baseline Unknown (a sign-in pull over this
+// session's valid baseline would skip its GET).
+describe('_pullAfterSignIn decides by the pull reason', () => {
   it('session changed during the GET → no upload queued', async () => {
     const fb = loadFirebaseModule();
     const net = network();
@@ -606,7 +604,7 @@ describe('_pullAfterSignIn decides by the pull reason (§10.2)', () => {
     await fb._pullAfterSignIn();
     await flush();
 
-    // Stage 3b A4-4 item 4: the storage failure arms the pull's backoff, and queues no upload.
+    // The storage failure arms the pull's backoff, and queues no upload.
     expect(fb._getSyncDebugState()).toMatchObject({ uploadScheduled: false, firstPullRetryArmed: true });
     expect(vi.getTimerCount()).toBe(1);
     expect(net.log).toEqual([]);
@@ -642,7 +640,7 @@ describe('_pullAfterSignIn decides by the pull reason (§10.2)', () => {
   });
 });
 
-describe('queue interactions (§10.1-7, §10.1-8)', () => {
+describe('queue interactions', () => {
   it('a manual upload queued behind a conflict-ending pull → 0 PATCH, hook re-fired with manual-upload', async () => {
     const fb = loadFirebaseModule();
     const net = network();
@@ -668,10 +666,10 @@ describe('queue interactions (§10.1-7, §10.1-8)', () => {
     expect(fb.fbGetSyncConflict().trigger).toBe('manual-pull');
   });
 
-  // Stage 4 (A1-5): choose-cloud captures the pending its dialog showed. choose-local's recovery
+  // Choose-cloud captures the pending its dialog showed. choose-local's recovery
   // pull, which runs first, finds a newer cloud version and records a new pending; choose-cloud is
-  // then refused under the lock as cloud-changed and lands nothing it was not shown (before stage 4
-  // it landed that newer version: upload-precondition-followups.md §3 item 2 (b)).
+  // then refused under the lock as cloud-changed and lands nothing it was not shown (it must not land the newer
+  // version the user never saw).
   it("an upload task's recovery pull and choose-cloud never land concurrently", async () => {
     const fb = loadFirebaseModule();
     const { net } = await setupConflict(fb);

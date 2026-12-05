@@ -225,8 +225,8 @@ describe('主区玻璃', () => {
     noOld('lang-toggle');
   });
 
-  // Penpot `control / sync-pending-pill`: its own component, styled as `control / lang-toggle`
-  // (user decision 2026-12-05: padding 12/12, text secondary, hover primary, 1px subtle border);
+  // The sync-pending pill: its own component, styled like the language toggle
+  // (padding 12/12, text secondary, hover primary, 1px subtle border);
   // only the cloud-off icon is amber.
   it('.sync-pending-pill：与 .lang-toggle 同款，图标琥珀', () => {
     const p = mount('.corner-pills', '<button class="sync-pending-pill"></button>');

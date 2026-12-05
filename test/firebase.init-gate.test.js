@@ -15,10 +15,9 @@ import { loadStoreModule, unloadStoreModule } from './helpers/loadStoreModule.js
 import { createInProcessLockClient } from './helpers/inProcessLockClient.js';
 import { seedStoreRecords } from './helpers/seedStoreRecords.js';
 
-// Stage 2 Task 13b (addendum A "统一谓词", review #2 I1 / #3 I2, check #4, review m16, ruling F7, D12):
 // firebase.js while the store's load is still initializing (pendingInit), still loading, or before
 // fbInit has read the sync view. Most cases drive the globals store double's status (setStatus +
-// a `status` event, as the real store emits them); the D12 and F7 cases run the real store.
+// a `status` event, as the real store emits them); the lossy-pendingInit and commit-before-load cases run the real store.
 
 const CLOUD_TIME = '2024-06-02T00:00:00.000000Z';
 const fields = (items, extra = {}) => ({ items, engines: [], selected_engine: 'google', clocks: [], grid_columns: 4, ...extra });
@@ -80,7 +79,7 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
-describe('the pending pull (review #3 I2, check #4)', () => {
+describe('the pending pull', () => {
   it('fbInit with pendingInit records the pending pull instead of returning', async () => {
     installUiMocks();
     const { fb, net, store } = await boot({ status: INITIALIZING });
@@ -138,7 +137,7 @@ describe('the pending pull (review #3 I2, check #4)', () => {
   });
 
   it('cloud-empty from the re-run pull schedules an upload', async () => {
-    // A sign-in leaves the stored baseline Unknown (stage 3b A4-4 item 3b): the re-run pull GETs.
+    // A sign-in leaves the stored baseline Unknown: the re-run pull GETs.
     const { fb, net, store } = await boot({ status: INITIALIZING, baseline: null });
     globalThis.items = [canonLink('local')]; // dirty: something to import
 
@@ -246,13 +245,13 @@ describe('uploads and manual actions during pendingInit', () => {
   });
 });
 
-// Addendum B 0.5 (todo import-refused-followups item 1): choose-cloud's import into an empty cloud
+// Choose-cloud's import into an empty cloud
 // refused because the store started initializing during the task is uploaded once the store is
 // writable again (an automatic upload, still under every _pushCore check). Choose-local refused the
 // same way keeps its conflict for the user to retry. The store goes initializing on the task's
 // second sync-view read (the dequeue guard's is the first): the pull's re-read after its GET, or
-// choose-local's own §8 re-read.
-describe('a conflict choice refused during initialization (0.5)', () => {
+// choose-local's early guard re-read.
+describe('a conflict choice refused during initialization', () => {
   async function bootConflict() {
     vi.useFakeTimers();
     installUiMocks();
@@ -265,7 +264,7 @@ describe('a conflict choice refused during initialization (0.5)', () => {
     net.log.length = 0;
     return booted;
   }
-  // The n-th storage read of the tasks (stage 3b A2-6: readConsistent, the dequeue guard's first)
+  // The n-th storage read of the tasks (readConsistent, the dequeue guard's first)
   // finds the store initializing.
   function initializeOnRead(store, n) {
     const real = store.readConsistent;
@@ -301,14 +300,14 @@ describe('a conflict choice refused during initialization (0.5)', () => {
     expect(fb._isDirty()).toBe(false);
   });
 
-  // D18: on an account switch the user picks a side. Since 0.9 choose-cloud never imports into the
+  // On an account switch the user picks a side. Choose-cloud never imports into the
   // switch's empty cloud (the switch-empty conflict is asked again); the flag's own fallback (the
   // task began on a switch: no re-arm) is reached here through a pull stubbed to cloud-empty.
   it('a switch import refused during initialization is not replayed automatically', async () => {
     const { fb, net, store, storage } = await bootConflict();
     // The conflict becomes a switch one: another baseline account, and the stored pending dropped
-    // (stage 4: a pull on the same cloud version keeps a stored pending as it is, A1-3 step 2; in a
-    // real switch the new session starts without one, B-4).
+    // (a pull on the same cloud version keeps a stored pending as it is; in a real switch the new
+    // session starts without one).
     patchStoredSync(storage, { baseUid: 'account-a', pending: null });
     await fb._loadCloudBaseline();
     await fb._runPullTask({ mode: 'forced' });
@@ -364,7 +363,7 @@ describe('a conflict choice refused during initialization (0.5)', () => {
   });
 });
 
-describe('D12: a lossy pendingInit never uploads (real store)', () => {
+describe('a lossy pendingInit never uploads (real store)', () => {
   it('lossy pendingInit never uploads', async () => {
     const fb = loadFirebaseModule();
     const net = cloud();
@@ -386,7 +385,7 @@ describe('D12: a lossy pendingInit never uploads (real store)', () => {
   });
 });
 
-describe('ruling F7, the sync part', () => {
+describe('commit and sync before the store has loaded', () => {
   it('commit and sync tasks before load resolves are refused', async () => {
     const fb = loadFirebaseModule();
     const net = cloud();
@@ -404,7 +403,7 @@ describe('ruling F7, the sync part', () => {
   });
 });
 
-describe('the readiness gate (S-L5, review m16)', () => {
+describe('the readiness gate', () => {
   function bootForInit({ readSyncView } = {}) {
     installUiMocks();
     return (async () => {
@@ -460,9 +459,9 @@ describe('the readiness gate (S-L5, review m16)', () => {
   });
 });
 
-// Ruling R-T13f: a steady page never emits a status event, so a failed first read of the sync view
+// A steady page never emits a status event, so a failed first read of the sync view
 // is retried by other means as well.
-describe('sync view read retry without a status event (R-T13f)', () => {
+describe('sync view read retry without a status event', () => {
   async function bootFailingOnce() {
     installUiMocks();
     const booted = await boot();
@@ -523,8 +522,8 @@ describe('sync view read retry without a status event (R-T13f)', () => {
   });
 });
 
-// Ruling R-T13g: the startup pull of a page read-only at fbInit runs once the store recovers.
-describe('a read-only page at fbInit (R-T13g)', () => {
+// The startup pull of a page read-only at fbInit runs once the store recovers.
+describe('a read-only page at fbInit', () => {
   it('records the startup pull and runs it once the store recovers to writable', async () => {
     installUiMocks();
     const { fb, net, store } = await boot({
@@ -545,7 +544,7 @@ describe('a read-only page at fbInit (R-T13g)', () => {
   });
 });
 
-// Review 13b Minor 4: the pending pull consumed after a REAL initialization completes.
+// The pending pull consumed after a REAL initialization completes.
 describe('the pending pull after a real lock-timeout initialization', () => {
   it('runs once after the store\'s retry completes the initialization', async () => {
     vi.useFakeTimers();
