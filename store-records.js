@@ -304,7 +304,9 @@
 
   // A pending of the current shape (firebase.js, "The shared pending"): { id, kind, uid, sessionId,
   // initiator, at, info }, the four ids non-empty strings, kind one of PENDING_KINDS, at a finite number, info an
-  // object whose `declined`, when present, is a boolean.
+  // object whose `declined`, when present, is a boolean. `declined` was written by older builds (a
+  // first sign-in's import ask answered "not now"); it is still accepted so such a pending reads as
+  // an ordinary one, and recordView (store-migrate.js) strips it on read. Nothing writes it now.
   function isValidPending(p) {
     return isObject(p) && isNonEmptyString(p.id) && PENDING_KINDS.includes(p.kind) && isNonEmptyString(p.uid)
       && isNonEmptyString(p.sessionId) && isNonEmptyString(p.initiator) && Number.isFinite(p.at) && isObject(p.info)

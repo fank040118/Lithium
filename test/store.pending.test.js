@@ -80,11 +80,20 @@ describe('the pending shape is checked on the read mapping (B-1)', () => {
     expect(await store.readConsistent()).toMatchObject({ baselineValid: true, clean: false, descends: true });
   });
 
-  it('a well-formed pending (a declined import included) reads as stored', async () => {
-    const stored = pending({ kind: 'import', info: { declined: true, isAccountSwitch: false } });
+  it('a well-formed pending reads as stored', async () => {
+    const stored = pending({ kind: 'import', info: { isAccountSwitch: false } });
     const store = await loaded({ lithium_sync: syncRecord({ pending: stored }) });
     expect((await store.readSyncView()).view.pending).toEqual(stored);
     expect((await store.readConsistent()).sync.pending).toEqual(stored);
+  });
+
+  it('a legacy declined import pending reads as a plain import ask', async () => {
+    const stored = pending({ kind: 'import', info: { declined: true, isAccountSwitch: false } });
+    const store = await loaded({ lithium_sync: syncRecord({ pending: stored }) });
+    for (const read of [(await store.readSyncView()).view.pending, (await store.readConsistent()).sync.pending]) {
+      expect(read.info).not.toHaveProperty('declined');
+      expect(read).toEqual({ ...stored, info: { isAccountSwitch: false } });
+    }
   });
 
   it.each(MALFORMED)('a write of a malformed pending is aborted: %s', async (_name, bad) => {

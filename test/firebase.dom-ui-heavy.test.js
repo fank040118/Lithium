@@ -1760,7 +1760,7 @@ describe('_updateSyncUI conflict state', () => {
     expect(hintEl().classList.contains('hidden')).toBe(true);
   });
 
-  // Stage 4 Task 2 (A2-7): the import ask and 「暂不同步」 have their own status line, hint and badge
+  // Stage 4 Task 2 (A2-7): the import ask has its own status line, hint and badge
   // label; the badge follows the hint's visibility rule (Task 1 review ruling).
   const badgeEl = () => document.getElementById('sync-alert-badge');
   it.each([
@@ -1770,8 +1770,6 @@ describe('_updateSyncUI conflict state', () => {
       'sidebar.sync.status.importPending', 'sidebar.sync.importHint', 'sidebar.sync.alertBadgeAriaImport'],
     ['an account switch\'s import ask', { kind: 'import', isAccountSwitch: true },
       'sidebar.sync.status.importPending', 'sidebar.sync.importHint', 'sidebar.sync.alertBadgeAriaImport'],
-    ['a declined import ask', { kind: 'import', isAccountSwitch: false, declined: true },
-      'sidebar.sync.status.declined', 'sidebar.sync.declinedHint', 'sidebar.sync.alertBadgeAriaDeclined'],
   ])('%s shows its own status line, hint and badge label', (_n, conflict, status, hint, aria) => {
     const fb = setup({ conflict });
 
@@ -1799,7 +1797,7 @@ describe('_updateSyncUI conflict state', () => {
   });
 
   it('an unverified email hides the badge with the hint', () => {
-    const fb = setup({ verified: false, conflict: { kind: 'import', isAccountSwitch: false, declined: true } });
+    const fb = setup({ verified: false, conflict: { kind: 'import', isAccountSwitch: false } });
 
     fb._updateSyncUI();
 

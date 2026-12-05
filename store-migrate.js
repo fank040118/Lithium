@@ -251,7 +251,7 @@
   //              pending: object | null, hold: object | null,
   //              inflight: null | [{ uid, payloadHash, cidAtStart }] (at most 3) }.
   // pending: null or a pending of the current shape (LithiumRecords.isValidPending); hold stays
-  // null (nothing writes one yet: 「暂不同步」 is a flag on the pending).
+  // null (nothing writes one yet).
   function defaultSyncView() {
     return { baseline: { kind: 'unknown' }, baseUid: null, syncedCid: null, pending: null, hold: null, inflight: null };
   }
@@ -285,10 +285,17 @@
   // Any change to the shape of pending or hold MUST raise SYNC_SCHEMA (store-records.js): an older
   // page then reads the record as unsupported (read-only) instead of reading the new shape as "no
   // pending" here and uploading on.
+  // Exception (stage 4 Task 3): dropping the optional info.declined did not raise it: the new shape
+  // is a subset of the old one, and a stored declined (written by an older build) is stripped here
+  // on read, so nothing above this layer sees it and the next write drops it from storage.
   function recordView(rec) {
     const baseline = rec.baseline.kind === 'known' && parseUpdateTimeNs(rec.baseline.raw) === null
       ? { kind: 'unknown' } : rec.baseline;
-    const pending = R().isValidPending(rec.pending) ? rec.pending : null;
+    let pending = R().isValidPending(rec.pending) ? rec.pending : null;
+    if (pending && 'declined' in pending.info) {
+      const { declined, ...info } = pending.info;
+      pending = { ...pending, info };
+    }
     return R().cloneSyncFields({ ...rec, baseline, pending });
   }
 

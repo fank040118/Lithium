@@ -329,8 +329,7 @@ describe('the pending badge and the direct open (A1-6)', () => {
   });
 });
 
-// Stage 4 Task 2 (plan addendum A2, S3 / S4): a first sign-in's import ask and 「暂不同步」 across
-// pages.
+// Stage 4 Task 2 (plan addendum A2, S3 / S4): a first sign-in's import ask across pages.
 describe('the first sign-in import ask across pages (A2-4, A2-7, A2-8)', () => {
   const badge = (page) => page.document.getElementById('sync-alert-badge');
   const badgeShown = (page) => !badge(page).classList.contains('hidden');
@@ -375,58 +374,8 @@ describe('the first sign-in import ask across pages (A2-4, A2-7, A2-8)', () => {
     expect(world.cloud.getDoc('uid-y')).toBeFalsy();
   });
 
-  it('「暂不同步」 marks the ask declined, keeps its id and closes the open ask on every page', async () => {
+  it('while an import ask is pending no page uploads; the badge and Upload ask again on any page', async () => {
     const { world, a, b } = await firstSignIn();
-    const ask = storedSync(world).pending;
-    expect(dialogOpen(a)).toBe(true);
-    badge(b).click(); // B shows the same ask
-    expect(dialogOpen(b)).toBe(true);
-    expect(b.document.getElementById('sync-conflict-decline').classList.contains('hidden')).toBe(false);
-
-    a.document.getElementById('sync-conflict-decline').click();
-    await advanceUntil(world, () => !a.run('_conflictResolving'));
-    await world.clock.advance(200);
-
-    expect(storedSync(world).pending).toEqual({ ...ask, info: { ...ask.info, declined: true } });
-    expect(storedSync(world).hold).toBeNull();
-    for (const page of [a, b]) {
-      expect(dialogOpen(page)).toBe(false);
-      expect(badgeShown(page)).toBe(true);
-      expect(badge(page).getAttribute('aria-label')).toBe(page.run("t('sidebar.sync.alertBadgeAriaDeclined')"));
-      expect(statusText(page)).toBe(page.run("t('sidebar.sync.status.declined')"));
-    }
-  });
-
-  // The decline keeps the id, so the flag the dialog rendered is checked with it: an import queued
-  // behind another page's decline imports nothing, and that dialog closes like every other page's.
-  it('an import clicked while another page\'s 「暂不同步」 holds the lock is refused and its dialog closes', async () => {
-    const { world, a, b } = await firstSignIn();
-    const ask = storedSync(world).pending;
-    badge(b).click();
-    expect(dialogOpen(b)).toBe(true);
-    const req0 = world.cloud.requests.length;
-
-    a.document.getElementById('sync-conflict-decline').click();
-    b.document.getElementById('sync-conflict-use-local').click();
-    expect(b.run('_conflictResolving')).toBe(true);
-    await advanceUntil(world, () => !a.run('_conflictResolving') && !b.run('_conflictResolving'));
-    await world.clock.advance(200);
-
-    expect(storedSync(world).pending).toEqual({ ...ask, info: { ...ask.info, declined: true } });
-    expect(storedSync(world).baseUid).toBeNull();
-    expect(cloudOps(world, req0)).toEqual([]);
-    expect(world.cloud.getDoc('uid-y')).toBeFalsy();
-    for (const page of [a, b]) {
-      expect(dialogOpen(page)).toBe(false);
-      expect(badgeShown(page)).toBe(true);
-    }
-    expect(b.document.getElementById('sync-conflict-error').classList.contains('hidden')).toBe(true);
-  });
-
-  it('while declined no page uploads; the badge and Upload ask again on any page', async () => {
-    const { world, a, b } = await firstSignIn();
-    expect(await S.runSettled(world, a, `fbResolveSyncConflict('not-now', { pendingId: ${JSON.stringify(storedSync(world).pending.id)} })`)).toEqual({ ok: true });
-    await world.clock.advance(200);
     const req0 = world.cloud.requests.length;
 
     await S.runSettled(world, b, editItem('l2', { name: 'FromB' }));
@@ -434,11 +383,9 @@ describe('the first sign-in import ask across pages (A2-4, A2-7, A2-8)', () => {
     await world.clock.advance(S.DEBOUNCE_MS * 4);
     await idle(world, [a, b]);
     expect(cloudOps(world, req0)).toEqual([]);
-    expect(storedSync(world).pending.info.declined).toBe(true);
 
     badge(b).click();
     expect(dialogOpen(b)).toBe(true);
-    expect(b.document.getElementById('sync-conflict-decline').classList.contains('hidden')).toBe(false);
     a.document.getElementById('sync-upload-btn').click();
     await world.clock.advance(200);
     expect(dialogOpen(a)).toBe(true);
@@ -451,28 +398,26 @@ describe('the first sign-in import ask across pages (A2-4, A2-7, A2-8)', () => {
       await S.runSettled(world, b, 'fbSignOut()');
       await S.signInThroughForm(world, b, 'y@example.com');
     }],
-  ])('%s clears the declined ask on every page', async (_n, newSession, change) => {
+  ])('%s clears the import ask on every page', async (_n, newSession, change) => {
     const { world, a, b } = await firstSignIn();
-    expect(await S.runSettled(world, a, `fbResolveSyncConflict('not-now', { pendingId: ${JSON.stringify(storedSync(world).pending.id)} })`)).toEqual({ ok: true });
-    await world.clock.advance(200);
-    const declinedId = storedSync(world).pending.id;
+    const askId = storedSync(world).pending.id;
 
     await change(world, a, b);
     await world.clock.advance(S.DEBOUNCE_MS * 4);
     await idle(world, [a, b]);
 
-    // A new session asks afresh (a new id, not declined); a sign-out leaves nothing.
+    // A new session asks afresh (a new id); a sign-out leaves nothing.
     const pending = storedSync(world).pending;
     if (newSession) {
       expect(pending).toMatchObject({ kind: 'import', info: { isAccountSwitch: false } });
-      expect(pending.id).not.toBe(declinedId);
-      expect(pending.info).not.toHaveProperty('declined');
+      expect(pending.id).not.toBe(askId);
     } else {
       expect(pending).toBeNull();
     }
     for (const page of [a, b]) {
       const mirrored = json(page, 'fbGetSyncConflict()');
-      expect(mirrored ? mirrored.declined : undefined).toBeUndefined();
+      if (newSession) expect(mirrored?.id).toBe(pending.id);
+      else expect(mirrored).toBeNull();
     }
   });
 
