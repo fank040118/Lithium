@@ -453,7 +453,7 @@ describe('_handleConflictChoice', () => {
   it('local success closes and toasts uploaded', async () => {
     const { fb, showToast, updateSpy } = arrange({ ok: true });
     await fb._handleConflictChoice('local');
-    expect(globalThis.fbResolveSyncConflict).toHaveBeenCalledWith('local', { pendingId: 'pending-1', pendingDeclined: false });
+    expect(globalThis.fbResolveSyncConflict).toHaveBeenCalledWith('local', { pendingId: 'pending-1' });
     expect(hidden()).toBe(true);
     expect(showToast).toHaveBeenCalledWith('toast.syncUploaded', 'default');
     expect(updateSpy).toHaveBeenCalled();
@@ -660,11 +660,11 @@ describe('conflict dialog button wiring (real fbInit)', () => {
     $('sync-conflict-use-local').click();
     await Promise.resolve();
     // No dialog rendered yet: no pending id to name (the resolver then takes the mirror's).
-    expect(globalThis.fbResolveSyncConflict).toHaveBeenLastCalledWith('local', { pendingId: null, pendingDeclined: null });
+    expect(globalThis.fbResolveSyncConflict).toHaveBeenLastCalledWith('local', { pendingId: null });
     await vi.waitFor(() => expect($('sync-conflict-overlay').classList.contains('hidden')).toBe(true));
     fb._openSyncConflictDialog({ ...INFO });
     $('sync-conflict-use-cloud').click();
-    expect(globalThis.fbResolveSyncConflict).toHaveBeenLastCalledWith('cloud', { pendingId: 'pending-1', pendingDeclined: false });
+    expect(globalThis.fbResolveSyncConflict).toHaveBeenLastCalledWith('cloud', { pendingId: 'pending-1' });
   });
 
   // Addendum B 0.9 (R3-5, R4-3): what a button sends is fixed by the variant the dialog rendered.
@@ -680,18 +680,18 @@ describe('conflict dialog button wiring (real fbInit)', () => {
     globalThis.items = localItems(1, 0); // edited after the render
     $('sync-conflict-use-local').click();
     await vi.waitFor(() => expect(globalThis.fbResolveSyncConflict).toHaveBeenCalledTimes(1));
-    expect(globalThis.fbResolveSyncConflict).toHaveBeenLastCalledWith('local', { keepLocalCid: shown, pendingId: 'pending-1', pendingDeclined: false });
+    expect(globalThis.fbResolveSyncConflict).toHaveBeenLastCalledWith('local', { keepLocalCid: shown, pendingId: 'pending-1' });
     await vi.waitFor(() => expect($('sync-conflict-use-cloud').disabled).toBe(false));
     $('sync-conflict-use-cloud').click();
     await vi.waitFor(() => expect(globalThis.fbResolveSyncConflict).toHaveBeenCalledTimes(2));
-    expect(globalThis.fbResolveSyncConflict).toHaveBeenLastCalledWith('blank', { pendingId: 'pending-1', pendingDeclined: false });
+    expect(globalThis.fbResolveSyncConflict).toHaveBeenLastCalledWith('blank', { pendingId: 'pending-1' });
 
     globalThis.fbGetSyncConflict = vi.fn(() => ({ ...INFO }));
     fb._openSyncConflictDialog({ ...INFO });
     await vi.waitFor(() => expect($('sync-conflict-use-local').disabled).toBe(false));
     $('sync-conflict-use-local').click();
     await vi.waitFor(() => expect(globalThis.fbResolveSyncConflict).toHaveBeenCalledTimes(3));
-    expect(globalThis.fbResolveSyncConflict).toHaveBeenLastCalledWith('local', { pendingId: 'pending-1', pendingDeclined: false });
+    expect(globalThis.fbResolveSyncConflict).toHaveBeenLastCalledWith('local', { pendingId: 'pending-1' });
   });
 
   it('sign-out link calls fbSignOut once', async () => {
@@ -1249,13 +1249,13 @@ describe('defer i18n', () => {
     const en = loadDict(fs, 'i18n.en.js');
     expect(zh.dialog.syncConflict.defer).toBe('稍后处理');
     expect(en.dialog.syncConflict.defer).toBe('Decide later');
-    expect(zh.sidebar.sync.conflictHint).toBe('本地与云端不一致，自动同步已暂停。点「上传」重新打开选择窗口。');
-    expect(en.sidebar.sync.conflictHint).toBe('Local and cloud data differ, so auto-sync is paused. Click Upload to choose again.');
+    expect(zh.sidebar.sync.conflictHint).toBe('本地与云端不一致，自动同步已暂停。点右下角的提示或「上传」重新打开选择窗口。');
+    expect(en.sidebar.sync.conflictHint).toBe('Local and cloud data differ, so auto-sync is paused. Click the notice at the bottom right or Upload to choose again.');
     const html = fs.readFileSync(`${process.cwd()}/newtab.html`, 'utf8');
     expect(html).toContain(
       '<button type="button" id="sync-conflict-defer" class="forgot-password-btn sync-conflict-defer" data-i18n="dialog.syncConflict.defer">稍后处理</button>');
     expect(html).toContain(
-      'data-i18n="sidebar.sync.conflictHint">本地与云端不一致，自动同步已暂停。点「上传」重新打开选择窗口。</p>');
+      'data-i18n="sidebar.sync.conflictHint">本地与云端不一致，自动同步已暂停。点右下角的提示或「上传」重新打开选择窗口。</p>');
   });
 
   it('(I-1) footer order: "Decide later" comes before the sign-out row in the page and both fixtures', async () => {
@@ -1622,16 +1622,16 @@ describe('disabled states: markup and wording', () => {
   });
 });
 
-// ── Stage 4 Task 2: the first sign-in's import ask and 「暂不同步」 (plan addendum A2-4, A2-7) ──
-// Temporary UI: the conflict dialog's own variant for kind 'import' without an account switch
-// ("import the current shortcuts" / 「暂不同步」 / "decide later"; no "use cloud", no sign-out row,
-// its own title and text). The switch variant keeps its four controls.
+// ── The first sign-in's import ask (plan addendum A2-7; Stage 4 Task 3 removed 「暂不同步」) ──
+// The conflict dialog's own variant for kind 'import' without an account switch: the import is the
+// one button of the actions row (primary, alone) and "decide later" the only footer link; no "use
+// cloud", no sign-out row, its own title and text. The switch variant keeps its controls.
 describe('the first sign-in import ask variant (A2-7)', () => {
   const ASK = { ...INFO, kind: 'import', isAccountSwitch: false, cloudState: 'not-found', cloudShortcutCount: 0, cloudFolderCount: 0 };
   const SWITCH_ASK = { ...ASK, isAccountSwitch: true };
   const titleKey = () => $('sync-conflict-title-text').dataset.i18n;
 
-  it('renders its title, text and three controls and focuses the import', () => {
+  it('renders its title, text and two controls and focuses the import', () => {
     const { fb } = setup();
     fb._openSyncConflictDialog({ ...ASK });
 
@@ -1639,32 +1639,65 @@ describe('the first sign-in import ask variant (A2-7)', () => {
     expect($('sync-conflict-title-text').textContent).toBe('dialog.syncConflict.importAsk.title');
     expect($('sync-conflict-text').textContent).toBe('dialog.syncConflict.importAsk.text');
     expect($('sync-conflict-use-local').textContent).toBe('dialog.syncConflict.importAsk.keepLocal');
-    expect($('sync-conflict-decline').textContent).toBe('dialog.syncConflict.importAsk.notNow');
-    expect(isHidden('sync-conflict-decline')).toBe(false);
     expect(isHidden('sync-conflict-use-cloud')).toBe(true);
     expect(isHidden('sync-conflict-signout-row')).toBe(true);
     expect(isHidden('sync-conflict-account-warn')).toBe(true);
     expectUsable('sync-conflict-use-local');
-    expectUsable('sync-conflict-decline');
+    expectUsable('sync-conflict-defer');
     expect(document.activeElement.id).toBe('sync-conflict-use-local');
   });
 
-  it('with the local data too large: its own text, the import disabled, focus on 「暂不同步」', () => {
+  it('the first sign-in ask shows import and defer only', () => {
+    const { fb } = setup();
+    fb._openSyncConflictDialog({ ...ASK });
+
+    expect(document.getElementById('sync-conflict-decline')).toBeNull();
+    expect(isHidden('sync-conflict-use-cloud')).toBe(true);
+    const useLocal = $('sync-conflict-use-local');
+    expect(useLocal.dataset.i18n).toBe('dialog.syncConflict.importAsk.keepLocal');
+    expect(useLocal.classList.contains('btn-primary')).toBe(true);
+    expect(useLocal.classList.contains('btn-secondary')).toBe(false);
+    const visibleActions = [...document.querySelectorAll('.sync-conflict-actions button')]
+      .filter((el) => !el.classList.contains('hidden'));
+    expect(visibleActions.map((el) => el.id)).toEqual(['sync-conflict-use-local']);
+    expectUsable('sync-conflict-defer');
+    expect(document.activeElement.id).toBe('sync-conflict-use-local');
+  });
+
+  it('the import is primary only in the ask: every other variant keeps both buttons secondary, no stale class', () => {
+    const { fb } = setup();
+    const secondary = () => {
+      const el = $('sync-conflict-use-local');
+      return el.classList.contains('btn-secondary') && !el.classList.contains('btn-primary');
+    };
+    fb._openSyncConflictDialog({ ...INFO });
+    expect(secondary()).toBe(true);
+    fb._openSyncConflictDialog({ ...ASK });
+    expect($('sync-conflict-use-local').classList.contains('btn-primary')).toBe(true);
+    // Re-rendered as a conflict (the cloud filled) and as the switch's ask: back to secondary.
+    fb._openSyncConflictDialog({ ...INFO });
+    expect(secondary()).toBe(true);
+    fb._openSyncConflictDialog({ ...ASK });
+    fb._openSyncConflictDialog({ ...SWITCH_ASK });
+    expect(secondary()).toBe(true);
+    expect($('sync-conflict-use-cloud').classList.contains('btn-secondary')).toBe(true);
+  });
+
+  it('with the local data too large: its own text, the import disabled, focus on 「稍后处理」', () => {
     const { fb } = setup();
     globalThis.items = HUGE_ITEMS();
     fb._openSyncConflictDialog({ ...ASK });
 
     expect($('sync-conflict-text').textContent).toBe('dialog.syncConflict.importAsk.textTooLarge');
     expectStateDisabled('sync-conflict-use-local', 'sync-conflict-text');
-    expect(document.activeElement.id).toBe('sync-conflict-decline');
+    expect(document.activeElement.id).toBe('sync-conflict-defer');
   });
 
-  it('the account switch variant keeps its four controls and no 「暂不同步」', () => {
+  it('the account switch variant keeps its four controls', () => {
     const { fb } = setup();
     fb._openSyncConflictDialog({ ...SWITCH_ASK });
 
     expect(titleKey()).toBe('dialog.syncConflict.title');
-    expect(isHidden('sync-conflict-decline')).toBe(true);
     expect(isHidden('sync-conflict-use-cloud')).toBe(false);
     expect($('sync-conflict-use-cloud').textContent).toBe('dialog.syncConflict.switchEmpty.startBlank');
     expect($('sync-conflict-use-local').textContent).toBe('dialog.syncConflict.switchEmpty.keepLocal');
@@ -1678,69 +1711,27 @@ describe('the first sign-in import ask variant (A2-7)', () => {
 
     expect(titleKey()).toBe('dialog.syncConflict.title');
     expect($('sync-conflict-title-text').textContent).toBe('dialog.syncConflict.title');
-    expect(isHidden('sync-conflict-decline')).toBe(true);
     expect(isHidden('sync-conflict-use-cloud')).toBe(false);
     expect($('sync-conflict-use-local').textContent).toBe('dialog.syncConflict.useLocal');
   });
 
-  it('_applyConflictControls computes the decline control with no argument, busy while a choice runs', async () => {
-    const { fb } = setup();
-    fb._openSyncConflictDialog({ ...ASK });
-    let finish;
-    globalThis.fbIsSignedIn = vi.fn(() => true);
-    globalThis.fbResolveSyncConflict = vi.fn(() => new Promise((resolve) => { finish = resolve; }));
-    globalThis._updateSyncUI = vi.fn();
-    try {
-      const choice = fb._handleConflictChoice('not-now');
-      expect($('sync-conflict-decline').disabled).toBe(true);
-      expect($('sync-conflict-use-local').disabled).toBe(true);
-      fb._applyConflictControls();
-      expect($('sync-conflict-decline').disabled).toBe(true);
-      globalThis.fbGetSyncConflict = vi.fn(() => null);
-      finish({ ok: true });
-      await choice;
-    } finally {
-      delete globalThis._updateSyncUI;
-    }
-  });
-
-  it('「暂不同步」 sends not-now with the rendered id and closes without a toast', async () => {
-    const { fb, showToast } = setup();
-    globalThis.fbIsSignedIn = vi.fn(() => true);
-    globalThis.fbResolveSyncConflict = vi.fn(async () => ({ ok: true }));
-    globalThis._updateSyncUI = vi.fn();
-    try {
-      fb._bindSyncConflictButtons();
-      fb._openSyncConflictDialog({ ...ASK, id: 'ask-1' });
-      $('sync-conflict-decline').click();
-      await vi.waitFor(() => expect(isHidden('sync-conflict-overlay')).toBe(true));
-    } finally {
-      delete globalThis._updateSyncUI;
-    }
-    expect(globalThis.fbResolveSyncConflict).toHaveBeenCalledWith('not-now', { pendingId: 'ask-1', pendingDeclined: false });
-    expect(showToast).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    ['a declined ask sends its flag; a refusal re-renders with the error', true, false],
-    ['an ask declined elsewhere since it rendered closes without a word', false, true],
-  ])('cloud-changed: %s', async (_n, renderedDeclined, closes) => {
+  it('cloud-changed on the ask re-renders it with the error', async () => {
     const { fb, showToast } = setup();
     globalThis.fbIsSignedIn = vi.fn(() => true);
     globalThis.fbResolveSyncConflict = vi.fn(async () => {
-      globalThis.fbGetSyncConflict = vi.fn(() => ({ ...ASK, id: 'ask-1', declined: true }));
+      globalThis.fbGetSyncConflict = vi.fn(() => ({ ...ASK, id: 'ask-1' }));
       return { ok: false, code: 'cloud-changed' };
     });
     globalThis._updateSyncUI = vi.fn();
     try {
-      fb._openSyncConflictDialog({ ...ASK, id: 'ask-1', ...(renderedDeclined ? { declined: true } : {}) });
+      fb._openSyncConflictDialog({ ...ASK, id: 'ask-1' });
       await fb._handleConflictChoice('local');
     } finally {
       delete globalThis._updateSyncUI;
     }
-    expect(globalThis.fbResolveSyncConflict).toHaveBeenCalledWith('local', { pendingId: 'ask-1', pendingDeclined: renderedDeclined });
-    expect(isHidden('sync-conflict-overlay')).toBe(closes);
-    expect(isHidden('sync-conflict-error')).toBe(closes);
+    expect(globalThis.fbResolveSyncConflict).toHaveBeenCalledWith('local', { pendingId: 'ask-1' });
+    expect(isHidden('sync-conflict-overlay')).toBe(false);
+    expect(isHidden('sync-conflict-error')).toBe(false);
     expect(showToast).not.toHaveBeenCalled();
   });
 
@@ -1757,17 +1748,13 @@ describe('the first sign-in import ask variant (A2-7)', () => {
     expect(globalThis.fbResolveSyncConflict).not.toHaveBeenCalled();
   });
 
-  it('the decline button sits in the dialog footer before 「稍后处理」 in the page and both fixtures', async () => {
+  it('the decline button is gone from the page and both fixtures; the footer keeps 「稍后处理」', async () => {
     const fs = await import('node:fs');
     const html = fs.readFileSync(`${process.cwd()}/newtab.html`, 'utf8');
     const check = (root) => {
-      const decline = root.querySelector('#sync-conflict-decline');
+      expect(root.querySelector('#sync-conflict-decline')).toBeNull();
       const defer = root.querySelector('#sync-conflict-defer');
-      expect(decline.classList.contains('forgot-password-btn')).toBe(true);
-      expect(decline.classList.contains('hidden')).toBe(true);
-      expect(decline.dataset.i18n).toBe('dialog.syncConflict.importAsk.notNow');
-      expect(decline.parentElement).toBe(defer.parentElement);
-      expect(decline.compareDocumentPosition(defer) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(defer.parentElement.classList.contains('sync-conflict-footer')).toBe(true);
       expect(root.querySelector('#sync-conflict-title-text').dataset.i18n).toBe('dialog.syncConflict.title');
     };
     check(new DOMParser().parseFromString(html, 'text/html'));
@@ -1789,11 +1776,14 @@ describe('the first sign-in import ask variant (A2-7)', () => {
         if (prev === undefined) delete window.I18N; else window.I18N = prev;
       }
       const dict = Object.values(store)[0];
-      for (const key of ['title', 'text', 'textTooLarge', 'keepLocal', 'notNow']) {
+      for (const key of ['title', 'text', 'textTooLarge', 'keepLocal']) {
         expect(typeof dict.dialog.syncConflict.importAsk[key]).toBe('string');
       }
-      for (const key of ['importPending', 'declined', 'syncBusy']) expect(typeof dict.sidebar.sync.status[key]).toBe('string');
-      for (const key of ['importHint', 'declinedHint', 'alertBadgeAriaDeclined']) expect(typeof dict.sidebar.sync[key]).toBe('string');
+      expect(dict.dialog.syncConflict.importAsk).not.toHaveProperty('notNow');
+      for (const key of ['importPending', 'syncBusy']) expect(typeof dict.sidebar.sync.status[key]).toBe('string');
+      expect(dict.sidebar.sync.status).not.toHaveProperty('declined');
+      expect(typeof dict.sidebar.sync.importHint).toBe('string');
+      for (const key of ['declinedHint', 'alertBadgeAriaDeclined']) expect(dict.sidebar.sync).not.toHaveProperty(key);
     }
   });
 });

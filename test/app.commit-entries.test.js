@@ -1,4 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import * as S from './characterization/support.js';
 import { seedStoreRecords } from './helpers/seedStoreRecords.js';
 import { loadAppModule } from './helpers/loadAppModule.js';
@@ -605,6 +608,7 @@ describe('Task 11b fix round: save again only for idempotent mutators (ruling R-
     await app.runCommit(make());
     expect(dialogOpen()).toBe(true);
     expect(document.querySelector('#store-dialog-actions [data-action="resave"]')).toBeNull();
+    expect(document.getElementById('store-dialog-primary').classList.contains('hidden')).toBe(true);
     expect(document.querySelector('#store-dialog-actions [data-action="ignore"]')).not.toBeNull();
   });
 
@@ -946,5 +950,242 @@ describe('Task 11b: quarantine prompt (spec §17 row 31; addendum A quarantine A
     expect(body()).toBe('store.quarantine.body:2');
     app.showQuarantinePrompt(record({ cloudBackupKeys: ['lithium_backup_7'] }));
     expect(body()).toBe('store.quarantine.bodyWithCloud:2');
+  });
+});
+
+// ---- Stage 4 Task 3: the store dialog as `dialog / delete` (Penpot 04 Dialogs, row · store) ----
+// Write Unknown 「忽略 / 重新保存」, Clocks Changed 「放弃 / 覆盖」: static markup, the secondary
+// button first and focused, Escape = the secondary button, focus rule F on close.
+
+const NEWTAB_BODY = /<body[^>]*>([\s\S]*)<\/body>/i.exec(readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../newtab.html'), 'utf8'))[1];
+
+describe('Stage 4 Task 3: the store dialog (Penpot row · store; focus rule F)', () => {
+  afterEach(() => {
+    document.body.innerHTML = '';
+    delete globalThis.chrome;
+    delete globalThis.t;
+    vi.restoreAllMocks();
+  });
+
+  const byId = (id) => document.getElementById(id);
+  const isHidden = (id) => byId(id).classList.contains('hidden');
+  const writeUnknown = (app, cid, onRetry) => app.reportCommitResult({ status: 'write-unknown', cid }, { onRetry });
+  const askClocks = () => globalThis.askClocksOverwrite([CLOCK_B]);
+  function addProbe() {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.id = 'probe';
+    document.body.appendChild(btn);
+    return btn;
+  }
+  // The page's real Escape handler (setupEventListeners), captured without registering anything
+  // on the shared document / window.
+  function captureEscape() {
+    let handler = null;
+    const docAdd = vi.spyOn(document, 'addEventListener').mockImplementation((type, fn) => { if (type === 'keydown') handler = fn; });
+    const winAdd = vi.spyOn(window, 'addEventListener').mockImplementation(() => {});
+    globalThis.setupEventListeners();
+    docAdd.mockRestore();
+    winAdd.mockRestore();
+    return () => handler(new KeyboardEvent('keydown', { key: 'Escape' }));
+  }
+
+  it('the store dialog is static markup with the dialog/delete structure', () => {
+    const check = (root, where) => {
+      const overlay = root.querySelector('#store-dialog-overlay');
+      expect(overlay, where).not.toBeNull();
+      expect(overlay.classList.contains('overlay') && overlay.classList.contains('overlay-mid'), where).toBe(true);
+      expect(overlay.getAttribute('role'), where).toBe('alertdialog');
+      expect(overlay.getAttribute('aria-modal'), where).toBe('true');
+      expect(overlay.getAttribute('aria-labelledby'), where).toBe('store-dialog-title');
+      expect(overlay.getAttribute('aria-describedby'), where).toBe('store-dialog-body');
+      const actions = overlay.querySelector('.dialog-actions');
+      const secondary = actions.querySelector('#store-dialog-secondary.btn-secondary');
+      const primary = actions.querySelector('#store-dialog-primary.btn-primary');
+      expect(secondary, where).not.toBeNull();
+      expect(primary, where).not.toBeNull();
+      expect([...actions.children].indexOf(secondary) < [...actions.children].indexOf(primary), where).toBe(true);
+      expect(overlay.querySelector('svg'), where).toBeNull(); // no icon (Penpot: trash icon hidden)
+    };
+    const page = document.createElement('div');
+    page.innerHTML = NEWTAB_BODY;
+    check(page, 'newtab.html');
+    installAppDomFixture();
+    check(document, 'appDomFixture');
+  });
+
+  it('the store dialog is the last overlay in the page', () => {
+    document.body.innerHTML = NEWTAB_BODY;
+    expect([...document.querySelectorAll('.overlay')].at(-1).id).toBe('store-dialog-overlay');
+    installAppDomFixture();
+    expect([...document.querySelectorAll('.overlay')].at(-1).id).toBe('store-dialog-overlay');
+  });
+
+  it('write-unknown with a retry: ignore is secondary, resave is primary and focus starts on ignore', async () => {
+    const { app } = await bootUnit();
+    writeUnknown(app, 'w1', () => {});
+    expect(document.querySelector('#store-dialog-actions [data-action="ignore"]')).toBe(byId('store-dialog-secondary'));
+    expect(document.querySelector('#store-dialog-actions [data-action="resave"]')).toBe(byId('store-dialog-primary'));
+    expect(isHidden('store-dialog-primary')).toBe(false);
+    expect(byId('store-dialog-secondary').textContent).toBe('store.dialog.writeUnknown.ignore');
+    expect(byId('store-dialog-primary').textContent).toBe('store.dialog.writeUnknown.resave');
+    expect(document.activeElement.id).toBe('store-dialog-secondary');
+  });
+
+  it('write-unknown without a retry shows one button', async () => {
+    const { app } = await bootUnit();
+    writeUnknown(app, 'w1', null);
+    expect(isHidden('store-dialog-overlay')).toBe(false);
+    expect(isHidden('store-dialog-primary')).toBe(true);
+    expect(byId('store-dialog-primary').hasAttribute('data-action')).toBe(false);
+    expect(byId('store-dialog-secondary').dataset.action).toBe('ignore');
+  });
+
+  it('a missing store dialog markup is not created on the fly', async () => {
+    const { app } = await bootUnit();
+    byId('store-dialog-overlay').remove();
+    expect(app.showStoreDialog({
+      titleKey: 'store.dialog.clocksChanged.title',
+      bodyKey: 'store.dialog.clocksChanged.body',
+      secondary: { id: 'discard', labelKey: 'store.dialog.clocksChanged.discard' },
+    })).toBeNull();
+    expect(byId('store-dialog-overlay')).toBeNull();
+  });
+
+  it('Escape on the store dialog ignores it and leaves the dialog below open', async () => {
+    await bootUnit();
+    const esc = captureEscape();
+    const commitSpy = vi.spyOn(globalThis, 'commitClocks');
+    byId('clock-overlay').classList.remove('hidden'); // a dialog underneath, opened by hand (E-1)
+    askClocks();
+    expect(isHidden('store-dialog-overlay')).toBe(false);
+
+    esc();
+
+    expect(isHidden('store-dialog-overlay')).toBe(true);
+    expect(isHidden('clock-overlay')).toBe(false);
+    expect(commitSpy).not.toHaveBeenCalled();
+  });
+
+  it('a store dialog opened twice submits once', async () => {
+    const { app } = await bootUnit();
+    // The overwrite asks again at once (another page changed the clocks meanwhile): a second
+    // handler left on the button would find that new question live and submit it too.
+    const commitSpy = vi.spyOn(globalThis, 'commitClocks').mockImplementation(() => { askClocks(); return Promise.resolve(); });
+    askClocks();
+    askClocks();
+    document.querySelector('#store-dialog-actions [data-action="overwrite"]').click();
+    expect(commitSpy).toHaveBeenCalledTimes(1);
+
+    const onRetry = vi.fn();
+    writeUnknown(app, 'w1', onRetry);
+    writeUnknown(app, 'w2', onRetry);
+    document.querySelector('#store-dialog-actions [data-action="resave"]').click();
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it('a one-button store dialog leaves no stale primary action', async () => {
+    const { app } = await bootUnit();
+    askClocks();
+    expect(byId('store-dialog-primary').dataset.action).toBe('overwrite');
+    writeUnknown(app, 'w1', null);
+    expect(document.querySelector('#store-dialog-actions [data-action="overwrite"]')).toBeNull();
+    expect(byId('store-dialog-primary').hasAttribute('data-action')).toBe(false);
+    expect(isHidden('store-dialog-primary')).toBe(true);
+  });
+
+  it('closing the store dialog returns focus to where it was', async () => {
+    await bootUnit();
+    vi.spyOn(globalThis, 'commitClocks').mockResolvedValue(undefined);
+    const probe = addProbe();
+    probe.focus();
+    askClocks();
+    expect(document.activeElement.id).toBe('store-dialog-secondary');
+    document.querySelector('#store-dialog-actions [data-action="discard"]').click();
+    expect(document.activeElement).toBe(probe);
+
+    // The focus left the dialog for the body (a click on its backdrop): returned all the same.
+    askClocks();
+    document.activeElement.blur();
+    expect(document.activeElement).toBe(document.body);
+    document.querySelector('#store-dialog-actions [data-action="discard"]').click();
+    expect(document.activeElement).toBe(probe);
+  });
+
+  it('a clocks-changed dialog from the real save falls back to the sidebar handle', async () => {
+    await bootUnit();
+    globalThis.showClockSettings();
+    byId('clock-settings-save').focus();
+    scriptedCommits([{ status: 'aborted', reason: 'precondition-failed' }]);
+    await globalThis.saveClockSettings();
+    expect(isHidden('clock-overlay')).toBe(true);
+    expect(isHidden('store-dialog-overlay')).toBe(false);
+    document.querySelector('#store-dialog-actions [data-action="discard"]').click();
+    expect(document.activeElement.id).toBe('left-sidebar-handle');
+  });
+
+  it('when the return target is gone the store dialog hands focus to the sidebar handle', async () => {
+    const { app } = await bootUnit();
+    const probe = addProbe();
+    probe.focus();
+    writeUnknown(app, 'w1', null);
+    probe.remove();
+    document.querySelector('#store-dialog-actions [data-action="ignore"]').click();
+    expect(document.activeElement.id).toBe('left-sidebar-handle');
+
+    // focus() that does not take (a control in the collapsed sidebar): the handle too.
+    const dud = addProbe();
+    dud.focus();
+    writeUnknown(app, 'w2', null);
+    vi.spyOn(dud, 'focus').mockImplementation(() => {});
+    document.querySelector('#store-dialog-actions [data-action="ignore"]').click();
+    expect(document.activeElement.id).toBe('left-sidebar-handle');
+  });
+
+  it('a focus put on another element is not taken when the store dialog closes', async () => {
+    const { app } = await bootUnit();
+    const opener = addProbe();
+    opener.focus();
+    writeUnknown(app, 'w1', null);
+    const other = addProbe();
+    other.id = 'other';
+    other.focus();
+    app.hideStoreDialog();
+    expect(document.activeElement).toBe(other);
+  });
+
+  it('hiding a store dialog that is already hidden leaves the focus alone', async () => {
+    const { app } = await bootUnit();
+    const handleFocus = vi.spyOn(byId('left-sidebar-handle'), 'focus');
+    expect(document.activeElement).toBe(document.body);
+    app.hideStoreDialog();
+    expect(document.activeElement).toBe(document.body);
+    expect(handleFocus).not.toHaveBeenCalled();
+  });
+
+  it('a second question while one is shown keeps the focus', async () => {
+    const { app } = await bootUnit();
+    askClocks();
+    byId('store-dialog-primary').focus();
+    writeUnknown(app, 'w1', () => {});
+    expect(document.activeElement.id).toBe('store-dialog-primary');
+    expect(byId('store-dialog-title').textContent).toBe('store.dialog.writeUnknown.title');
+  });
+
+  it('the store dialog re-renders in the new language', async () => {
+    const { app } = await bootUnit();
+    let lang = 'zh';
+    globalThis.t = (key) => `${lang}:${key}`;
+    askClocks();
+    byId('store-dialog-primary').focus();
+    lang = 'en';
+    app.rerenderStoreDialog();
+    expect(byId('store-dialog-title').textContent).toBe('en:store.dialog.clocksChanged.title');
+    expect(byId('store-dialog-body').textContent).toBe('en:store.dialog.clocksChanged.body');
+    expect(byId('store-dialog-secondary').textContent).toBe('en:store.dialog.clocksChanged.discard');
+    expect(byId('store-dialog-primary').textContent).toBe('en:store.dialog.clocksChanged.overwrite');
+    expect(isHidden('store-dialog-overlay')).toBe(false);
+    expect(isHidden('store-dialog-primary')).toBe(false);
+    expect(document.activeElement.id).toBe('store-dialog-primary');
   });
 });

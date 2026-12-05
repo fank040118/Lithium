@@ -6,7 +6,7 @@ import { installAppDomFixture } from './helpers/appDomFixture.js';
 import { seedStoreRecords } from './helpers/seedStoreRecords.js';
 
 // Stage 1 Task 3: resolve('continue' | 'not-now'), backupCloudRaw (spec §6.7, D12; overview
-// P9, P11) and the temporary prompt UI in app.js. Quarantine creation by the load is covered by
+// P9, P11) and the quarantine prompt UI in app.js. Quarantine creation by the load is covered by
 // store.load-v2.test.js; the cloud lossy landing (now part of replace) by
 // store.replace.test.js (stage 2 Task 11 retired both stage-1 groups here).
 
@@ -180,7 +180,7 @@ describe('quarantine.backupCloudRaw', () => {
 
 });
 
-describe('quarantine prompt (app.js, temporary UI)', () => {
+describe('quarantine prompt (app.js)', () => {
   let app;
   const body = () => document.getElementById('store-quarantine-body').textContent;
   const overlay = () => document.getElementById('store-quarantine-overlay');
@@ -336,5 +336,122 @@ describe('quarantine prompt (app.js, temporary UI)', () => {
     app.syncQuarantineUi(); // a later re-sync does not bring the dismissed prompt back
     expect(visible(overlay())).toBe(false);
     expect(visible(hint())).toBe(true);
+  });
+
+  // ---- Stage 4 Task 3: Penpot 04 Dialogs `Quarantine` (no icon; 「暂不同步」 secondary +
+  // 「继续同步」 primary) and focus rule F. ----
+
+  const handle = () => document.getElementById('left-sidebar-handle');
+  function addProbe() {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.id = 'probe';
+    document.body.appendChild(btn);
+    return btn;
+  }
+  // The store with its subscribers recorded, so a test can deliver a quarantine event by hand.
+  function recordSubscribers() {
+    const real = globalThis.LithiumStore;
+    const listeners = [];
+    globalThis.LithiumStore = { ...real, subscribe: (fn) => { listeners.push(fn); return real.subscribe(fn); } };
+    return { real, emit: (event) => listeners.forEach((fn) => fn(event)) };
+  }
+
+  it('the quarantine prompt: continue is primary and focus starts on not-now', async () => {
+    bootApp(lossyData());
+    app.setupQuarantineUi();
+    await store.load();
+    expect(visible(overlay())).toBe(true);
+    expect(overlay().getAttribute('aria-describedby')).toBe('store-quarantine-body');
+    const cont = document.getElementById('store-quarantine-continue');
+    expect(cont.classList.contains('btn-primary')).toBe(true);
+    expect(cont.classList.contains('btn-secondary')).toBe(false);
+    expect(document.getElementById('store-quarantine-not-now').classList.contains('btn-secondary')).toBe(true);
+    expect(overlay().querySelector('svg')).toBeNull();
+    expect(document.activeElement.id).toBe('store-quarantine-not-now');
+  });
+
+  it('answering the quarantine prompt hands focus back', async () => {
+    bootApp(lossyData());
+    const probe = addProbe();
+    probe.focus();
+    app.setupQuarantineUi();
+    await store.load();
+    expect(document.activeElement.id).toBe('store-quarantine-not-now');
+    document.getElementById('store-quarantine-not-now').click();
+    await flush();
+    expect(visible(overlay())).toBe(false);
+    expect(document.activeElement).toBe(probe);
+  });
+
+  it('answering the quarantine prompt when the return target is gone hands focus to the sidebar handle', async () => {
+    bootApp(lossyData());
+    const probe = addProbe();
+    probe.focus();
+    app.setupQuarantineUi();
+    await store.load();
+    probe.remove();
+    document.getElementById('store-quarantine-not-now').click();
+    await flush();
+    expect(document.activeElement).toBe(handle());
+  });
+
+  it('a quarantine event with nothing to ask leaves the focus alone', async () => {
+    bootApp({ startpage_items: [link()] });
+    const handleFocus = vi.spyOn(handle(), 'focus');
+    const { emit } = recordSubscribers();
+    expect(document.activeElement).toBe(document.body);
+    app.setupQuarantineUi(); // the start-up sync hides the (hidden) prompt
+    await store.load();
+    emit({ type: 'quarantine' });
+    expect(document.activeElement).toBe(document.body);
+    expect(handleFocus).not.toHaveBeenCalled();
+  });
+
+  it('a quarantine event while the prompt is open keeps the focus', async () => {
+    bootApp(lossyData());
+    const { emit } = recordSubscribers();
+    app.setupQuarantineUi();
+    await store.load();
+    const cont = document.getElementById('store-quarantine-continue');
+    cont.focus();
+    emit({ type: 'quarantine' });
+    expect(visible(overlay())).toBe(true);
+    expect(document.activeElement).toBe(cont);
+  });
+
+  it('a quarantine event with a changed record while the prompt is open still answers about the new record', async () => {
+    bootApp(lossyData());
+    const { real, emit } = recordSubscribers();
+    app.setupQuarantineUi();
+    await store.load();
+    const cont = document.getElementById('store-quarantine-continue');
+    cont.focus();
+    expect(body()).not.toContain('云端也有');
+
+    const r2 = { ...real.quarantine.get(), at: real.quarantine.get().at + 1, cloudBackupKeys: ['lithium_backup_9'] };
+    const resolve = vi.fn(async () => 'ok');
+    globalThis.LithiumStore = { ...globalThis.LithiumStore, quarantine: { ...real.quarantine, get: () => r2, resolve } };
+    emit({ type: 'quarantine' });
+
+    expect(document.activeElement).toBe(cont);
+    expect(body()).toContain('云端也有无法识别的数据');
+    cont.click();
+    await flush();
+    expect(resolve).toHaveBeenCalledWith('continue', { prompted: r2 });
+  });
+
+  it('「暂不同步」 hands focus back once', async () => {
+    bootApp(lossyData());
+    const probe = addProbe();
+    probe.focus();
+    app.setupQuarantineUi();
+    await store.load();
+    const probeFocus = vi.spyOn(probe, 'focus');
+    const handleFocus = vi.spyOn(handle(), 'focus');
+    document.getElementById('store-quarantine-not-now').click(); // hides it, then the re-sync hides it again
+    await flush();
+    expect(probeFocus.mock.calls.length + handleFocus.mock.calls.length).toBe(1);
+    expect(document.activeElement).toBe(probe);
   });
 });

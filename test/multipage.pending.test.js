@@ -218,13 +218,13 @@ describe('the sign-in page and a follower (A1-3 kept, A1-7)', () => {
   });
 });
 
-// A1-6 temporary UI: the badge in the collapsed sidebar's visible strip, on every page mirroring
+// The pending pill at the bottom right (left of the language toggle), on every page mirroring
 // the pending; it and the sidebar's Upload button open the dialog at once (no task, no request, no
 // lock), after the dequeue guard's checks. Clipping, stacking and colour are for the real browser
 // check of the stage 4 acceptance; here only visibility, the click and its not reaching the sidebar.
-describe('the pending badge and the direct open (A1-6)', () => {
-  const badge = (page) => page.document.getElementById('sync-alert-badge');
-  const badgeShown = (page) => !badge(page).classList.contains('hidden');
+describe('the pending pill and the direct open (A1-6)', () => {
+  const pill = (page) => page.document.getElementById('sync-pending-pill');
+  const pillShown = (page) => !pill(page).classList.contains('hidden');
   const sidebarOpen = (page) => page.document.getElementById('left-sidebar').classList.contains('is-open');
   const handleExpanded = (page) => page.document.getElementById('left-sidebar-handle').getAttribute('aria-expanded');
   function watchToasts(page) {
@@ -235,29 +235,34 @@ describe('the pending badge and the direct open (A1-6)', () => {
   it('shows on every page while the pending is stored, with the kind\'s label, and goes when it is resolved', async () => {
     const { world, pages, opener } = await sharedConflict(2);
     for (const page of pages) {
-      expect(badgeShown(page)).toBe(true);
-      expect(badge(page).getAttribute('aria-label')).toBe(page.run("t('sidebar.sync.alertBadgeAria')"));
+      expect(pillShown(page)).toBe(true);
+      expect(page.document.getElementById('sync-pending-pill-label').textContent).toBe(page.run("t('sidebar.sync.pill.conflict')"));
     }
     expect(await S.runSettled(world, opener, "fbResolveSyncConflict('cloud')")).toEqual({ ok: true });
     await world.clock.advance(200);
-    for (const page of pages) expect(badgeShown(page)).toBe(false);
+    for (const page of pages) expect(pillShown(page)).toBe(false);
   });
 
-  it('a click on another page opens the dialog without a task or request and leaves the sidebar collapsed', async () => {
+  // Spec §17 row 93 ③: the click neither expands nor collapses the sidebar. The pill is outside
+  // it, so an open sidebar is the case that matters: app.js collapses it on a click outside.
+  it('a click on another page opens the dialog without a task or request and leaves an open sidebar open', async () => {
     const { world, others: [b], pending } = await sharedConflict(2);
     expect(dialogOpen(b)).toBe(false);
     const req0 = world.cloud.requests.length;
+    b.document.getElementById('left-sidebar-handle').click();
+    expect(sidebarOpen(b)).toBe(true);
+    expect(handleExpanded(b)).toBe('true');
     let bubbled = 0;
-    b.document.getElementById('left-sidebar').addEventListener('click', () => { bubbled += 1; });
+    b.document.addEventListener('click', () => { bubbled += 1; });
 
-    badge(b).click();
+    pill(b).click();
 
     expect(dialogOpen(b)).toBe(true); // synchronously: nothing queued, no lock waited for
     expect(json(b, '_conflictInfo.id')).toBe(pending.id);
     expect(debugOf(b).syncBusy).toBe(false);
     expect(bubbled).toBe(0);
-    expect(sidebarOpen(b)).toBe(false);
-    expect(handleExpanded(b)).toBe('false');
+    expect(sidebarOpen(b)).toBe(true);
+    expect(handleExpanded(b)).toBe('true');
     await world.clock.advance(200);
     expect(cloudOps(world, req0)).toEqual([]);
   });
@@ -292,22 +297,22 @@ describe('the pending badge and the direct open (A1-6)', () => {
     expect(json(b, 'LithiumStore.status().quarantined')).toBe(true);
     b.run('globalThis.__asked = 0; showQuarantinePrompt = () => { __asked += 1; };');
 
-    badge(b).click();
+    pill(b).click();
 
     expect(b.run('__asked')).toBe(1);
     expect(dialogOpen(b)).toBe(false);
   });
 
-  // Stage 4 Task 2 (A2-7, Task 1 review ruling): the badge follows the sidebar hint, which the pause
+  // Stage 4 Task 2 (A2-7, Task 1 review ruling): the pill follows the sidebar hint, which the pause
   // notice replaces; a click that still reaches it (the pause began meanwhile) and the sidebar's
   // Upload button say so instead of opening.
-  it('while the cloud format is too new the badge hides, and a click says so instead', async () => {
+  it('while the cloud format is too new the pill hides, and a click says so instead', async () => {
     const { world, others: [b] } = await sharedConflict(2);
     watchToasts(b);
     b.run('_cloudFormatTooNew = true; _updateSyncUI();');
-    expect(badgeShown(b)).toBe(false);
+    expect(pillShown(b)).toBe(false);
 
-    badge(b).click();
+    pill(b).click();
     b.document.getElementById('sync-upload-btn').click();
     await world.clock.advance(200);
 
@@ -316,7 +321,20 @@ describe('the pending badge and the direct open (A1-6)', () => {
     expect(json(b, '__toasts')).toEqual([toast, toast]);
   });
 
-  it('an import pending labels the badge as such', async () => {
+  // The pill follows _shownPendingKind, which shows no pending while this page signs out (the
+  // sidebar shows "signing out" then); it comes back if the sign-out ends with the page signed in.
+  it('while this page signs out the pill hides, and shows again once it is over', async () => {
+    const { others: [b] } = await sharedConflict(2);
+    expect(pillShown(b)).toBe(true);
+
+    b.run('_signOutPending = true; _updateSyncUI();');
+    expect(pillShown(b)).toBe(false);
+
+    b.run('_signOutPending = null; _updateSyncUI();');
+    expect(pillShown(b)).toBe(true);
+  });
+
+  it('an import pending labels the pill as such', async () => {
     const accounts = { 'y@example.com': { password: 'pw', uid: 'uid-y' } };
     const world = S.newWorld({ accounts });
     world.storage.seed(seedStoreRecords(S.docFields([L1, L2]), { dirty: true, baseUid: 'uid-x' }));
@@ -324,16 +342,15 @@ describe('the pending badge and the direct open (A1-6)', () => {
     await S.signInThroughForm(world, a, 'y@example.com');
     await world.clock.advance(S.DEBOUNCE_MS * 4);
     expect(storedSync(world).pending).toMatchObject({ kind: 'import' });
-    expect(badgeShown(a)).toBe(true);
-    expect(badge(a).getAttribute('aria-label')).toBe(a.run("t('sidebar.sync.alertBadgeAriaImport')"));
+    expect(pillShown(a)).toBe(true);
+    expect(a.document.getElementById('sync-pending-pill-label').textContent).toBe(a.run("t('sidebar.sync.pill.import')"));
   });
 });
 
-// Stage 4 Task 2 (plan addendum A2, S3 / S4): a first sign-in's import ask and 「暂不同步」 across
-// pages.
+// Stage 4 Task 2 (plan addendum A2, S3 / S4): a first sign-in's import ask across pages.
 describe('the first sign-in import ask across pages (A2-4, A2-7, A2-8)', () => {
-  const badge = (page) => page.document.getElementById('sync-alert-badge');
-  const badgeShown = (page) => !badge(page).classList.contains('hidden');
+  const pill = (page) => page.document.getElementById('sync-pending-pill');
+  const pillShown = (page) => !pill(page).classList.contains('hidden');
   const statusText = (page) => page.document.getElementById('sync-status-text').textContent;
   const accounts = { 'y@example.com': { password: 'pw', uid: 'uid-y' } };
 
@@ -375,58 +392,8 @@ describe('the first sign-in import ask across pages (A2-4, A2-7, A2-8)', () => {
     expect(world.cloud.getDoc('uid-y')).toBeFalsy();
   });
 
-  it('「暂不同步」 marks the ask declined, keeps its id and closes the open ask on every page', async () => {
+  it('while an import ask is pending no page uploads; the pill and Upload ask again on any page', async () => {
     const { world, a, b } = await firstSignIn();
-    const ask = storedSync(world).pending;
-    expect(dialogOpen(a)).toBe(true);
-    badge(b).click(); // B shows the same ask
-    expect(dialogOpen(b)).toBe(true);
-    expect(b.document.getElementById('sync-conflict-decline').classList.contains('hidden')).toBe(false);
-
-    a.document.getElementById('sync-conflict-decline').click();
-    await advanceUntil(world, () => !a.run('_conflictResolving'));
-    await world.clock.advance(200);
-
-    expect(storedSync(world).pending).toEqual({ ...ask, info: { ...ask.info, declined: true } });
-    expect(storedSync(world).hold).toBeNull();
-    for (const page of [a, b]) {
-      expect(dialogOpen(page)).toBe(false);
-      expect(badgeShown(page)).toBe(true);
-      expect(badge(page).getAttribute('aria-label')).toBe(page.run("t('sidebar.sync.alertBadgeAriaDeclined')"));
-      expect(statusText(page)).toBe(page.run("t('sidebar.sync.status.declined')"));
-    }
-  });
-
-  // The decline keeps the id, so the flag the dialog rendered is checked with it: an import queued
-  // behind another page's decline imports nothing, and that dialog closes like every other page's.
-  it('an import clicked while another page\'s 「暂不同步」 holds the lock is refused and its dialog closes', async () => {
-    const { world, a, b } = await firstSignIn();
-    const ask = storedSync(world).pending;
-    badge(b).click();
-    expect(dialogOpen(b)).toBe(true);
-    const req0 = world.cloud.requests.length;
-
-    a.document.getElementById('sync-conflict-decline').click();
-    b.document.getElementById('sync-conflict-use-local').click();
-    expect(b.run('_conflictResolving')).toBe(true);
-    await advanceUntil(world, () => !a.run('_conflictResolving') && !b.run('_conflictResolving'));
-    await world.clock.advance(200);
-
-    expect(storedSync(world).pending).toEqual({ ...ask, info: { ...ask.info, declined: true } });
-    expect(storedSync(world).baseUid).toBeNull();
-    expect(cloudOps(world, req0)).toEqual([]);
-    expect(world.cloud.getDoc('uid-y')).toBeFalsy();
-    for (const page of [a, b]) {
-      expect(dialogOpen(page)).toBe(false);
-      expect(badgeShown(page)).toBe(true);
-    }
-    expect(b.document.getElementById('sync-conflict-error').classList.contains('hidden')).toBe(true);
-  });
-
-  it('while declined no page uploads; the badge and Upload ask again on any page', async () => {
-    const { world, a, b } = await firstSignIn();
-    expect(await S.runSettled(world, a, `fbResolveSyncConflict('not-now', { pendingId: ${JSON.stringify(storedSync(world).pending.id)} })`)).toEqual({ ok: true });
-    await world.clock.advance(200);
     const req0 = world.cloud.requests.length;
 
     await S.runSettled(world, b, editItem('l2', { name: 'FromB' }));
@@ -434,11 +401,12 @@ describe('the first sign-in import ask across pages (A2-4, A2-7, A2-8)', () => {
     await world.clock.advance(S.DEBOUNCE_MS * 4);
     await idle(world, [a, b]);
     expect(cloudOps(world, req0)).toEqual([]);
-    expect(storedSync(world).pending.info.declined).toBe(true);
 
-    badge(b).click();
+    pill(b).click();
     expect(dialogOpen(b)).toBe(true);
-    expect(b.document.getElementById('sync-conflict-decline').classList.contains('hidden')).toBe(false);
+    // A's dialog is still open from the sign-in: put it off first, so Upload's reopening is seen.
+    a.document.getElementById('sync-conflict-defer').click();
+    expect(dialogOpen(a)).toBe(false);
     a.document.getElementById('sync-upload-btn').click();
     await world.clock.advance(200);
     expect(dialogOpen(a)).toBe(true);
@@ -451,34 +419,32 @@ describe('the first sign-in import ask across pages (A2-4, A2-7, A2-8)', () => {
       await S.runSettled(world, b, 'fbSignOut()');
       await S.signInThroughForm(world, b, 'y@example.com');
     }],
-  ])('%s clears the declined ask on every page', async (_n, newSession, change) => {
+  ])('%s clears the import ask on every page', async (_n, newSession, change) => {
     const { world, a, b } = await firstSignIn();
-    expect(await S.runSettled(world, a, `fbResolveSyncConflict('not-now', { pendingId: ${JSON.stringify(storedSync(world).pending.id)} })`)).toEqual({ ok: true });
-    await world.clock.advance(200);
-    const declinedId = storedSync(world).pending.id;
+    const askId = storedSync(world).pending.id;
 
     await change(world, a, b);
     await world.clock.advance(S.DEBOUNCE_MS * 4);
     await idle(world, [a, b]);
 
-    // A new session asks afresh (a new id, not declined); a sign-out leaves nothing.
+    // A new session asks afresh (a new id); a sign-out leaves nothing.
     const pending = storedSync(world).pending;
     if (newSession) {
       expect(pending).toMatchObject({ kind: 'import', info: { isAccountSwitch: false } });
-      expect(pending.id).not.toBe(declinedId);
-      expect(pending.info).not.toHaveProperty('declined');
+      expect(pending.id).not.toBe(askId);
     } else {
       expect(pending).toBeNull();
     }
     for (const page of [a, b]) {
       const mirrored = json(page, 'fbGetSyncConflict()');
-      expect(mirrored ? mirrored.declined : undefined).toBeUndefined();
+      if (newSession) expect(mirrored?.id).toBe(pending.id);
+      else expect(mirrored).toBeNull();
     }
   });
 
   // The consent's pull runs on the page whose own consent lifted the quarantine, so the ask opens
   // where the user consented (as the sign-in page's); every other page only mirrors it and shows the
-  // badge.
+  // pill.
   it.each([
     ['the first page', 0],
     ['the second page', 1],
@@ -504,7 +470,7 @@ describe('the first sign-in import ask across pages (A2-4, A2-7, A2-8)', () => {
     expect(pending).toMatchObject({ kind: 'import', info: { isAccountSwitch: false, trigger: 'consent' } });
     expect([a, b].map(dialogOpen)).toEqual([consenting === 0, consenting === 1]);
     expect(pending.initiator).toBe(pageIdOf(page));
-    expect(badgeShown(other)).toBe(true);
+    expect(pillShown(other)).toBe(true);
     expect(world.cloud.requests.slice(r0).filter((r) => r.op === 'GET')).toHaveLength(1);
     expect(world.cloud.requests.slice(r0).filter((r) => r.op === 'PATCH')).toHaveLength(0);
   });
@@ -515,7 +481,7 @@ describe('the first sign-in import ask across pages (A2-4, A2-7, A2-8)', () => {
 // answer was lost.
 describe('the real sync lock across pages', () => {
   const FETCH_TIMEOUT_MS = 20000; // firebase.js FB_FETCH_TIMEOUT_MS
-  const badgeShown = (page) => !page.document.getElementById('sync-alert-badge').classList.contains('hidden');
+  const pillShown = (page) => !page.document.getElementById('sync-pending-pill').classList.contains('hidden');
   // `page` takes the sync lock as a sync task would and keeps it until __releaseSync().
   async function holdSyncLockOn(world, page) {
     page.run(`globalThis.__syncHeld = false;
@@ -591,7 +557,7 @@ describe('the real sync lock across pages', () => {
     for (const page of [a, b]) {
       expect(conflictOf(page)).toBeNull();
       expect(dialogOpen(page)).toBe(false);
-      expect(badgeShown(page)).toBe(false);
+      expect(pillShown(page)).toBe(false);
     }
   });
 });
@@ -600,9 +566,9 @@ describe('the real sync lock across pages', () => {
 // the debounce is still uploaded), and the page that wins the sync lock is often not the one that
 // edited. A pending recorded by an automatic upload's rejected PATCH goes to the page that wrote
 // the local record (lithium_data.writer): that page opens the dialog when it follows the stored
-// pending, the winner shows only the badge. Pull and manual tasks keep their own page.
+// pending, the winner shows only the pill. Pull and manual tasks keep their own page.
 describe('the dialog opens on the editing page whichever page uploads', () => {
-  const badgeShown = (page) => !page.document.getElementById('sync-alert-badge').classList.contains('hidden');
+  const pillShown = (page) => !page.document.getElementById('sync-pending-pill').classList.contains('hidden');
   // Counts the conflict hook's calls (each one is a dialog opened, or re-rendered, on its own).
   const countOpens = (page) => page.run(`globalThis.__opens = [];
     (() => { const open = onSyncConflict; onSyncConflict = (info) => { __opens.push(info.id); return open(info); }; })();`);
@@ -630,7 +596,7 @@ describe('the dialog opens on the editing page whichever page uploads', () => {
     return { world, pages, a, b, pending };
   }
 
-  it('B wins the upload race: the dialog opens on A, the editing page; B shows only the badge', async () => {
+  it('B wins the upload race: the dialog opens on A, the editing page; B shows only the pill', async () => {
     const { a, b, pending } = await editOnAUploadOnB(2);
 
     expect(pending.initiator).toBe(pageIdOf(a));
@@ -638,7 +604,7 @@ describe('the dialog opens on the editing page whichever page uploads', () => {
     expect(opens(a)).toEqual([pending.id]);
     expect(dialogOpen(b)).toBe(false);
     expect(opens(b)).toEqual([]);
-    expect(badgeShown(b)).toBe(true);
+    expect(pillShown(b)).toBe(true);
   });
 
   it('A hidden when the pending is recorded: A opens it once shown, B never', async () => {
@@ -723,11 +689,11 @@ describe('the dialog opens on the editing page whichever page uploads', () => {
     expect(opens(a)).toEqual([pending.id]);
     expect(dialogOpen(a)).toBe(true);
     expect(opens(b)).toEqual([]);
-    expect(badgeShown(b)).toBe(true);
+    expect(pillShown(b)).toBe(true);
   });
 
   // A's own state only (the stand-ins are set on A alone, so B's upload still runs): the same
-  // gates as a task's own notice and the badge.
+  // gates as a task's own notice and the pill.
   it.each([
     ['A is paused by a newer cloud format (the sidebar shows no pending)', '_cloudFormatTooNew = true;'],
     ['A reads its store as quarantined (the quarantine is asked first)', '_storeQuarantined = () => true;'],
@@ -741,7 +707,7 @@ describe('the dialog opens on the editing page whichever page uploads', () => {
     expect(opens(b)).toEqual([]);
   });
 
-  it('the editing page closed before the upload: the uploading page takes the pending and opens it, the others show the badge', async () => {
+  it('the editing page closed before the upload: the uploading page takes the pending and opens it, the others show the pill', async () => {
     const { a, pages: [, b, c], pending } = await editOnAUploadOnB(3, { closeA: true });
 
     // The broker has no port of A any more: the writer is not live, so B is the initiator.
@@ -751,7 +717,7 @@ describe('the dialog opens on the editing page whichever page uploads', () => {
     expect(dialogOpen(b)).toBe(true);
     expect(opens(c)).toEqual([]);
     expect(dialogOpen(c)).toBe(false);
-    expect(badgeShown(c)).toBe(true);
+    expect(pillShown(c)).toBe(true);
   });
 
   // The writer is alive but its port is gone, so the broker cannot vouch for it: the uploading page

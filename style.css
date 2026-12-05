@@ -382,35 +382,6 @@ body {
     -12px 0 0 var(--color-handle);
 }
 
-/* Temporary pending badge, until its final design: inside the 18px
-   strip the collapsed sidebar leaves visible (anything outside is clipped),
-   above the handle and clear of its grip lines; a solid dot. */
-.sync-alert-badge {
-  position: absolute;
-  top: var(--space-4);
-  right: 0;
-  width: var(--size-sidebar-peek);
-  height: 28px;
-  padding: 0;
-  border: none;
-  background: transparent;
-  cursor: pointer;
-  z-index: 2;
-}
-
-.sync-alert-badge::before {
-  content: "";
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  width: 10px;
-  height: 10px;
-  transform: translate(-50%, -50%);
-  border: var(--border-width-thin) solid var(--color-warning-border);
-  border-radius: var(--radius-full);
-  background: var(--color-text-warning);
-}
-
 .left-sidebar-content {
   height: 100%;
   /* Figma v1.1: 24px top/bottom · 20px left · 34px right (extra room for the
@@ -1644,8 +1615,8 @@ body {
 .sync-conflict-actions { gap: var(--space-2); }
 .sync-conflict-actions button { flex: 1; }
 /* Footer row under the buttons. Same account: "Decide later" alone, centred;
-   the first sign-in's import ask: "Not now" and "Decide later" centred
-   together. Account switch: "Decide later" on the left, "Wrong account? Sign
+   the first sign-in's import ask: "Decide later" alone, as the import button
+   fills the row above. Account switch: "Decide later" on the left, "Wrong account? Sign
    out" on the right (Penpot 04 Dialogs). The links are underlined, disabled
    or not. */
 .sync-conflict-footer {
@@ -1779,7 +1750,8 @@ body {
 .engine-form-save:focus-visible,
 .sidebar-action-btn:focus-visible,
 .sidebar-range:focus-visible,
-.lang-toggle:focus-visible {
+.lang-toggle:focus-visible,
+.sync-pending-pill:focus-visible {
   outline: var(--border-width-thick) solid var(--color-focus-ring);
   outline-offset: 2px;
 }
@@ -1794,8 +1766,7 @@ body {
 .ctx-size-btn:focus-visible,
 .type-btn:focus-visible,
 .auth-tab:focus-visible,
-.left-sidebar-handle:focus-visible,
-.sync-alert-badge:focus-visible {
+.left-sidebar-handle:focus-visible {
   outline: var(--border-width-thick) solid var(--color-focus-ring);
   outline-offset: -2px;
 }
@@ -2551,12 +2522,24 @@ body {
   animation: overlay-close var(--motion-duration-slow) var(--motion-ease-exit) both;
 }
 
-/* Language toggle (bottom-right pill) — placeholder styling, will be refined
-   during the v1.1 UI pass. */
-.lang-toggle {
+/* Bottom-right corner: the pending pill, then the language toggle, in one
+   holder so the pill never overlaps the toggle whatever its label's width. */
+.corner-pills {
   position: fixed;
   right: 20px;
   bottom: 20px;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: calc(100vw - 40px);
+  z-index: var(--z-floating);
+}
+
+/* Penpot `control / lang-toggle`. `.sync-pending-pill` is its own component in
+   Penpot (`control / sync-pending-pill`) whose look is taken from the language
+   toggle, so the two share these declarations. */
+.lang-toggle,
+.sync-pending-pill {
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
@@ -2571,20 +2554,41 @@ body {
   user-select: none;
   backdrop-filter: blur(var(--blur-glass));
   -webkit-backdrop-filter: blur(var(--blur-glass));
-  z-index: var(--z-floating);
   transition: background var(--motion-duration-base) var(--motion-ease-standard), color var(--motion-duration-base) var(--motion-ease-standard), border-color var(--motion-duration-base) var(--motion-ease-standard);
 }
 
-.lang-toggle:not(:disabled):hover {
+/* The toggle keeps its width; a long pill label gives way (and truncates). */
+.lang-toggle {
+  flex-shrink: 0;
+}
+
+.sync-pending-pill {
+  min-width: 0;
+}
+
+.lang-toggle:not(:disabled):hover,
+.sync-pending-pill:not(:disabled):hover {
   background: var(--color-surface-glass-hover);
   border-color: var(--color-border-strong);
   color: var(--color-text-primary);
 }
 
-.lang-toggle-icon {
-  width: 14px;
-  height: 14px;
+.lang-toggle-icon,
+.sync-pending-pill-icon {
+  width: var(--size-icon-sm);
+  height: var(--size-icon-sm);
   flex-shrink: 0;
+}
+
+/* Only the pill's cloud-off icon is amber; its text, border and surface are the toggle's. */
+.sync-pending-pill-icon {
+  color: var(--color-icon-warning);
+}
+
+.sync-pending-pill-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .lang-toggle-label {

@@ -16,7 +16,6 @@
   <div class="blob blob-purple" aria-hidden="true"></div>
   <aside id="left-sidebar" class="left-sidebar" data-i18n-aria-label="sidebar.ariaLabel" aria-label="布局侧栏">
     <button type="button" id="left-sidebar-handle" class="left-sidebar-handle" data-i18n-aria-label="sidebar.toggleAria" aria-label="切换左侧侧栏" aria-expanded="false"></button>
-    <button type="button" id="sync-alert-badge" class="sync-alert-badge hidden" data-i18n-aria-label="sidebar.sync.alertBadgeAria" aria-label="同步冲突未解决，打开选择窗口"></button>
     <div class="left-sidebar-content">
       <div class="sidebar-stack">
         <section class="sidebar-section sidebar-panel" aria-labelledby="grid-columns-title">
@@ -114,7 +113,7 @@
             <h2 id="sync-section-title" class="sidebar-title" data-i18n="sidebar.title.sync">云同步</h2>
             <span id="sync-status-text" class="sidebar-value sidebar-sync-status"></span>
           </div>
-          <p id="sync-conflict-hint" class="sidebar-sync-hint hidden" data-i18n="sidebar.sync.conflictHint">本地与云端不一致，自动同步已暂停。点「上传」重新打开选择窗口。</p>
+          <p id="sync-conflict-hint" class="sidebar-sync-hint hidden" data-i18n="sidebar.sync.conflictHint">本地与云端不一致，自动同步已暂停。点右下角的提示或「上传」重新打开选择窗口。</p>
           <p id="store-read-failed-hint" class="sidebar-sync-hint hidden" data-i18n="store.notice.readFailed">本地数据读取失败，页面为只读且不同步；请刷新页面后重试。</p>
           <p id="store-quarantine-hint" class="sidebar-sync-hint hidden" data-i18n="store.quarantine.sidebarHint">有无法识别的数据，云同步已暂停。</p>
           <div id="sync-login-section" class="sidebar-wallpaper-actions">
@@ -280,7 +279,6 @@
         <button type="button" id="sync-conflict-use-cloud" class="btn-secondary" data-i18n="dialog.syncConflict.useCloud">使用云端</button>
       </div>
       <div class="sync-conflict-footer">
-        <button type="button" id="sync-conflict-decline" class="forgot-password-btn hidden" data-i18n="dialog.syncConflict.importAsk.notNow">暂不同步</button>
         <button type="button" id="sync-conflict-defer" class="forgot-password-btn sync-conflict-defer" data-i18n="dialog.syncConflict.defer">稍后处理</button>
         <div id="sync-conflict-signout-row" class="sync-conflict-signout hidden">
           <span data-i18n="dialog.syncConflict.wrongAccount">登错账号？</span>
@@ -290,13 +288,13 @@
     </div>
   </div>
 
-  <div id="store-quarantine-overlay" class="overlay overlay-mid hidden" role="alertdialog" aria-modal="true" aria-labelledby="store-quarantine-title">
+  <div id="store-quarantine-overlay" class="overlay overlay-mid hidden" role="alertdialog" aria-modal="true" aria-labelledby="store-quarantine-title" aria-describedby="store-quarantine-body">
     <div class="dialog-card">
       <h2 id="store-quarantine-title" class="dialog-title" data-i18n="store.quarantine.title">有数据无法识别</h2>
       <p id="store-quarantine-body" class="dialog-text"></p>
       <div class="dialog-actions">
         <button type="button" id="store-quarantine-not-now" class="btn-secondary" data-i18n="store.quarantine.notNow">暂不同步</button>
-        <button type="button" id="store-quarantine-continue" class="btn-secondary" data-i18n="store.quarantine.continue">继续同步</button>
+        <button type="button" id="store-quarantine-continue" class="btn-primary" data-i18n="store.quarantine.continue">继续同步</button>
       </div>
     </div>
   </div>
@@ -430,14 +428,35 @@
     </div>
   </div>
 
-  <button type="button" id="lang-toggle" class="lang-toggle" data-i18n-aria-label="lang.switchTo" aria-label="切换到 English">
-    <svg class="lang-toggle-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-      <circle cx="12" cy="12" r="10"/>
-      <line x1="2" y1="12" x2="22" y2="12"/>
-      <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
-    </svg>
-    <span class="lang-toggle-label" data-i18n="lang.current">中文</span>
-  </button>
+  <div id="store-dialog-overlay" class="overlay overlay-mid hidden" role="alertdialog" aria-modal="true" aria-labelledby="store-dialog-title" aria-describedby="store-dialog-body">
+    <div class="dialog-card">
+      <h2 id="store-dialog-title" class="dialog-title"></h2>
+      <p id="store-dialog-body" class="dialog-text"></p>
+      <div id="store-dialog-actions" class="dialog-actions">
+        <button type="button" id="store-dialog-secondary" class="btn-secondary"></button>
+        <button type="button" id="store-dialog-primary" class="btn-primary hidden"></button>
+      </div>
+    </div>
+  </div>
+
+  <div id="corner-pills" class="corner-pills">
+    <button type="button" id="sync-pending-pill" class="sync-pending-pill hidden" aria-haspopup="dialog">
+      <svg class="sync-pending-pill-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M5.782 5.782A7 7 0 0 0 9 19h8.5a4.5 4.5 0 0 0 1.307-.193"/>
+        <path d="M21.532 16.5A4.5 4.5 0 0 0 17.5 10h-1.79A7.008 7.008 0 0 0 10 5.07"/>
+        <path d="M2 2l20 20"/>
+      </svg>
+      <span id="sync-pending-pill-label" class="sync-pending-pill-label" data-i18n="sidebar.sync.pill.conflict">同步冲突待处理</span>
+    </button>
+    <button type="button" id="lang-toggle" class="lang-toggle" data-i18n-aria-label="lang.switchTo" aria-label="切换到 English">
+      <svg class="lang-toggle-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="10"/>
+        <line x1="2" y1="12" x2="22" y2="12"/>
+        <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
+      </svg>
+      <span class="lang-toggle-label" data-i18n="lang.current">中文</span>
+    </button>
+  </div>
 
   <div id="context-menu" class="context-menu hidden" role="menu"></div>
   <input type="file" id="wallpaper-input" accept="image/*" hidden aria-hidden="true">

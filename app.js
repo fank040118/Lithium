@@ -185,54 +185,97 @@ function reportCommitResult(result, { onRetry = null, onPreconditionFailed = nul
   showToast(t('store.toast.writeFailed'), 'error');
 }
 
-// ---- Store dialog (stage-2 temporary UI, overview P9) ----
-// One alert dialog for the store's questions (write outcome unknown, clocks
-// changed elsewhere), built on the stage-1 quarantine prompt's overlay and
-// dialog classes; stage 4 replaces it with the designed dialogs. A new
-// question replaces the one on display. `key` identifies what it is about.
-let _storeDialog = null; // { key } while shown
+// ---- Focus rule F (stage 4 Task 3; firebase.js has the same pair) ----
+// The store dialog and the quarantine prompt return focus on close like the
+// sync-conflict dialog (firebase.js `_isFocusReturnTarget` /
+// `_restoreFocusAfterDialog`). Two copies with different names on purpose:
+// both files are classic scripts sharing the global scope, and each test loader
+// loads only one of them (todos/firebase-js-split.md, shared UI helpers).
 
-function storeDialogElements() {
-  let overlay = document.getElementById('store-dialog-overlay');
-  if (!overlay) {
-    overlay = document.createElement('div');
-    overlay.id = 'store-dialog-overlay';
-    overlay.className = 'overlay overlay-mid hidden';
-    overlay.setAttribute('role', 'alertdialog');
-    overlay.setAttribute('aria-modal', 'true');
-    overlay.setAttribute('aria-labelledby', 'store-dialog-title');
-    overlay.innerHTML = '<div class="dialog-card"><h2 id="store-dialog-title" class="dialog-title"></h2>'
-      + '<p id="store-dialog-body" class="dialog-text"></p><div id="store-dialog-actions" class="dialog-actions"></div></div>';
-    document.body.appendChild(overlay);
-  }
-  return {
-    overlay,
-    title: overlay.querySelector('#store-dialog-title'),
-    body: overlay.querySelector('#store-dialog-body'),
-    actions: overlay.querySelector('#store-dialog-actions'),
-  };
+// An element focus can go back to: still in the document, enabled and not
+// inside a hidden subtree. Never the body.
+function isFocusReturnTarget(el) {
+  if (!el || el === document.body || el === document.documentElement) return false;
+  if (!el.isConnected || el.disabled) return false;
+  return !el.closest('.hidden, [hidden]');
 }
 
-// actions: [{ id, labelKey, onClick }] in display order; every action closes the dialog first.
-function showStoreDialog({ key = null, titleKey, bodyKey, bodyParams, actions }) {
-  const el = storeDialogElements();
-  el.title.textContent = t(titleKey);
-  el.body.textContent = t(bodyKey, bodyParams);
-  el.actions.replaceChildren(...actions.map((action) => {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'btn-secondary';
-    btn.dataset.action = action.id;
-    btn.textContent = t(action.labelKey);
+// After a dialog has hidden: only when the focus was inside it (`wasInside`,
+// taken before hiding) or is lost, it goes back to `returnTo`; when that is not
+// a return target or focus() did not take, to the sidebar handle, which stays
+// focusable while the sidebar is collapsed. A focus the user put on another
+// element is left alone.
+function restoreFocusAfterDialog(returnTo, wasInside) {
+  const active = document.activeElement;
+  const focusLost = !active || active === document.body || active === document.documentElement;
+  if (!wasInside && !focusLost) return;
+  if (isFocusReturnTarget(returnTo)) returnTo.focus();
+  if (returnTo && document.activeElement === returnTo) return;
+  document.getElementById('left-sidebar-handle')?.focus();
+}
+
+// ---- Store dialog (Penpot 04 Dialogs, row · store: `dialog / delete` without icon) ----
+// One alert dialog for the store's questions (write outcome unknown, clocks
+// changed elsewhere): the static #store-dialog-overlay with a secondary button
+// (always) and a primary one (optional). A new question replaces the one on
+// display. `key` identifies what it is about.
+let _storeDialog = null; // { key, spec } while shown
+let _storeDialogReturnTo = null; // focus before the dialog opened (focus rule F)
+
+// Bound once (I3): a click runs the action of the question shown at that moment,
+// so a question replacing another never leaves two handlers on a button.
+function bindStoreDialogButtons() {
+  for (const role of ['secondary', 'primary']) {
+    const btn = document.getElementById(`store-dialog-${role}`);
+    if (!btn || btn.dataset.bound === 'true') continue;
+    btn.dataset.bound = 'true';
     btn.addEventListener('click', () => {
+      const action = _storeDialog && _storeDialog.spec[role];
+      if (!action) return;
+      const onClick = action.onClick;
       hideStoreDialog();
-      if (typeof action.onClick === 'function') action.onClick();
+      if (typeof onClick === 'function') onClick();
     });
-    return btn;
-  }));
-  el.overlay.classList.remove('hidden');
-  _storeDialog = { key, spec: { key, titleKey, bodyKey, bodyParams, actions } };
+  }
+}
+
+// secondary: { id, labelKey, onClick? } (always shown, focused on open);
+// primary: { id, labelKey, onClick } or null. Every action closes the dialog first.
+function showStoreDialog(spec) {
+  const overlay = document.getElementById('store-dialog-overlay');
+  if (!overlay) return null;
+  const { key = null, titleKey, bodyKey, bodyParams, secondary, primary = null } = spec;
+  bindStoreDialogButtons();
+  document.getElementById('store-dialog-title').textContent = t(titleKey);
+  document.getElementById('store-dialog-body').textContent = t(bodyKey, bodyParams);
+  const secondaryBtn = document.getElementById('store-dialog-secondary');
+  secondaryBtn.dataset.action = secondary.id;
+  secondaryBtn.textContent = t(secondary.labelKey);
+  const primaryBtn = document.getElementById('store-dialog-primary');
+  if (primary) {
+    primaryBtn.dataset.action = primary.id;
+    primaryBtn.textContent = t(primary.labelKey);
+    primaryBtn.classList.remove('hidden');
+  } else {
+    // No stale action left for a `[data-action]` lookup to find on the hidden button.
+    delete primaryBtn.dataset.action;
+    primaryBtn.textContent = '';
+    primaryBtn.classList.add('hidden');
+  }
+  _storeDialog = { key, spec: { key, titleKey, bodyKey, bodyParams, secondary, primary } };
+  // Only the hidden -> visible change takes the focus; a question replacing
+  // another (or a re-render) leaves it where it is.
+  if (overlay.classList.contains('hidden')) {
+    _storeDialogReturnTo = document.activeElement;
+    overlay.classList.remove('hidden');
+    secondaryBtn.focus();
+  }
   return _storeDialog;
+}
+
+// Escape: the same as the secondary button.
+function dismissStoreDialog() {
+  document.getElementById('store-dialog-secondary')?.click();
 }
 
 // Language change: the open question is rendered again in the new language.
@@ -241,8 +284,14 @@ function rerenderStoreDialog() {
 }
 
 function hideStoreDialog() {
-  document.getElementById('store-dialog-overlay')?.classList.add('hidden');
+  const overlay = document.getElementById('store-dialog-overlay');
+  if (!overlay || overlay.classList.contains('hidden')) return;
+  const wasInside = overlay.contains(document.activeElement);
+  const returnTo = _storeDialogReturnTo;
+  overlay.classList.add('hidden');
   _storeDialog = null;
+  _storeDialogReturnTo = null;
+  restoreFocusAfterDialog(returnTo, wasInside);
 }
 
 // ---- Write outcome unknown and data forks (spec §4.4 commit verdict, D29; R5-n4) ----
@@ -259,19 +308,19 @@ function showWriteUnknownDialog(result, onRetry) {
     if (_writeUnknownCids.has(cid) || _forkNoticeCids.has(cid)) return;
     _writeUnknownCids.add(cid);
   }
-  const actions = [{ id: 'ignore', labelKey: 'store.dialog.writeUnknown.ignore' }];
-  if (typeof onRetry === 'function') {
-    actions.push({
+  const primary = typeof onRetry === 'function'
+    ? {
       id: 'resave',
       labelKey: 'store.dialog.writeUnknown.resave',
       onClick: () => { Promise.resolve(onRetry()).catch((err) => console.warn('[Lithium] Save again failed:', err)); },
-    });
-  }
+    }
+    : null;
   showStoreDialog({
     key: cid === null ? null : writeUnknownKey(cid),
     titleKey: 'store.dialog.writeUnknown.title',
     bodyKey: result.forked ? 'store.dialog.writeUnknown.forkedBody' : 'store.dialog.writeUnknown.body',
-    actions,
+    secondary: { id: 'ignore', labelKey: 'store.dialog.writeUnknown.ignore' },
+    primary,
   });
 }
 
@@ -1741,14 +1790,14 @@ function getCurrentType() {
   return active ? active.dataset.type : 'link';
 }
 
-// ---- Store quarantine prompt (stage-1 temporary UI, overview P9, spec §6.7) ----
-// Driven by LithiumStore's `quarantine` events. Reuses the existing overlay /
-// dialog / button classes only; stage 4 replaces it with the designed dialog.
+// ---- Store quarantine prompt (overview P9, spec §6.7; Penpot 04 Dialogs `Quarantine`) ----
+// Driven by LithiumStore's `quarantine` events. 「暂不同步」 secondary, 「继续同步」 primary.
 let quarantinePromptDismissedAt = null; // `at` of the record the user chose "not now" for
 // The record the prompt shows (spec §17 row 31): a choice is made about THIS record, so resolve()
 // gets it as `prompted` and answers 'record-changed' if the stored one moved on since.
 let quarantinePromptRecord = null;
 let quarantineUiBound = false;
+let quarantinePromptReturnTo = null; // focus before the prompt opened (focus rule F)
 
 function getQuarantineStore() {
   const store = globalThis.LithiumStore;
@@ -1767,13 +1816,26 @@ function renderQuarantinePromptText(q) {
 function showQuarantinePrompt(q) {
   const overlay = $('#store-quarantine-overlay');
   if (!overlay) return;
+  // Every quarantine event shows it again: the record and the text always follow
+  // `q` (a choice is about the record shown), the focus only on hidden -> visible.
   quarantinePromptRecord = q;
   renderQuarantinePromptText(q);
+  if (!overlay.classList.contains('hidden')) return;
+  quarantinePromptReturnTo = document.activeElement;
   overlay.classList.remove('hidden');
+  $('#store-quarantine-not-now')?.focus();
 }
 
+// Hidden already (start-up, every quarantine event without a question, the
+// second hide of 'not-now'): nothing to do, the focus included.
 function hideQuarantinePrompt() {
-  $('#store-quarantine-overlay')?.classList.add('hidden');
+  const overlay = $('#store-quarantine-overlay');
+  if (!overlay || overlay.classList.contains('hidden')) return;
+  const wasInside = overlay.contains(document.activeElement);
+  const returnTo = quarantinePromptReturnTo;
+  overlay.classList.add('hidden');
+  quarantinePromptReturnTo = null;
+  restoreFocusAfterDialog(returnTo, wasInside);
 }
 
 // Re-derives the prompt and the sidebar hint from the store's quarantine state.
@@ -2244,18 +2306,16 @@ function askClocksOverwrite(next) {
     key: 'clocks-changed',
     titleKey: 'store.dialog.clocksChanged.title',
     bodyKey: 'store.dialog.clocksChanged.body',
-    actions: [
-      { id: 'discard', labelKey: 'store.dialog.clocksChanged.discard' },
-      {
-        id: 'overwrite',
-        labelKey: 'store.dialog.clocksChanged.overwrite',
-        onClick: () => {
-          // A page that became read-only meanwhile still submits: runCommit reports why it cannot.
-          const current = LithiumStore.snapshot().fields;
-          commitClocks(current ? current.clocks : [], next);
-        },
+    secondary: { id: 'discard', labelKey: 'store.dialog.clocksChanged.discard' },
+    primary: {
+      id: 'overwrite',
+      labelKey: 'store.dialog.clocksChanged.overwrite',
+      onClick: () => {
+        // A page that became read-only meanwhile still submits: runCommit reports why it cannot.
+        const current = LithiumStore.snapshot().fields;
+        commitClocks(current ? current.clocks : [], next);
       },
-    ],
+    },
   });
 }
 
@@ -2723,6 +2783,8 @@ function setupEventListeners() {
     };
 
     if (isOpen('delete-account-overlay')) return;            // firebase.js handles this one
+    // The last overlay-mid in the page, so on top within its layer: Escape is its secondary button.
+    if (isOpen('store-dialog-overlay')) { dismissStoreDialog(); return; }
     if (isOpen('store-quarantine-overlay')) { handleQuarantineChoice('not-now'); return; }
     if (isOpen('delete-overlay')) { hideDeleteConfirm(); return; }
     if (isOpen('login-consent-overlay')) { _hideLoginConsentOverlayIfPresent(); return; }
@@ -2758,8 +2820,8 @@ function setupEventListeners() {
   window.addEventListener('resize', updateGridItemSizes);
 }
 
-// Persistent read-failed notice at the sync hint's position (stage-1 temporary
-// UI, overview P9). Not a toast: a toast fades while the page stays empty and
+// Persistent read-failed notice at the sync hint's position (the status hint
+// row of `layout / sidebar`). Not a toast: a toast fades while the page stays empty and
 // read-only (review m11).
 // Only for a failed read of the data (read-failed) or a page that could not
 // adopt it (page-failed); a pending initialization, lock-unavailable and

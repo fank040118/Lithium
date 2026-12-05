@@ -12,8 +12,8 @@ import { canonLink } from './helpers/canonicalItems.js';
 // not pristine" asks instead of importing whenever the stored baseline account is not this one
 // (a first sign-in, baseUid null, as well as an account switch): an import pending (kind 'import')
 // in the one stored slot. Nothing is asked or adopted under a quarantine; the consent pulls at once
-// and asks. "暂不同步" ('not-now', first sign-in only) marks that pending declined. One page against
-// the globals store double; the cross-page cases are in test/multipage.pending.test.js.
+// and asks. One page against the globals store double; the cross-page cases are in
+// test/multipage.pending.test.js.
 
 const CLOUD_TS = '2024-06-02T00:00:00.000000000Z';
 const PATCH_TS = '2024-06-03T00:00:00.000000000Z';
@@ -481,144 +481,56 @@ describe('§7.1: an empty cloud asks when the baseline account is not this one (
   });
 });
 
-// A first sign-in's import pending, answered "暂不同步".
-async function declined(fb, options = {}) {
+// A first sign-in's import pending the user put off ("Decide later" closes the dialog and leaves
+// the pending in storage; the dialog is the mocked conflict hook here, so only its calls are seen).
+async function askPending(fb, options = {}) {
   const env = await signedIn(fb, options);
   await firstPull(fb);
   const ask = storedSync(env.storage).pending;
   expect(ask).toMatchObject({ kind: 'import', info: { isAccountSwitch: false } });
-  expect(await fb.fbResolveSyncConflict('not-now', { pendingId: ask.id })).toEqual({ ok: true });
   env.conflictHook.mockClear();
   return { ...env, ask };
 }
 
-describe('「暂不同步」 marks the first sign-in\'s import pending declined (A2-4, S4)', () => {
-  it('keeps the pending\'s id and initiator and writes nothing else', async () => {
+describe('an import ask answers only import (choose-local) now: "not now" is gone (Stage 4 Task 3)', () => {
+  it('not-now is no longer a choice', async () => {
     vi.useFakeTimers();
     const fb = loadFirebaseModule();
-    const { storage, ask, net } = await declined(fb);
-
-    expect(storedSync(storage).pending).toEqual({ ...ask, info: { ...ask.info, declined: true } });
-    expect(storedSync(storage)).toMatchObject({ baseUid: null, hold: null });
-    expect(fb.fbGetSyncConflict()).toMatchObject({ id: ask.id, kind: 'import', declined: true });
-    expect(net.patches).toEqual([]);
-  });
-
-  it('is refused for the account switch\'s ask', async () => {
-    vi.useFakeTimers();
-    const fb = loadFirebaseModule();
-    const { storage } = await signedIn(fb, { baseUid: PREV_UID });
-    await firstPull(fb);
+    const { storage, net, ask } = await askPending(fb);
     const before = storedSync(storage);
 
-    expect(await fb.fbResolveSyncConflict('not-now')).toEqual({ ok: false, code: 'invalid-choice' });
+    expect(await fb.fbResolveSyncConflict('not-now', { pendingId: ask.id })).toEqual({ ok: false, code: 'invalid-choice' });
+
     expect(storedSync(storage)).toEqual(before);
-  });
-
-  it('is refused for a conflict', async () => {
-    vi.useFakeTimers();
-    const fb = loadFirebaseModule();
-    const { storage } = await signedIn(fb, { doc: cloudDoc(fb, [canonLink('cloud')]) });
-    await manualPull(fb);
-
-    expect(await fb.fbResolveSyncConflict('not-now')).toEqual({ ok: false, code: 'invalid-choice' });
-    expect(storedSync(storage).pending.info).not.toHaveProperty('declined');
-  });
-
-  it('re-checks the rendered id under the sync lock: another pending since is conflict, none is no-conflict', async () => {
-    vi.useFakeTimers();
-    const fb = loadFirebaseModule();
-    const { storage } = await signedIn(fb);
-    await firstPull(fb);
-    const ask = storedSync(storage).pending;
-
-    expect(await fb.fbResolveSyncConflict('not-now', { pendingId: 'older-id' })).toEqual({ ok: false, code: 'cloud-changed' });
-    expect(storedSync(storage).pending).toEqual(ask);
-    patchStoredSync(storage, { pending: null });
-    expect(await fb.fbResolveSyncConflict('not-now', { pendingId: ask.id })).toEqual({ ok: false, code: 'no-conflict' });
-    expect(storedSync(storage).pending).toBeNull();
-  });
-
-  // A choice queued on another page before this decline landed: the id is kept by the decline, so
-  // the flag the dialog rendered is checked with it under the sync lock.
-  it.each([
-    ['the rendered flag', { pendingDeclined: false }],
-    ['the mirror\'s flag at click time', {}],
-  ])('an import captured before another page\'s decline is refused (%s)', async (_n, options) => {
-    vi.useFakeTimers();
-    const fb = loadFirebaseModule();
-    const { storage, net } = await signedIn(fb);
-    await firstPull(fb);
-    const ask = storedSync(storage).pending;
-    // The other page's decline is stored; this page has not followed it yet.
-    patchStoredSync(storage, { pending: { ...ask, info: { ...ask.info, declined: true } } });
-
-    expect(await fb.fbResolveSyncConflict('local', { pendingId: ask.id, ...options }))
-      .toEqual({ ok: false, code: 'cloud-changed' });
-
+    expect(fb.fbGetSyncConflict()).toMatchObject({ id: ask.id, kind: 'import' });
     expect(net.patches).toEqual([]);
-    expect(storedSync(storage)).toMatchObject({ baseUid: null, pending: { id: ask.id, info: { declined: true } } });
-    expect(fb.fbGetSyncConflict()).toMatchObject({ id: ask.id, declined: true });
   });
 
-  it('an open ask whose import is in flight stays open through another page\'s decline, then closes without a word', async () => {
+  it('an ask stored declined by an older build opens as a plain ask and imports', async () => {
     vi.useFakeTimers();
-    const { showToast } = installUiMocks();
     const fb = loadFirebaseModule();
-    const { storage, net, store } = await signedIn(fb);
-    const { mountAuthDom } = await import('./helpers/authDomFixture.js');
-    mountAuthDom();
-    fb._subscribeStore();
-    await firstPull(fb);
-    const ask = storedSync(storage).pending;
-    fb._openSyncConflictDialog(fb.fbGetSyncConflict());
-    const hidden = (id) => document.getElementById(id).classList.contains('hidden');
-    // Another page holds the sync lock while it declines.
-    const withSyncLock = store.withSyncLock.bind(store);
-    let release;
-    const held = new Promise((resolve) => { release = resolve; });
-    store.withSyncLock = async (body, options) => {
-      await held;
-      store.withSyncLock = withSyncLock;
-      return withSyncLock(body, options);
-    };
-
-    const choice = fb._handleConflictChoice('local');
+    const { storage, store, net, ask } = await askPending(fb);
+    // What the previous build wrote after "暂不同步": the same pending with the flag set.
     patchStoredSync(storage, { pending: { ...ask, info: { ...ask.info, declined: true } } });
     store.emit({ type: 'sync', source: 'other' });
     await vi.advanceTimersByTimeAsync(0);
-    expect(fb.fbGetSyncConflict()).toMatchObject({ id: ask.id, declined: true });
-    expect(hidden('sync-conflict-overlay')).toBe(false);
 
-    release();
-    await choice;
+    expect(fb.fbGetSyncConflict()).toMatchObject({ id: ask.id, kind: 'import' });
+    expect(fb.fbGetSyncConflict()).not.toHaveProperty('declined');
+    expect((await store.readSyncView()).view.pending.info).not.toHaveProperty('declined');
 
-    expect(net.patches).toEqual([]);
-    expect(hidden('sync-conflict-overlay')).toBe(true);
-    expect(hidden('sync-conflict-error')).toBe(true);
-    expect(showToast).not.toHaveBeenCalled();
-    expect(storedSync(storage).pending).toMatchObject({ id: ask.id, info: { declined: true } });
+    expect(await fb.fbResolveSyncConflict('local', { pendingId: ask.id })).toEqual({ ok: true });
+    expect(net.patches).toHaveLength(1);
+    expect(storedSync(storage)).toMatchObject({ pending: null, baseUid: TEST_UID });
   });
+});
 
-  it('a decline captured before another page\'s decline is answered as it is', async () => {
-    vi.useFakeTimers();
-    const fb = loadFirebaseModule();
-    const { storage } = await signedIn(fb);
-    await firstPull(fb);
-    const ask = storedSync(storage).pending;
-    const declinedAsk = { ...ask, info: { ...ask.info, declined: true } };
-    patchStoredSync(storage, { pending: declinedAsk });
-
-    expect(await fb.fbResolveSyncConflict('not-now', { pendingId: ask.id, pendingDeclined: false }))
-      .toEqual({ ok: true });
-    expect(storedSync(storage).pending).toEqual(declinedAsk);
-  });
-
+describe('an unanswered import ask (deferred) pauses sync until answered', () => {
   it('skips automatic uploads silently while editing goes on', async () => {
     vi.useFakeTimers();
     const { showToast } = installUiMocks();
     const fb = loadFirebaseModule();
-    const { storage, net, conflictHook } = await declined(fb);
+    const { net, conflictHook } = await askPending(fb);
 
     localEdit(fb, canonLink('edited-after'));
     await vi.advanceTimersByTimeAsync(10000);
@@ -627,13 +539,12 @@ describe('「暂不同步」 marks the first sign-in\'s import pending declined 
     expect(net.patches).toEqual([]);
     expect(showToast).not.toHaveBeenCalled();
     expect(conflictHook).not.toHaveBeenCalled();
-    expect(storedSync(storage).pending.info.declined).toBe(true);
   });
 
   it('an automatic pull over the same empty cloud writes nothing and asks nothing', async () => {
     vi.useFakeTimers();
     const fb = loadFirebaseModule();
-    const { storage, conflictHook } = await declined(fb);
+    const { storage, conflictHook } = await askPending(fb);
     const before = storedSync(storage);
 
     await firstPull(fb, { trigger: 'startup' });
@@ -644,11 +555,11 @@ describe('「暂不同步」 marks the first sign-in\'s import pending declined 
 
   it.each([
     ['the same content lands and clears the pending', true],
-    ['another content is a conflict with a new id and no flag', false],
+    ['another content is a conflict with a new id', false],
   ])('a pull that finds cloud data compares: %s', async (_n, same) => {
     vi.useFakeTimers();
     const fb = loadFirebaseModule();
-    const { storage, ask, cloud, conflictHook } = await declined(fb);
+    const { storage, ask, cloud, conflictHook } = await askPending(fb);
     cloud.doc = cloudDoc(fb, same ? globalThis.items : [canonLink('cloud')]);
 
     await firstPull(fb, { trigger: 'startup' });
@@ -660,7 +571,6 @@ describe('「暂不同步」 marks the first sign-in\'s import pending declined 
       const pending = storedSync(storage).pending;
       expect(pending).toMatchObject({ kind: 'conflict' });
       expect(pending.id).not.toBe(ask.id);
-      expect(pending.info).not.toHaveProperty('declined');
       expect(conflictHook).toHaveBeenCalledTimes(1);
     }
   });
@@ -671,21 +581,21 @@ describe('「暂不同步」 marks the first sign-in\'s import pending declined 
   ])('%s asks again without rewriting the pending', async (_n, run) => {
     vi.useFakeTimers();
     const fb = loadFirebaseModule();
-    const { storage, conflictHook, net } = await declined(fb);
+    const { storage, conflictHook, net } = await askPending(fb);
     const before = storedSync(storage);
 
     await run(fb);
 
     expect(conflictHook).toHaveBeenCalledTimes(1);
-    expect(conflictHook.mock.calls[0][0]).toMatchObject({ kind: 'import', declined: true });
+    expect(conflictHook.mock.calls[0][0]).toMatchObject({ kind: 'import' });
     expect(storedSync(storage).pending).toEqual(before.pending);
     expect(net.patches).toEqual([]);
   });
 
-  it('choose-local from the re-asked dialog imports and clears the flag with the pending', async () => {
+  it('choose-local from the re-asked dialog imports and clears the pending', async () => {
     vi.useFakeTimers();
     const fb = loadFirebaseModule();
-    const { storage, net, ask } = await declined(fb);
+    const { storage, net, ask } = await askPending(fb);
 
     expect(await fb.fbResolveSyncConflict('local', { pendingId: ask.id })).toEqual({ ok: true });
     expect(net.patches).toHaveLength(1);
@@ -699,11 +609,11 @@ describe('「暂不同步」 marks the first sign-in\'s import pending declined 
       await store.updateAuth({ uid: TEST_UID, refresh: 'another-refresh', email: auth.email, emailVerified: true },
         { expectSessionId: auth.sessionId, newSession: true });
     }],
-  ])('%s clears the declined pending', async (_n, change) => {
+  ])('%s clears the import ask', async (_n, change) => {
     vi.useFakeTimers();
     installUiMocks();
     const fb = loadFirebaseModule();
-    const { storage, store } = await declined(fb);
+    const { storage, store } = await askPending(fb);
 
     await change(fb, store);
 
