@@ -873,7 +873,7 @@ async function _loadCloudBaseline() {
   if (r.view) {
     _adoptSyncView(r.view);
     // A pending stored for this session shows at once (the sidebar and the
-    // badge; no dialog opens: only the page whose task wrote it opens one).
+    // pill; no dialog opens: only the page whose task wrote it opens one).
     _followStoredPending(r.view, r.authSessionId, _authEpoch);
   }
   _syncViewReady = true;
@@ -1718,7 +1718,7 @@ function _compareSnapshots(local, cloud) {
 //   initiator: the LithiumStore.pageId() of the page that opens the dialog by itself (one dialog
 //     for the profile; _pendingInitiator): the writing page, or for an automatic upload's internal
 //     pull the page that made the edit while it is still open; every page shows the sidebar's
-//     state and the badge.
+//     state and the pill.
 //   info: { isAccountSwitch, localShortcutCount, localFolderCount, cloudShortcutCount,
 //     cloudFolderCount, localEditTime (ms, 0 = unknown), cloudUpdateTime (ms, 0 = none), cloudRaw,
 //     cloudState, cloudLossy, cloudBackupKey, trigger } (_conflictInfoFor). The local
@@ -1767,7 +1767,7 @@ function _mirrorOwnPending(view, sessionId, authSessionId, epoch = _authEpoch) {
   return p;
 }
 
-// What the page shows of a pending (the badge, the sidebar, the dialog's variant): its id; null
+// What the page shows of a pending (the pill, the sidebar, the dialog's variant): its id; null
 // for none. Two equal keys show the same.
 function _pendingShown(p) {
   return p ? p.id : null;
@@ -2368,7 +2368,7 @@ const _REQUEUE_HIDDEN = Object.freeze({ requeue: 'hidden' });
 // only while the mirror still holds that very pending (resolved or moved
 // meanwhile: nothing opens), the session is the same, and the page may still
 // show it (_mayOpenPendingNow: what turned true while it was hidden, a
-// quarantine, a newer cloud format, an unverified email, drops it; the badge
+// quarantine, a newer cloud format, an unverified email, drops it; the pill
 // stays). The pending
 // is in storage, so nothing is lost by waiting.
 let _deferredConflictNotice = null;
@@ -2396,7 +2396,7 @@ function _mayOpenPendingNow() {
 
 // A task's or the initiator's notice opens the dialog (the conflict hook), unless it already
 // shows that very pending: a second notice (a 'kept' re-open on top of the initiator's open)
-// would only re-render it and take the focus back.
+// would only re-render the same content (an open dialog keeps its focus either way, rule F).
 function _openPendingNotice(notice) {
   const shown = _conflictDialogOpen() && _conflictInfo;
   if (shown && shown.id === notice.id) return;
@@ -2550,7 +2550,7 @@ async function _dequeueGuard(task, ctx) {
   ctx.storageRead = read;
   _noteSwitching(ctx, read.consistent);
   // The mirror follows this in-lock read; step 4 below decides on it.
-  // The badge, the sidebar and an open dialog follow a mirror it moved at once
+  // The pill, the sidebar and an open dialog follow a mirror it moved at once
   // (the task body may show nothing of its own).
   const shownBefore = _pendingShown(_conflictPending);
   const pending = _mirrorOwnPending(read.view, ctx.sessionId, read.consistent.authSessionId, ctx.epoch);
@@ -3922,7 +3922,7 @@ async function _afterSyncEvent() {
 //    (_openSyncConflictDialog);
 //  - a new pending whose initiator is this page while another page's task
 //    recorded it: opened here (_openAsInitiator). Every other page shows
-//    the badge.
+//    the pill.
 function _followStoredPending(view, authSessionId, epoch) {
   if (epoch !== _authEpoch) return;
   const prev = _conflictPending;
@@ -3949,7 +3949,7 @@ let _initiatorOpenedId = null;
 // already showing it (_openPendingNotice; an open one of another id the follow has just
 // re-rendered) or a choice in flight, and only where the sidebar shows the pending
 // (_shownPendingKind: not signing out, unverified or paused by a newer cloud format) and the
-// store is not quarantined (the quarantine is asked first; the badge re-asks it). A hidden
+// store is not quarantined (the quarantine is asked first; the pill re-asks it). A hidden
 // page opens it on 'shown', while that pending is still the stored one.
 function _openAsInitiator(p, epoch) {
   if (p.initiator !== globalThis.LithiumStore?.pageId?.() || p.id === _initiatorOpenedId) return;
@@ -4443,7 +4443,7 @@ function _reaskQuarantine() {
   return true;
 }
 
-// The pending's dialog opened at once from the badge or the Upload
+// The pending's dialog opened at once from the pill or the Upload
 // button: no task, no request, no wait for the sync lock (the dialog's choice
 // is re-checked in the lock as always). In the dequeue guard's order: an
 // unverified email, a quarantined store (asked again), a newer cloud format
@@ -4467,7 +4467,7 @@ function _openPendingDialogDirect() {
   return true;
 }
 
-// What the sidebar and the badge show of this page's mirrored pending:
+// What the sidebar and the pill show of this page's mirrored pending:
 // 'conflict', 'import' (an import ask, either variant), or null for nothing. One rule for both
 // (they never disagree), in _updateSyncUI's order: signing out, an unverified
 // email and a newer cloud format (the pause notice; Upload would be refused)
@@ -4482,23 +4482,33 @@ function _shownPendingKind() {
 
 // The i18n keys of each kind _shownPendingKind names.
 const _PENDING_SIDEBAR_KEYS = Object.freeze({
-  conflict: { status: 'sidebar.sync.status.conflict', hint: 'sidebar.sync.conflictHint', badge: 'sidebar.sync.alertBadgeAria' },
-  import: { status: 'sidebar.sync.status.importPending', hint: 'sidebar.sync.importHint', badge: 'sidebar.sync.alertBadgeAriaImport' },
+  conflict: { status: 'sidebar.sync.status.conflict', hint: 'sidebar.sync.conflictHint', pill: 'sidebar.sync.pill.conflict' },
+  import: { status: 'sidebar.sync.status.importPending', hint: 'sidebar.sync.importHint', pill: 'sidebar.sync.pill.import' },
 });
 
-// Temporary UI until the badge's final design: the badge in the sidebar's visible
-// strip, shown with the sidebar's pending state (_shownPendingKind) on every
-// page mirroring it, the initiator included, so a collapsed sidebar still
-// tells. Its aria-label names the kind.
-function _updateSyncAlertBadge() {
-  const badge = document.getElementById('sync-alert-badge');
-  if (!badge) return;
+// The pending pill at the bottom right, left of the language toggle (Penpot
+// `control / sync-pending-pill`): shown with the sidebar's pending state
+// (_shownPendingKind) on every page mirroring it, the initiator included, so
+// a collapsed sidebar still tells; a click opens the pending's dialog. Its
+// visible label names the kind and is its accessible name (no aria-label).
+// A pill that hides while it has the focus hands it to the sidebar handle
+// (focus rule F), so the focus never falls to the body.
+function _updateSyncPendingPill() {
+  const pill = document.getElementById('sync-pending-pill');
+  if (!pill) return;
   const kind = _shownPendingKind();
-  badge.classList.toggle('hidden', !kind);
-  if (!kind) return;
+  if (!kind) {
+    const hadFocus = document.activeElement === pill;
+    pill.classList.add('hidden');
+    if (hadFocus) document.getElementById('left-sidebar-handle')?.focus();
+    return;
+  }
+  pill.classList.remove('hidden');
+  const label = document.getElementById('sync-pending-pill-label');
+  if (!label) return;
   // The key too, so a language change re-applies this kind's label (as the hint's data-i18n).
-  badge.dataset.i18nAriaLabel = _PENDING_SIDEBAR_KEYS[kind].badge;
-  badge.setAttribute('aria-label', t(_PENDING_SIDEBAR_KEYS[kind].badge));
+  label.dataset.i18n = _PENDING_SIDEBAR_KEYS[kind].pill;
+  label.textContent = t(_PENDING_SIDEBAR_KEYS[kind].pill);
 }
 
 async function _handleSyncBtn(direction) {
@@ -4550,14 +4560,14 @@ async function _handleSyncBtn(direction) {
 function _bindSyncActionButtons() {
   const uploadBtn = document.getElementById('sync-upload-btn');
   const downloadBtn = document.getElementById('sync-download-btn');
-  const alertBadge = document.getElementById('sync-alert-badge');
+  const pendingPill = document.getElementById('sync-pending-pill');
 
-  if (alertBadge && alertBadge.dataset.bound !== 'true') {
-    alertBadge.dataset.bound = 'true';
-    // Inside the sidebar's strip: the click must not reach the sidebar (it
-    // stays collapsed, the handle's aria-expanded unchanged). A <button>, so
-    // Enter / Space click it too.
-    alertBadge.addEventListener('click', (e) => {
+  if (pendingPill && pendingPill.dataset.bound !== 'true') {
+    pendingPill.dataset.bound = 'true';
+    // Outside the sidebar, but a click reaching the document would let app.js's
+    // "click outside the sidebar" handler collapse an open sidebar: the click
+    // neither expands nor collapses it. A <button>, so Enter / Space click it too.
+    pendingPill.addEventListener('click', (e) => {
       e.stopPropagation();
       _openPendingDialogDirect();
     });
@@ -4624,7 +4634,7 @@ function _updateSyncUI(ts) {
     _closeSyncConflictDialog();
   }
   _applySignOutLocks();
-  _updateSyncAlertBadge();
+  _updateSyncPendingPill();
   if (!statusEl) return;
   if (_signOutPending) {
     // A2-8 (review I2): until the store confirms the sign-out, neither the
@@ -4639,7 +4649,7 @@ function _updateSyncUI(ts) {
   const signedIn = fbIsSignedIn();
   // Paused by a newer cloud format (§6.5): Upload is refused, so a pending's
   // hint ("click Upload ...") and styling stay off; the pause notice shows
-  // instead. The badge follows the same rule (_shownPendingKind).
+  // instead. The pill follows the same rule (_shownPendingKind).
   const pendingKind = _shownPendingKind();
   const pendingKeys = pendingKind ? _PENDING_SIDEBAR_KEYS[pendingKind] : null;
   statusEl.classList.toggle('is-conflict', !!pendingKind);
@@ -5063,6 +5073,11 @@ let _conflictErrorCode = null;
 // Element focused when the dialog went from hidden to visible (D7); null when
 // it was not worth returning to (body, or a control disabled at that moment).
 let _conflictReturnFocus = null;
+// Whether the focus was inside the dialog when a choice or the dialog's
+// sign-out started (taken before their buttons turn disabled, which drops the
+// focus in a real browser): the close then returns the focus even if the page
+// moved it out meanwhile (focus rule F). Cleared on open and on close.
+let _conflictFocusWasInDialog = false;
 
 function _formatConflictTime(ms) {
   if (!Number.isFinite(ms) || ms <= 0) return t('dialog.syncConflict.unknownTime');
@@ -5290,16 +5305,38 @@ function _isFocusReturnTarget(el) {
   return !el.closest('.hidden, [hidden]');
 }
 
-// Idempotent: a second notification while open only re-renders the content.
+// The focus is nowhere in particular: on the body (or the root), or none.
+function _isFocusLost() {
+  const active = document.activeElement;
+  return !active || active === document.body || active === document.documentElement;
+}
+
+// Focus rule F, after a dialog has hidden: only when the focus was inside it
+// (taken before hiding) or is lost, it goes back to `returnTo`; when that is
+// not a return target or focus() did not take (a control in the collapsed
+// sidebar's hidden content), to the sidebar handle, which stays focusable while
+// collapsed. A focus the user put on another element is left alone.
+function _restoreFocusAfterDialog(returnTo, wasInside) {
+  if (!wasInside && !_isFocusLost()) return;
+  if (_isFocusReturnTarget(returnTo)) returnTo.focus();
+  if (returnTo && document.activeElement === returnTo) return;
+  document.getElementById('left-sidebar-handle')?.focus();
+}
+
+// Idempotent: a second notification while open only re-renders the content,
+// leaving the focus where it is (focus rule F); only the hidden -> visible
+// change remembers the return target and focuses the first control.
 function _openSyncConflictDialog(info) {
   const overlay = document.getElementById('sync-conflict-overlay');
   if (!overlay || !info) return;
-  if (overlay.classList.contains('hidden')) {
+  const wasVisible = !overlay.classList.contains('hidden');
+  if (!wasVisible) {
     // Remember where focus was before the dialog takes it. A control disabled
     // at this moment (the sidebar Upload button disables itself while it
     // runs) is not remembered: the browser has already dropped its focus.
     const active = document.activeElement;
     _conflictReturnFocus = _isFocusReturnTarget(active) ? active : null;
+    _conflictFocusWasInDialog = false;
   }
   _conflictInfo = info;
   _renderSyncConflictDialog(info);
@@ -5308,19 +5345,16 @@ function _openSyncConflictDialog(info) {
   // are; the controls were already recomputed by the render.
   if (_conflictResolving) return;
   _setConflictError(null);
-  _focusFirstConflictControl();
+  if (!wasVisible) _focusFirstConflictControl();
 }
 
 // "Decide later" / Escape: hide the dialog and nothing else. The conflict stays
 // pending and auto-upload stays paused; no sync function is called. Refused
-// while a choice is in flight (its result lands as the user's choice).
+// while a choice is in flight (its result lands as the user's choice). The
+// close returns the focus (a focus already fallen to the body included).
 function _deferSyncConflictDialog() {
   if (_conflictResolving) return;
-  const returnTo = _conflictReturnFocus;
-  _conflictReturnFocus = null;
   _closeSyncConflictDialog();
-  if (_isFocusReturnTarget(returnTo)) returnTo.focus();
-  else document.getElementById('left-sidebar-handle')?.focus();
 }
 
 // Document-level Escape for the dialogs owned by this file, topmost first:
@@ -5384,6 +5418,7 @@ async function _handleConflictChoice(choice, options = {}) {
   // dialog's sign-out is running.
   if (_conflictSigningOut) return;
   try {
+    _conflictFocusWasInDialog = _conflictFocusInDialog();
     _conflictResolving = true;
     _applyConflictControls();
     let r;
@@ -5476,6 +5511,7 @@ function _bindSyncConflictButtons() {
   bind('sync-conflict-signout', async () => {
     if (_conflictResolving || _conflictSigningOut) return;
     try {
+      _conflictFocusWasInDialog = _conflictFocusInDialog();
       _conflictSigningOut = true;
       _applyConflictControls();
       await fbSignOut();
@@ -5496,11 +5532,28 @@ function _conflictDialogOpen() {
   return !!overlay && !overlay.classList.contains('hidden');
 }
 
+// Whether the focus is inside the conflict dialog.
+function _conflictFocusInDialog() {
+  const overlay = document.getElementById('sync-conflict-overlay');
+  return !!overlay && overlay.contains(document.activeElement);
+}
+
+// Every close goes through here (decide later, Escape, this page's or another
+// page's choice, a session change, the sign-out). Only the visible -> hidden
+// change acts (a choice that succeeds closes it twice: _updateSyncUI, then the
+// choice's handler); it hands the focus back per focus rule F.
 function _closeSyncConflictDialog() {
-  document.getElementById('sync-conflict-overlay')?.classList.add('hidden');
+  const overlay = document.getElementById('sync-conflict-overlay');
+  if (!overlay || overlay.classList.contains('hidden')) return;
+  const wasInside = overlay.contains(document.activeElement) || _conflictFocusWasInDialog;
+  overlay.classList.add('hidden');
   _conflictInfo = null;
   _conflictLocalTooLarge = false;
   _setConflictError(null);
+  const returnTo = _conflictReturnFocus;
+  _conflictReturnFocus = null;
+  _conflictFocusWasInDialog = false;
+  _restoreFocusAfterDialog(returnTo, wasInside);
 }
 
 function _refreshSyncConflictDialogOnLangChange() {

@@ -547,9 +547,9 @@ describe('the mirror follows storage (A1-6, S2)', () => {
     expect(fb._getSyncDebugState().pendingRecheckArmed).toBe(false);
   });
 
-  // Task 1 review minor 3: the dequeue guard's in-lock read moves the mirror; the badge and an open
+  // Task 1 review minor 3: the dequeue guard's in-lock read moves the mirror; the pill and an open
   // dialog follow at once, even when the task body itself shows nothing.
-  it('a dequeue guard that finds the pending gone closes the badge and the dialog', async () => {
+  it('a dequeue guard that finds the pending gone hides the pill and closes the dialog', async () => {
     vi.useFakeTimers();
     installUiMocks();
     const fb = loadFirebaseModule();
@@ -557,18 +557,18 @@ describe('the mirror follows storage (A1-6, S2)', () => {
     const synced = globalThis.items;
     dirtyLocal();
     await pull(fb);
-    document.body.insertAdjacentHTML('beforeend', '<button id="sync-alert-badge" class="hidden"></button>'
+    document.body.insertAdjacentHTML('beforeend', '<button id="sync-pending-pill" class="hidden"><span id="sync-pending-pill-label"></span></button>'
       + '<div id="sync-conflict-overlay" class="hidden"></div>');
     fb._updateSyncUI();
     fb._openSyncConflictDialog(fb.fbGetSyncConflict());
-    expect(document.getElementById('sync-alert-badge').classList.contains('hidden')).toBe(false);
+    expect(document.getElementById('sync-pending-pill').classList.contains('hidden')).toBe(false);
     globalThis.items = synced; // clean again: the upload body ends 'clean' with no UI update of its own
     patchStoredSync(storage, { pending: null }); // another page's choice; no event reached this page
 
     expect(await fb.syncToCloud()).toMatchObject({ skipped: true, reason: 'clean' });
 
     expect(fb.fbGetSyncConflict()).toBeNull();
-    expect(document.getElementById('sync-alert-badge').classList.contains('hidden')).toBe(true);
+    expect(document.getElementById('sync-pending-pill').classList.contains('hidden')).toBe(true);
     expect(document.getElementById('sync-conflict-overlay').classList.contains('hidden')).toBe(true);
   });
 

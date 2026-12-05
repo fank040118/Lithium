@@ -131,6 +131,16 @@ describe('控件尺寸：高度用 size.control.*，垂直 padding 置 0', () =>
     expect(win(v, 'padding')).toBe('0 var(--space-2)');
   });
 
+  // Penpot `control / lang-toggle` and `control / sync-pending-pill`: icon size.icon.sm (16).
+  it('.lang-toggle-icon 与 .sync-pending-pill-icon 都是 size.icon.sm；.sync-pending-pill 与 .lang-toggle 同高同内边距', () => {
+    for (const sel of ['.lang-toggle-icon', '.sync-pending-pill-icon']) {
+      expect(win(mk(sel), 'width'), sel).toBe('var(--size-icon-sm)');
+      expect(win(mk(sel), 'height'), sel).toBe('var(--size-icon-sm)');
+    }
+    expect(win(mk('.sync-pending-pill'), 'height')).toBe('var(--size-control-sm)');
+    expect(win(mk('.sync-pending-pill'), 'padding')).toBe('0 var(--space-3)');
+  });
+
   it('.sidebar-action-btn 高度 md；.sync-delete-btn 不再覆盖 height / padding / border-radius，与基类一致', () => {
     const base = mk('.sidebar-action-btn');
     expect(win(base, 'height')).toBe('var(--size-control-md)');

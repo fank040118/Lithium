@@ -112,6 +112,8 @@ const EXPORTED_NAMES = [
   '_applyConflictControls',
   '_deferSyncConflictDialog',
   '_handleFirebaseDialogsEscape',
+  // Follows a stored pending outside a task (the passive close of the pill / dialog tests).
+  '_followStoredPending',
   'fbInit',
   // The D19 filter and its readers (the mirror, D5c).
   '_ownPending',

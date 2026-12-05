@@ -225,6 +225,48 @@ describe('主区玻璃', () => {
     noOld('lang-toggle');
   });
 
+  // Penpot `control / sync-pending-pill`: its own component, styled as `control / lang-toggle`
+  // (user decision 2026-12-05: padding 12/12, text secondary, hover primary, 1px subtle border);
+  // only the cloud-off icon is amber.
+  it('.sync-pending-pill：与 .lang-toggle 同款，图标琥珀', () => {
+    const p = mount('.corner-pills', '<button class="sync-pending-pill"></button>');
+    const l = mount('.corner-pills', '<button class="lang-toggle"></button>');
+    for (const family of ['background', 'border', 'color', 'height', 'padding', 'border-radius', 'backdrop-filter', 'font']) {
+      expect(win(p, family), family).toEqual(win(l, family));
+    }
+    for (const family of ['background', 'border', 'color']) {
+      expect(win(p, family, { state: HOVER }), `hover ${family}`).toEqual(win(l, family, { state: HOVER }));
+    }
+    expect(win(p, 'outline', { state: FOCUS_KB })).toEqual(win(l, 'outline', { state: FOCUS_KB }));
+    expect(win(p, 'padding')).toBe('0 var(--space-3)');
+    expect(win(p, 'color')).toBe('var(--color-text-secondary)');
+    expect(win(p, 'color', { state: HOVER })).toBe('var(--color-text-primary)');
+    expect(win(p, 'background', { state: HOVER })).toBe('var(--color-surface-glass-hover)');
+    expect(win(p, 'border', { state: HOVER }).color).toBe('var(--color-border-strong)');
+    expect(win(p, 'border')).toEqual({ kind: 'set', width: 'var(--border-width-thin)', style: 'solid', color: 'var(--color-border-subtle)' });
+    expect(win(p, 'outline', { state: FOCUS_KB }).color).toBe('var(--color-focus-ring)');
+    const icon = mount('.sync-pending-pill', '<svg class="sync-pending-pill-icon"></svg>');
+    expect(win(icon, 'color')).toBe('var(--color-icon-warning)');
+    expect(win(icon, 'width')).toBe('var(--size-icon-sm)');
+    expect(win(icon, 'height')).toBe('var(--size-icon-sm)');
+    // The label keeps the button's text colour (only the icon is amber).
+    expect(win(mount('.sync-pending-pill', '<span class="sync-pending-pill-label"></span>'), 'color')).toBeNull();
+    noOld('sync-pending-pill');
+  });
+
+  it('the corner holder caps its width and the pill label truncates', () => {
+    const holder = mount('body', '<div class="corner-pills"></div>');
+    expect(win(holder, 'max-width')).toBe('calc(100vw - 40px)');
+    expect(win(holder, 'display')).toBe('flex');
+    expect(win(holder, 'gap')).toBe('var(--space-2)');
+    expect(win(mount('.corner-pills', '<button class="lang-toggle"></button>'), 'flex-shrink')).toBe('0');
+    expect(win(mount('.corner-pills', '<button class="sync-pending-pill"></button>'), 'min-width')).toBe('0');
+    const label = mount('.corner-pills .sync-pending-pill', '<span class="sync-pending-pill-label"></span>');
+    expect(win(label, 'text-overflow')).toBe('ellipsis');
+    expect(win(label, 'overflow')).toBe('hidden');
+    expect(win(label, 'white-space')).toBe('nowrap');
+  });
+
   it('主网格滚动条：thumb / hover 用 scrollbar token', () => {
     const region = mount('.main-content', '<section class="grid-scroll-region"></section>');
     expect(win(region, 'scrollbar-color')).toBe('var(--color-scrollbar-thumb) transparent');
@@ -705,7 +747,8 @@ describe('交互状态', () => {
   // 外扩环：四周有 >= 4px 空间的元素（弹窗内容区、侧栏分组卡片、直接在壁纸上的语言切换）
   const OUTSET = [
     ['btn-primary', '.dialog-actions'], ['btn-secondary', '.dialog-actions'], ['btn-danger', '.dialog-actions'],
-    ['sidebar-action-btn', '.sidebar-panel'], ['lang-toggle', 'body'], ['close-btn', '.modal-header'],
+    ['sidebar-action-btn', '.sidebar-panel'], ['lang-toggle', 'body'], ['sync-pending-pill', '.corner-pills'],
+    ['close-btn', '.modal-header'],
     ['sidebar-range', '.sidebar-panel', 'input', 'type="range"'],
     ['icon-upload-btn', '.icon-upload-row'], ['icon-clear-btn', '.icon-upload-row'],
     ['clock-remove-btn', '.clock-entry'], ['clock-add-entry', '.clock-list'],

@@ -72,8 +72,10 @@
         },
         conflictHint: 'Local and cloud data differ, so auto-sync is paused. Click Upload to choose again.',
         importHint: 'This account has nothing in the cloud yet, so auto-sync is paused. Click Upload to choose whether to import this device\'s shortcuts.',
-        alertBadgeAria: 'Unresolved sync conflict: open the choice',
-        alertBadgeAriaImport: 'This device\'s data is not synced to this account yet: open the choice',
+        pill: {
+          conflict: 'Sync conflict pending',
+          import: 'Import pending',
+        },
       },
     },
 

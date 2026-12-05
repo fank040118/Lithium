@@ -1760,17 +1760,18 @@ describe('_updateSyncUI conflict state', () => {
     expect(hintEl().classList.contains('hidden')).toBe(true);
   });
 
-  // Stage 4 Task 2 (A2-7): the import ask has its own status line, hint and badge
-  // label; the badge follows the hint's visibility rule (Task 1 review ruling).
-  const badgeEl = () => document.getElementById('sync-alert-badge');
+  // Stage 4 Task 2 (A2-7): the import ask has its own status line, hint and pill
+  // label; the pill follows the hint's visibility rule (Task 1 review ruling).
+  const pillEl = () => document.getElementById('sync-pending-pill');
+  const pillLabel = () => document.getElementById('sync-pending-pill-label');
   it.each([
     ['a conflict', { kind: 'conflict', isAccountSwitch: false },
-      'sidebar.sync.status.conflict', 'sidebar.sync.conflictHint', 'sidebar.sync.alertBadgeAria'],
+      'sidebar.sync.status.conflict', 'sidebar.sync.conflictHint', 'sidebar.sync.pill.conflict'],
     ['an import ask', { kind: 'import', isAccountSwitch: false },
-      'sidebar.sync.status.importPending', 'sidebar.sync.importHint', 'sidebar.sync.alertBadgeAriaImport'],
+      'sidebar.sync.status.importPending', 'sidebar.sync.importHint', 'sidebar.sync.pill.import'],
     ['an account switch\'s import ask', { kind: 'import', isAccountSwitch: true },
-      'sidebar.sync.status.importPending', 'sidebar.sync.importHint', 'sidebar.sync.alertBadgeAriaImport'],
-  ])('%s shows its own status line, hint and badge label', (_n, conflict, status, hint, aria) => {
+      'sidebar.sync.status.importPending', 'sidebar.sync.importHint', 'sidebar.sync.pill.import'],
+  ])('%s shows its own status line, hint and pill label', (_n, conflict, status, hint, pill) => {
     const fb = setup({ conflict });
 
     fb._updateSyncUI(1700000000000);
@@ -1780,28 +1781,28 @@ describe('_updateSyncUI conflict state', () => {
     expect(hintEl().classList.contains('hidden')).toBe(false);
     expect(hintEl().textContent).toBe(hint);
     expect(hintEl().dataset.i18n).toBe(hint);
-    expect(badgeEl().classList.contains('hidden')).toBe(false);
-    expect(badgeEl().getAttribute('aria-label')).toBe(aria);
+    expect(pillEl().classList.contains('hidden')).toBe(false);
+    expect(pillLabel().textContent).toBe(pill);
     // A language change re-applies the kind's own label, as the hint's.
-    expect(badgeEl().dataset.i18nAriaLabel).toBe(aria);
+    expect(pillLabel().dataset.i18n).toBe(pill);
   });
 
-  it('the static badge markup carries its i18n aria key in the page and the app fixture', async () => {
+  it('the static pill label carries its i18n key in the page and the app fixture', async () => {
     const fs = await import('node:fs');
     const { installAppDomFixture } = await import('./helpers/appDomFixture.js');
     const html = fs.readFileSync(`${process.cwd()}/newtab.html`, 'utf8');
-    const pageBadge = new DOMParser().parseFromString(html, 'text/html').getElementById('sync-alert-badge');
-    expect(pageBadge.dataset.i18nAriaLabel).toBe('sidebar.sync.alertBadgeAria');
+    const pageLabel = new DOMParser().parseFromString(html, 'text/html').getElementById('sync-pending-pill-label');
+    expect(pageLabel.dataset.i18n).toBe('sidebar.sync.pill.conflict');
     installAppDomFixture();
-    expect(badgeEl().dataset.i18nAriaLabel).toBe('sidebar.sync.alertBadgeAria');
+    expect(pillLabel().dataset.i18n).toBe('sidebar.sync.pill.conflict');
   });
 
-  it('an unverified email hides the badge with the hint', () => {
+  it('an unverified email hides the pill with the hint', () => {
     const fb = setup({ verified: false, conflict: { kind: 'import', isAccountSwitch: false } });
 
     fb._updateSyncUI();
 
     expect(hintEl().classList.contains('hidden')).toBe(true);
-    expect(badgeEl().classList.contains('hidden')).toBe(true);
+    expect(pillEl().classList.contains('hidden')).toBe(true);
   });
 });

@@ -1,7 +1,7 @@
 export function mountAuthDom() {
   document.body.innerHTML = `
     <button type="button" id="left-sidebar-handle"></button>
-    <button type="button" id="sync-alert-badge" class="sync-alert-badge hidden"></button>
+    <button type="button" id="sync-pending-pill" class="sync-pending-pill hidden"><span id="sync-pending-pill-label"></span></button>
     <div id="sync-status-text" class="sidebar-sync-status"></div>
     <p id="sync-conflict-hint" class="sidebar-sync-hint hidden"></p>
     <div id="sync-login-section"></div>

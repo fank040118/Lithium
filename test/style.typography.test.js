@@ -94,7 +94,8 @@ const CONFIRMED_CHANGES = {
 const KEPT_AT_13 = ['.engine-form-input', '.engine-form-save', '.engine-form-cancel', '.icon-upload-btn', '.icon-clear-btn'];
 // 迁移中删掉的死 CSS：页面里没有任何元素使用，b733093 里有字号、现在没有，不算字号变化。
 const REMOVED_DEAD_CSS = ['.sidebar-note'];
-const NEW_SELECTORS = ['.icon-letter', '.icon-letter-sm'];
+// .sync-pending-pill (stage 4 Task 3): shares the language toggle's type.label.sm (Penpot `control / sync-pending-pill`).
+const NEW_SELECTORS = ['.icon-letter', '.icon-letter-sm', '.sync-pending-pill'];
 const FORM_TAGS = ['button', 'input', 'select', 'textarea'];
 
 describe('raw-font-size 归零', () => {
@@ -143,8 +144,8 @@ describe('type token 的使用', () => {
     }
   });
 
-  it('.sidebar-value 与 .lang-toggle 用 type.label.sm', () => {
-    for (const s of ['.sidebar-value', '.lang-toggle']) expect(fontOf(s), s).toBe('var(--type-label-sm)');
+  it('.sidebar-value、.lang-toggle 与 .sync-pending-pill 用 type.label.sm', () => {
+    for (const s of ['.sidebar-value', '.lang-toggle', '.sync-pending-pill']) expect(fontOf(s), s).toBe('var(--type-label-sm)');
   });
 
   it('font 简写后面不再跟同一规则里的 font-size / font-weight / line-height 覆写', () => {
@@ -188,7 +189,7 @@ const ROLE_MAP = {
   'type-label-md': ['.btn-secondary', '.btn-danger', '.btn-primary', '.type-btn', '.sidebar-action-btn',
     '.sidebar-effect-label', '.clock-add-entry', '.engine-trigger', '.engine-item', '.add-engine-btn',
     '.form-label', '.ctx-item', '.signin-notice-title', '.auth-tab'],
-  'type-label-sm': ['.sidebar-value', '.lang-toggle', '.sidebar-wallpaper-preview-label', '.engine-form-save',
+  'type-label-sm': ['.sidebar-value', '.lang-toggle', '.sync-pending-pill', '.sidebar-wallpaper-preview-label', '.engine-form-save',
     '.engine-form-cancel', '.icon-upload-btn', '.icon-clear-btn', '.sync-conflict-side-label', '.sync-delete-btn'],
   'type-label-xs': ['.tz-label', '.clock-entry-index', '.ctx-size-btn'],
   'type-body-lg': ['.search-input', '.sync-conflict-side-time'],
@@ -360,7 +361,7 @@ describe('字号与 b733093 的差异恰好是明确确认的清单', () => {
     expect(diffs).toEqual(CONFIRMED_CHANGES);
   });
 
-  it('新出现的有字号的选择器只有首字母占位的两个类，加上 font: inherit 的四个标签', () => {
+  it('新出现的有字号的选择器只有首字母占位的两个类与同步胶囊，加上 font: inherit 的四个标签', () => {
     const added = [...newMap.keys()].filter((k) => !oldMap.has(k)).map((k) => k.replace(/^\|/, ''));
     expect(added.sort()).toEqual([...NEW_SELECTORS, ...FORM_TAGS].sort());
     for (const tag of FORM_TAGS) expect(newMap.get(keyOf(tag)), tag).toBe('inherit');

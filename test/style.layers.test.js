@@ -66,7 +66,7 @@ const GLOBAL_LAYERS = [
   ['.left-sidebar', 'var(--z-sidebar)'],
   ['.overlay', 'var(--z-modal-base)'],                                            // 文件夹弹窗、登录弹窗
   ['.overlay.overlay-edit', 'var(--z-modal-nested)'],                             // 编辑、时钟设置
-  ['.lang-toggle', 'var(--z-floating)'],
+  ['.corner-pills', 'var(--z-floating)'],                                       // 语言切换与同步胶囊
   ['.overlay.overlay-mid', 'var(--z-modal-confirm)'],                             // 删除、删除账户、登录同意、裁剪
   ['.overlay.overlay-mid.sync-conflict-overlay', 'var(--z-modal-critical)'],      // 同步冲突
   ['.signin-notice', 'var(--z-notice)'],
@@ -83,8 +83,6 @@ const LOCAL_LAYERS = [
   { sel: '.drag-indicator', parent: '.grid-area', value: '2' },
   { sel: '.grid-item-name', parent: '.grid-area .grid-item-wrap[data-size="4x2"]', value: '1' },
   { sel: '.left-sidebar-handle', parent: '.left-sidebar', value: '1' },
-  // Stage 4 A1-6: the pending badge sits above the handle in the sidebar's visible strip.
-  { sel: '.sync-alert-badge', parent: '.left-sidebar', value: '2' },
 ];
 
 describe('z-index：全局层只用 var(--z-*)，取值与设计规范全局层表一致', () => {
@@ -108,10 +106,10 @@ describe('z-index：全局层只用 var(--z-*)，取值与设计规范全局层�
     }
   });
 
-  it('语言切换 315 在登录、文件夹、编辑弹窗之上，在确认类弹窗之下（修正点 1）', () => {
+  it('右下角容器（语言切换与胶囊）315 在登录、文件夹、编辑弹窗之上，在确认类弹窗之下（修正点 1）', () => {
     const z = (sel) => Number(cssZ(cascade(mk(sel), 'z-index')));
-    expect(z('.lang-toggle')).toBeGreaterThan(z('.overlay.overlay-edit'));
-    expect(z('.lang-toggle')).toBeLessThan(z('.overlay.overlay-mid'));
+    expect(z('.corner-pills')).toBeGreaterThan(z('.overlay.overlay-edit'));
+    expect(z('.corner-pills')).toBeLessThan(z('.overlay.overlay-mid'));
   });
 });
 
@@ -156,10 +154,9 @@ describe('z-index：局部层', () => {
       '.main-hero | 2',
       '.search-container | 2',
       '.sidebar-wallpaper-preview::before, .sidebar-wallpaper-preview::after | -1',
-      '.sync-alert-badge | 2',
     ].sort();
     expect(literals).toEqual(expected);
-    // 12 条全局层声明：壁纸、压暗、主区、侧栏、.overlay / -mid / -edit / 冲突弹窗、语言切换、菜单、toast、登录提示
+    // 12 条全局层声明：壁纸、压暗、主区、侧栏、.overlay / -mid / -edit / 冲突弹窗、右下角容器（语言切换与胶囊）、菜单、toast、登录提示
     expect(found.filter((x) => x === 'token')).toHaveLength(12);
   });
 });
@@ -169,10 +166,10 @@ describe('.main-content 层叠上下文', () => {
     expect(cascade(mk('.main-content'), 'isolation')).toBe('isolate');
   });
 
-  it('浮层（菜单、toast、弹窗、登录提示、语言切换）都是 body 的直接子元素，不在 .main-content 里面', () => {
+  it('浮层（菜单、toast、弹窗、登录提示、右下角容器）都是 body 的直接子元素，不在 .main-content 里面', () => {
     document.body.innerHTML = BODY_HTML;
     const main = document.querySelector('.main-content');
-    const ids = ['context-menu', 'app-toast', 'signin-notice', 'lang-toggle', 'folder-overlay', 'login-overlay',
+    const ids = ['context-menu', 'app-toast', 'signin-notice', 'corner-pills', 'folder-overlay', 'login-overlay',
       'edit-overlay', 'clock-overlay', 'delete-overlay', 'delete-account-overlay', 'login-consent-overlay',
       'icon-crop-overlay', 'sync-conflict-overlay', 'left-sidebar'];
     for (const id of ids) {
@@ -199,32 +196,38 @@ describe('z-index：先后顺序与 b733093 相同', () => {
     oldCascade = createCascade(oldCss);
   });
 
-  // 取 newtab.html 里真实的元素，按 (z, DOM 顺序) 排序，返回 id / 选择器序列。
+  // 取 newtab.html 里真实的元素，按 (z, DOM 顺序) 排序，返回标签序列。标签多数就是选择器；
+  // 'lang-toggle' 一项在旧 CSS 里是 #lang-toggle 自己的层，在新 CSS 里是包住它的 #corner-pills 的层，
+  // 由 resolve 按 CSS 版本换成选择器，排序结果仍返回标签，两个序列可以直接比较。
   const GLOBAL_ELEMENTS = [
     '#wallpaper-bg', '#wallpaper-dim', '.main-content', '#left-sidebar',
     '#folder-overlay', '#login-overlay', '#edit-overlay', '#clock-overlay',
     '#delete-overlay', '#delete-account-overlay', '#login-consent-overlay', '#icon-crop-overlay',
-    '#sync-conflict-overlay', '#lang-toggle', '#context-menu', '#app-toast', '#signin-notice',
+    '#sync-conflict-overlay', 'lang-toggle', '#context-menu', '#app-toast', '#signin-notice',
   ];
 
-  function sequence(cascadeFn, toNumber) {
+  const OLD_SELECTOR = (label) => (label === 'lang-toggle' ? '#lang-toggle' : label);
+  const NEW_SELECTOR = (label) => (label === 'lang-toggle' ? '#corner-pills' : label);
+
+  function sequence(cascadeFn, toNumber, resolve) {
     document.body.innerHTML = BODY_HTML;
     const all = [...document.body.querySelectorAll('*')];
     return GLOBAL_ELEMENTS
-      .map((sel) => {
+      .map((label) => {
+        const sel = resolve(label);
         const el = document.querySelector(sel);
         expect(el, sel).not.toBeNull();
         const hit = cascadeFn(el);
         expect(hit, sel).not.toBeNull();
-        return { sel, z: toNumber(hit), dom: all.indexOf(el) };
+        return { label, z: toNumber(hit), dom: all.indexOf(el) };
       })
       .sort((a, b) => a.z - b.z || a.dom - b.dom)
-      .map((x) => x.sel);
+      .map((x) => x.label);
   }
 
   it('全局层：旧值排一次序、新值排一次序，两个序列相同', () => {
-    const oldSeq = sequence((el) => oldCascade.cascade(el, 'z-index'), Number);
-    const newSeq = sequence((el) => cascade(el, 'z-index'), (v) => Number(cssZ(v)));
+    const oldSeq = sequence((el) => oldCascade.cascade(el, 'z-index'), Number, OLD_SELECTOR);
+    const newSeq = sequence((el) => cascade(el, 'z-index'), (v) => Number(cssZ(v)), NEW_SELECTOR);
     expect(newSeq).toEqual(oldSeq);
     // 序列本身不是空的、也没有元素被漏掉
     expect(oldSeq).toHaveLength(GLOBAL_ELEMENTS.length);
@@ -232,7 +235,7 @@ describe('z-index：先后顺序与 b733093 相同', () => {
 
   it('全局层：新值互不相同（不再靠 DOM 顺序打破平局）', () => {
     document.body.innerHTML = BODY_HTML;
-    const zs = GLOBAL_ELEMENTS.map((sel) => Number(cssZ(cascade(document.querySelector(sel), 'z-index'))));
+    const zs = GLOBAL_ELEMENTS.map((label) => Number(cssZ(cascade(document.querySelector(NEW_SELECTOR(label)), 'z-index'))));
     const kinds = new Set(zs);
     // 同一类弹窗成员（两个 base、两个 nested、四个 confirm）共用一个层，所以种类数 = 12
     expect(kinds.size).toBe(12);
