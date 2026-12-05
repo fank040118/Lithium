@@ -15,9 +15,9 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - A sync conflict is now shared between tabs: only the tab where you made the edit opens the dialog, other tabs show a "Sync conflict pending" notice at the bottom right (next to the language button), and the notice and dialog close everywhere as soon as one tab decides
 - Signing in or out in one tab now applies to all open tabs
 - Signing in for the first time on a device, or switching to another account, when that account has nothing in the cloud yet: you are now asked "Import this device's shortcuts into this account?" and can choose "Import current shortcuts" or "Decide later" instead of the shortcuts being uploaded silently. Nothing syncs until you choose, and an "Import pending" notice at the bottom right reopens the question. If you switched accounts, the choices are "Bring current shortcuts" or "Start blank". Devices that still hold only the default shortcuts are not asked
-- Data that could not be recognized (locally or in the cloud) is now backed up instead of silently dropped, the page keeps showing what could be read, and cloud sync is paused until you choose "Continue syncing" or "Not now" in the "Some data was not recognized" dialog. Unrecognized cloud data is never overwritten without that choice
+- Data that could not be recognized (locally or in the cloud) is now backed up (there is currently no way to restore a backup from the interface, see Known limitations) instead of silently dropped, the page keeps showing what could be read, and cloud sync is paused until you choose "Continue syncing" or "Not now" in the "Some data was not recognized" dialog. Unrecognized cloud data is never overwritten without that choice
 - If a save cannot be confirmed, a "Could not confirm the save" dialog offers "Save again" or "Ignore"; if the clocks were changed in another tab while you had the settings open, you are asked to "Overwrite" them or "Discard" your changes
-- Local data that cannot be read, or an extension background that is unavailable, now puts the page in read-only mode with a message instead of showing default data that could be saved over your own
+- When local data cannot be read, the page now shows a lasting read-only notice; before, you got a single toast and later edits were silently dropped. The same applies when the extension's background is unavailable, or when the extension was updated or reloaded and an old page has to be reloaded before it can save
 - Cloud data written by a newer version of Lithium is no longer read or overwritten: sync pauses and the sidebar asks you to update the extension; local data from a newer version likewise makes the page read-only
 - The sidebar sync status shows "Nothing in the cloud yet" for an account without cloud data (instead of "Syncing…" forever), and "Waiting for another tab to finish syncing…" while another tab is syncing
 
@@ -33,8 +33,7 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - Some buttons fell back to the browser's default font
 - The clock digits no longer shift in height when switching the interface language
 - A visible, idle tab no longer stays on "sync failed" after a network error: automatic uploads are retried, first after 1 second and then at growing intervals up to every 30 seconds
-- Several tabs open on the same account no longer each pop up their own conflict dialog for the same conflict
-- When refreshing the sign-in fails for good, you are now signed out with a "Your session expired" message
+- When the sign-in can no longer be refreshed (for example the account was deleted or its token was revoked), you are now signed out with a "Your session expired" message; previously automatic sync signed you out silently, and some of these cases left you signed in with sync failing
 
 ### Changed
 - Cloud sync now only starts in tabs you can see, and automatic uploads and pulls are skipped in hidden tabs
@@ -63,12 +62,12 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - CSS transitions follow the system "reduce motion" setting
 
 ### Known limitations
-- In rare cases (a stalled storage write or an expired lock lease causing one late write), a tab's save can overwrite an edit just made in another tab that has not been uploaded yet. The extension detects this and tells you to redo the change, but the overwritten edit cannot be recovered
-- When you switch to an account with an empty cloud and choose "Start blank", this cannot be undone from the interface. The previous local data is kept as a backup in local storage, but there is currently no way to restore it
+- In rare cases (a brief stall in the extension's background causing one late write), a tab's save can overwrite an edit just made in another tab that has not been uploaded yet. The extension detects this and tells you to redo the change, but the overwritten edit cannot be recovered
+- Backups of unrecognized data (local or cloud) and of the local data replaced when you choose "Start blank" are kept only in local storage, and there is currently no way to restore them from the interface. As a result, "Start blank" cannot be undone from the interface
 
 ### Notes
-- Local data, sign-in and sync state moved from the old `startpage_*`, `_fb_*` and related keys to new `lithium_*` records; the migration runs automatically on the first open and the old keys are left in place for one release. Downgrading to 1.0.4 is possible, but 1.0.4 does not read the new records and treats the device like a different one
-- Uploads now include a `format_version` field in the cloud document. If you self-host the Firestore backend, publish rules that allow `format_version` (an integer of at least 1) before releasing, otherwise every upload is rejected with 403 and sync shows as failed (no data is lost)
+- Local data, sign-in and sync state moved from the old `startpage_*`, `_fb_*` and related keys to new `lithium_*` records; the migration runs automatically on the first open and most old keys are left in place for one release. Downgrading to 1.0.4 is possible, but changes made in this version are not visible in 1.0.4 and may show up as sync conflicts
+- Uploads now include a `format_version` field in the cloud document. If you self-host the Firestore backend, publish rules that allow `format_version` (an integer of at least 1) before upgrading, otherwise every upload is rejected with 403 and sync shows as failed (no data is lost)
 - The extension now ships a background script (service worker in Chrome, background script in Firefox) that coordinates tabs, and requires Chrome 102 or newer and Firefox 115 or newer
 
 ## [1.0.4] - 2026-10-18
