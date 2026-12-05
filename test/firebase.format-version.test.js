@@ -2,10 +2,9 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import { seedStoreRecords } from './helpers/seedStoreRecords.js';
 import * as S from './characterization/support.js';
 
-// Stage 3b Task 5 (spec D25, §6.5 row "云端 format_version 更高", §8.3, §8.4, appendix A; addendum A5-1,
-// A5-2): the upload body carries format_version 1; a cloud document without it is version 1; a higher
+// The upload body carries format_version 1; a cloud document without it is version 1; a higher
 // one is neither landed nor overwritten, and pauses this session's sync with a notice (memory only, judged
-// again after a session change or a reload). Plus the synthesized-cid echo-back (stage 2, A5-1) end to end
+// again after a session change or a reload). Plus the synthesized-cid echo-back (a landing reshaped by normalization) end to end
 // on the sync record. Pages of one profile against the cloud double, real store and broker, fake clock.
 vi.setConfig({ testTimeout: 30000 });
 
@@ -42,7 +41,7 @@ async function signedInPages(n, { items = [L1, L2], formatVersion } = {}) {
 // Another device's write (a newer build when formatVersion > 1; 1.0.4 when it is left out).
 const otherDeviceWrites = (world, items, opts) => world.cloud.setDoc(S.UID, S.docFields(items), opts);
 
-describe('format_version in the upload body (D25, §8.4)', () => {
+describe('format_version in the upload body', () => {
   it('upload body carries format_version 1', async () => {
     const { world, pages: [a] } = await signedInPages(1);
     const req0 = world.cloud.requests.length;
@@ -58,7 +57,7 @@ describe('format_version in the upload body (D25, §8.4)', () => {
   });
 });
 
-describe('a cloud document without format_version is version 1 (D25, §8.3)', () => {
+describe('a cloud document without format_version is version 1', () => {
   it('cloud without format_version is treated as 1', async () => {
     const { world, pages: [a] } = await signedInPages(1);
     otherDeviceWrites(world, [L1, L2, L3]);
@@ -105,7 +104,7 @@ describe('a cloud document without format_version is version 1 (D25, §8.3)', ()
   });
 });
 
-describe('a cloud format_version higher than this build pauses sync (D25, §6.5)', () => {
+describe('a cloud format_version higher than this build pauses sync', () => {
   it('cloud format_version 2 pauses sync without landing, uploading or a conflict', async () => {
     const { world, pages: [a] } = await signedInPages(1);
     const syncBefore = storedSync(world);
@@ -147,7 +146,7 @@ describe('a cloud format_version higher than this build pauses sync (D25, §6.5)
     expect(opsSince(world, req0)).toEqual([]);
     expect(a.run('_manualUploadToast({ skipped: true, reason: "format-too-new" })'))
       .toEqual({ key: 'store.toast.cloudFormatTooNew', kind: 'error' });
-    // The upload's own refusal, not only the dequeue guard's (A5-2): _pushCore checks the flag too.
+    // The upload's own refusal, not only the dequeue guard's: _pushCore checks the flag too.
     expect(await S.runSettled(world, a, `(async () => {
       const ctx = { alive: () => true, sessionId: _sessionId, epoch: _authEpoch };
       return _pushCore(ctx, { precondition: { exists: false } });
@@ -218,7 +217,7 @@ describe('a cloud format_version higher than this build pauses sync (D25, §6.5)
     expect(cloudNames(world)).toEqual(['Newer']);
   });
 
-  // Task 5 review m1: Upload is refused while paused, so the conflict hint ("click Upload to choose
+  // Upload is refused while paused, so the conflict hint ("click Upload to choose
   // again") and its styling would point at an action that cannot run; the pause notice shows instead.
   it('a pending conflict shows the pause notice, without the conflict hint or styling, while paused', async () => {
     const { world, pages: [a] } = await signedInPages(1);
@@ -239,7 +238,7 @@ describe('a cloud format_version higher than this build pauses sync (D25, §6.5)
     expect(statusText(a)).toBe(a.run("t('sidebar.sync.status.formatTooNew')"));
     expect(statusEl.classList.contains('is-conflict')).toBe(false);
     expect(hint.classList.contains('hidden')).toBe(true);
-    // Stage 4 Task 2 (A2-7, Task 1 review ruling): the pill follows the hint.
+    // The pill follows the hint.
     expect(a.document.getElementById('sync-pending-pill').classList.contains('hidden')).toBe(true);
 
     // Lifted (a supported version read again): the conflict shows as before.
@@ -253,7 +252,7 @@ describe('a cloud format_version higher than this build pauses sync (D25, §6.5)
     expect(a.document.getElementById('sync-pending-pill').classList.contains('hidden')).toBe(false);
   });
 
-  // Task 5 review m2: the pause is lifted only by a read that shows a supported version or no document.
+  // The pause is lifted only by a read that shows a supported version or no document.
   it('a 404 lifts the pause', async () => {
     const { world, pages: [a] } = await signedInPages(1);
     otherDeviceWrites(world, [L1, L2, L3], { formatVersion: 2 });
@@ -390,7 +389,7 @@ describe('a cloud format_version higher than this build pauses sync (D25, §6.5)
   });
 });
 
-describe('synthesized-cid echo-back (A5-1, spec §17 row 27): end to end on the sync record', () => {
+describe('synthesized-cid echo-back: end to end on the sync record', () => {
   it('normalized landing becomes a dirty descendant and uploads the canonical form once', async () => {
     const { world, pages: [a] } = await signedInPages(1);
     // A lossless reshape: the cloud item lacks size (normalizes to 1x1), and an out-of-range column count.

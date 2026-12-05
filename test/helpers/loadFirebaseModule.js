@@ -4,10 +4,9 @@ import path from 'node:path';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FIREBASE_SRC = readFileSync(path.join(__dirname, '../../firebase.js'), 'utf8');
-// Loaded first, as on the page (newtab.html); firebase.js delegates to it from
-// stage 1 Task 5.
+// Loaded first, as on the page (newtab.html); firebase.js delegates to it.
 const NORMALIZE_SRC = readFileSync(path.join(__dirname, '../../store-normalize.js'), 'utf8');
-// Also loaded before firebase.js on the page: the record helpers (descends, stage 2 Task 13) and the
+// Also loaded before firebase.js on the page: the record helpers (descends) and the
 // sync view mapping the globals store double reads and writes through (globalsStore.js).
 const RECORDS_SRC = readFileSync(path.join(__dirname, '../../store-records.js'), 'utf8');
 const MIGRATE_SRC = readFileSync(path.join(__dirname, '../../store-migrate.js'), 'utf8');
@@ -115,7 +114,8 @@ const EXPORTED_NAMES = [
   // Follows a stored pending outside a task (the passive close of the pill / dialog tests).
   '_followStoredPending',
   'fbInit',
-  // The D19 filter and its readers (the mirror, D5c).
+  // The filter that keeps only the pending / hold of the current (uid, sessionId), and its readers
+  // (the mirror, and the check that another page's sync record may be adopted).
   '_ownPending',
   '_mirrorOwnPending',
   '_d5cHolds',

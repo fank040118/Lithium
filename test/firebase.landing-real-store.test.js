@@ -8,9 +8,9 @@ import { unloadStoreModule } from './helpers/loadStoreModule.js';
 import { seedStoreRecords, defaultFields } from './helpers/seedStoreRecords.js';
 import { createInProcessLockClient } from './helpers/inProcessLockClient.js';
 
-// firebase.js's landing against the REAL store (stage 2 Task 11a review, test Importants 1 and 3):
-// the local-changed re-judge (_afterLocalChanged), the non-ok replace mapping (_landingNotWritten),
-// the landing's single sync view write (R-T11d's dual baseline retired) and the dirty-descendant landing. "Another
+// firebase.js's landing against the REAL store: the local-changed re-judge (_afterLocalChanged), the
+// non-ok replace mapping (_landingNotWritten), the landing's single sync view write and the
+// dirty-descendant landing. "Another
 // page" writes lithium_data (and its sync view) straight into the shared storage, as a commit or a
 // landing on another tab would; this page only sees it through the store's locked re-read.
 
@@ -37,9 +37,9 @@ function otherPageWrites(storage, f, { synced = false } = {}) {
 }
 
 // Signed in, clean, the real store loaded over LOCAL_ITEMS (synced: syncedCid is its cid). `onGet(n)`
-// runs before the n-th GET answers. `onDecide(n)` runs right after the n-th pull's landing read (stage
-// 3b A2-6: one readConsistent of lithium_data and the sync view; the second such read after the GET,
-// the first being the §8 re-read): a write made there is one this page has not seen when it judges,
+// runs before the n-th GET answers. `onDecide(n)` runs right after the n-th pull's landing read (one
+// readConsistent of lithium_data and the sync view; the second such read after the GET,
+// the first being the early guard re-read): a write made there is one this page has not seen when it judges,
 // so its replace() is local-changed.
 async function boot(fb, { docFields = fields(CLOUD_ITEMS), onGet = () => {}, onDecide = null, patch, lockClient } = {}) {
   const net = { gets: 0, patches: [] };
@@ -92,7 +92,7 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
-describe('local-changed re-judge (_afterLocalChanged; review #2 m8, #3 m6)', () => {
+describe('local-changed re-judge (_afterLocalChanged)', () => {
   it('another page landed the same cloud content: adopted, no second landing, no conflict', async () => {
     const fb = loadFirebaseModule();
     let otherCid;
@@ -148,9 +148,9 @@ describe('local-changed re-judge (_afterLocalChanged; review #2 m8, #3 m6)', () 
     expect(fb._syncErrorToastKey('local-changed')).toBe('store.toast.busy');
   });
 
-  // Stage 2 Task 13: the record on display is landed again as a dirty descendant of this cloud
+  // The record on display is landed again as a dirty descendant of this cloud
   // version (syntheticCloud), so the local value is re-uploaded without a compare.
-  it('equal but a field skipped by the cloud: adopted, the local value re-uploaded, not marked synced (I8)', async () => {
+  it('equal but a field skipped by the cloud: adopted, the local value re-uploaded, not marked synced', async () => {
     const fb = loadFirebaseModule();
     const docFields = fields(CLOUD_ITEMS);
     delete docFields.clocks; // the cloud has no opinion on clocks
@@ -172,7 +172,7 @@ describe('local-changed re-judge (_afterLocalChanged; review #2 m8, #3 m6)', () 
     expect(record.anc).toContain(syncedCid);
   });
 
-  it('equal only after normalization (a lossless cloud reshape): the canonical form is re-uploaded (review Minor d)', async () => {
+  it('equal only after normalization (a lossless cloud reshape): the canonical form is re-uploaded', async () => {
     const fb = loadFirebaseModule();
     let otherCid;
     const { storage } = await boot(fb, {
@@ -187,7 +187,7 @@ describe('local-changed re-judge (_afterLocalChanged; review #2 m8, #3 m6)', () 
   });
 });
 
-describe('a landing that is not written (_landingNotWritten; addendum A row 1)', () => {
+describe('a landing that is not written (_landingNotWritten)', () => {
   it('lock-timeout: storage-unavailable, nothing written, baseline not adopted', async () => {
     const fb = loadFirebaseModule();
     const lockClient = createInProcessLockClient({ setTimeout: realSetTimeout, clearTimeout: realClearTimeout, waitTimeout: 30 });
@@ -252,7 +252,7 @@ describe('a landing that is not written (_landingNotWritten; addendum A row 1)',
   });
 });
 
-describe('the landing write (R-T11d retired by Task 13 / F8, D5a)', () => {
+describe('the landing write', () => {
   it('the sync view goes with the data in one set; no separate legacy baseline write', async () => {
     const fb = loadFirebaseModule();
     const { storage } = await boot(fb);
@@ -286,7 +286,7 @@ describe('the landing write (R-T11d retired by Task 13 / F8, D5a)', () => {
     expect(record.anc).toEqual([record.cid, syncedCid]);
     expect(fb._isDirty()).toBe(true);
 
-    // The lock double runs on real timers (the upload now waits for the sync lock, stage 3b A2-1).
+    // The lock double runs on real timers (the upload now waits for the sync lock).
     for (let i = 0; i < 50 && net.patches.length === 0; i += 1) {
       await vi.advanceTimersByTimeAsync(100);
       await new Promise((resolve) => { realSetTimeout(resolve, 2); });

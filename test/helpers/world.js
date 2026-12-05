@@ -10,7 +10,7 @@ import { seededRandom, hashString } from './seededRandom.js';
 
 export { seededRandom };
 
-// Multi-page world (spec §10.1): several extension pages (JSDOM, classic scripts executed through
+// Multi-page world: several extension pages (JSDOM, classic scripts executed through
 // node:vm so top-level let/const are shared like in a browser) plus an optional background vm
 // context, all on one fake clock, one chrome.storage double and one runtime port double.
 //
@@ -36,7 +36,7 @@ const SUBTLE_METHODS = [
   'importKey', 'exportKey', 'wrapKey', 'unwrapKey',
 ];
 const BACKGROUND_FILE = 'background.js';
-const NO_BACKGROUND = 'background.js not present (stage 2)';
+const NO_BACKGROUND = 'background.js not present';
 
 function readRoot(name) {
   return fs.readFileSync(path.join(ROOT, name), 'utf8');
@@ -46,7 +46,7 @@ function newtabDocument() {
   return new JSDOM(readRoot('newtab.html')).window.document;
 }
 
-// Resolved on every call so scripts added to newtab.html by later stages are picked up.
+// Resolved on every call so scripts added to newtab.html later are picked up.
 export function readNewtabScripts() {
   const doc = newtabDocument();
   return [...doc.querySelectorAll('script[src]')].map((s) => s.getAttribute('src'));
@@ -330,7 +330,7 @@ export function createWorld({
       hide: () => setVisibility('hidden'),
       show: () => setVisibility('visible'),
       // Chrome closes a page's extension ports on bfcache entry: the background hears at once, the
-      // page only on restore (E3 decides Firefox: pass false).
+      // page only on restore (whether Firefox does the same is not assumed here: pass false to keep the ports).
       bfcacheLeave({ disconnectPorts = true } = {}) {
         pageTransition('pagehide');
         // Frozen first so the page's own onDisconnect is held and runs on thaw, before pageshow.
@@ -354,7 +354,7 @@ export function createWorld({
     return { source: fs.readFileSync(file, 'utf8'), filename: file };
   }
 
-  // Service-worker globals real background code may use (stage 2 broker).
+  // Service-worker globals real background code may use (the lock broker).
   function installWorkerGlobals(sandbox, id, recordError) {
     Object.assign(sandbox, {
       URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal,
@@ -441,8 +441,8 @@ export function createWorld({
     session.restartBrowser();
   }
 
-  // A page connecting while no background runs wakes it after coldStartMs (fake clock). Stage 0 has
-  // no background.js, so without a source remembered from startBackground({ source }) the wake is a
+  // A page connecting while no background runs wakes it after coldStartMs (fake clock). Without a background.js
+  // file and without a source remembered from startBackground({ source }), the wake is a
   // no-op: the connect simply stays pending until a test calls startBackground() itself.
   // While blockBackgroundStart() is in effect (or coldStartMs is Infinity) the wake never starts it;
   // unblockBackgroundStart() starts it after coldStartMs if a connect is still waiting.

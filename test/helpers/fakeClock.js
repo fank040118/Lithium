@@ -1,7 +1,7 @@
 import vm from 'node:vm';
 
 // Deterministic clock shared by every simulated extension context (pages + background).
-// Imitates spec §10.1: a frozen page does not run any task while its clock keeps moving,
+// Imitates real browsers: a frozen page does not run any task while its clock keeps moving,
 // and backlogged callbacks are delivered on thaw in a caller-chosen order.
 //
 // Delivery labels used by the doubles (pass them to thaw({ order })):
@@ -222,7 +222,7 @@ export function createFakeClock({
       return promise;
     },
 
-    // Page-visible settlement (spec §10.1): returns a promise for `ctxId` that settles like
+    // Page-visible settlement: returns a promise for `ctxId` that settles like
     // `backend` does, but only through deliver(ctxId, label): a frozen context runs no continuation
     // until thaw (whose `order` can place it), a discarded one never. settle() itself does not
     // track: whoever owns the backend work tracks it (clock.track), so quiesce() waits for the

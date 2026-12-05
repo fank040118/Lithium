@@ -1,4 +1,4 @@
-// Stage 3b A2-4: the store's sync view writers (replace, updateSync, resetToDefaults) require the
+// The store's sync view writers (replace, updateSync, resetToDefaults) require the
 // calling sync task's sync lock grant. Tests that call them directly, as the task they stand in for
 // would, go through `granted(store)`: a call without a syncGrant runs under store.withSyncLock and
 // passes its grant (a call that names one, null included, is passed through unchanged).

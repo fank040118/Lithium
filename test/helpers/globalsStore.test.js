@@ -4,8 +4,7 @@ import { loadStoreModule, unloadStoreModule } from './loadStoreModule.js';
 import { installGlobalsStore } from './globalsStore.js';
 import { authRecord, syncRecord } from './seedStoreRecords.js';
 
-// The globals store double follows the real store on what firebase.js relies on (stage 4 Task 0,
-// plan addendum B-6; store-s3b-minors.md items 4): a mutator's result merges over the read view
+// The globals store double follows the real store on what firebase.js relies on (a mutator's result merges over the read view
 // (LithiumMigrate.mergeSyncView), a pending of another session is not written, every new session
 // clears the pending, a later-schema sync record freezes it like newer data, and pageId().
 
@@ -42,7 +41,7 @@ afterEach(() => {
 
 const stored = () => chrome._data.lithium_sync;
 
-describe('globalsStore merges like the real store (B-6)', () => {
+describe('globalsStore merges like the real store', () => {
   it('an updateSync mutator that leaves fields out keeps them; an explicit null clears', async () => {
     expect((await store.updateSync(() => ({ baseline: { kind: 'absent' } }), { sessionId: 's1', syncGrant: GRANT })).status).toBe('ok');
     expect(stored()).toMatchObject({ baseline: { kind: 'absent' }, baseUid: 'u1', syncedCid: 'c2', inflight: [ENTRY], pending: pending() });
@@ -57,7 +56,7 @@ describe('globalsStore merges like the real store (B-6)', () => {
     expect(stored()).toMatchObject({ baseline: { kind: 'known', raw: RAW }, baseUid: 'u1', inflight: [ENTRY], pending: pending() });
   });
 
-  // Task 0 review minor 6: as the real store (store-cloud-writes.js), a sync callback result that is
+  // As the real store (store-cloud-writes.js), a sync callback result that is
   // not a plain object is kept as is and refused, with nothing written.
   it('a replace sync callback that returns no object is refused and writes nothing', async () => {
     const before = { ...chrome._data };
@@ -80,7 +79,7 @@ describe('globalsStore merges like the real store (B-6)', () => {
   });
 });
 
-describe('globalsStore.updateAuth clears the pending like the real store (B-4)', () => {
+describe('globalsStore.updateAuth clears the pending like the real store', () => {
   it('a sign-in to another uid clears the pending and flags the baseline Unknown', async () => {
     const r = await store.updateAuth({ ...ACCOUNT, uid: 'u2' }, { expectSessionId: 's1', newSession: true });
     expect(r.status).toBe('ok');

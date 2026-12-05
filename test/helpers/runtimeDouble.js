@@ -1,5 +1,5 @@
 // chrome.runtime port double (connect / onConnect / Port) shared by every simulated context.
-// Imitates the real-browser behaviour that spec §10.1 / T2 / T4 rely on:
+// Imitates the real-browser behaviour that the store's lock and event handling rely on:
 //  - messages are JSON-cloned and handed to the peer only through clock.deliver, so a frozen
 //    context holds them ('port-message') and the disconnect event ('port-disconnect') in order;
 //  - the side that calls disconnect() never receives its own onDisconnect;

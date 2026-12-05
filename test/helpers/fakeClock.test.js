@@ -260,7 +260,7 @@ describe('createFakeClock', () => {
     expect(vm.runInContext('new Date().getTime()', sandbox)).toBe(clock.wall());
   });
 
-  it('clearTimeout from a thaw-drained callback cancels the already re-queued timer run (I2)', async () => {
+  it('clearTimeout from a thaw-drained callback cancels the already re-queued timer run', async () => {
     const clock = createFakeClock();
     const log = [];
     const id = clock.setTimeout(() => log.push('heartbeat-fired'), 10, 'p');
@@ -284,7 +284,7 @@ describe('createFakeClock', () => {
     expect(log).toEqual(['disconnect']);
   });
 
-  it('an infinite delay is rejected by clock.setTimeout; later(fn, Infinity) never runs (I4)', async () => {
+  it('an infinite delay is rejected by clock.setTimeout; later(fn, Infinity) never runs', async () => {
     const clock = createFakeClock();
     expect(() => clock.setTimeout(() => {}, Infinity)).toThrow(/never/);
     let ran = false;
@@ -310,14 +310,14 @@ describe('createFakeClock', () => {
     expect(log).toEqual(['inf', 'neg', 'big', 'ok']);
   });
 
-  it('quiesce throws a clear error instead of spinning on a never-settling tracked promise (m2)', async () => {
+  it('quiesce throws a clear error instead of spinning on a never-settling tracked promise', async () => {
     const clock = createFakeClock();
     const forever = () => clock.track(new Promise((r) => setImmediate(r)).then(forever));
     forever();
     await expect(clock.flush()).rejects.toThrow(/not quiescent/);
   }, 30000);
 
-  it('discard drops queued, held and future deliveries and timers of a dead context (I1)', async () => {
+  it('discard drops queued, held and future deliveries and timers of a dead context', async () => {
     const clock = createFakeClock();
     const log = [];
     clock.deliver('p', 'port-message', () => log.push('queued'));
@@ -334,7 +334,7 @@ describe('createFakeClock', () => {
     expect(clock.isDiscarded('p')).toBe(true);
   });
 
-  it('settle hands the outcome to the context through deliver and is held while frozen (C1)', async () => {
+  it('settle hands the outcome to the context through deliver and is held while frozen', async () => {
     const clock = createFakeClock();
     const log = [];
     clock.freeze('p');
@@ -356,7 +356,7 @@ describe('createFakeClock', () => {
     expect(log).toEqual(['late']);
   });
 
-  it('a throwing delivery is recorded and does not abort the drain or reject flush (I6)', async () => {
+  it('a throwing delivery is recorded and does not abort the drain or reject flush', async () => {
     const clock = createFakeClock();
     const log = [];
     clock.deliver('p', 'port-message', () => { throw new Error('boom'); });

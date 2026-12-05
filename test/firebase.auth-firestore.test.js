@@ -8,7 +8,7 @@ import { installGlobalsStore } from './helpers/globalsStore.js';
 import { authRecord, syncRecord } from './helpers/seedStoreRecords.js';
 import { installUiMocks } from './helpers/uiMocks.js';
 
-// Stage 3a Task 2: auth lives in lithium_auth, read through the store (here the globals store
+// Auth lives in lithium_auth, read through the store (here the globals store
 // double's readAuth / updateAuth). A mock storage holding that record, installed with the double.
 function authStorage(auth = {}, extra = {}) {
   const storage = createMockChromeStorage({ lithium_auth: authRecord({ uid: 'user-1', ...auth }), ...extra });
@@ -165,7 +165,7 @@ describe('_loadAuth', () => {
     expect(fb.fbGetEmail()).toBe('user@example.com');
   });
 
-  // Global Constraints (D20): past the migration nothing reads the legacy auth keys.
+  // Past the migration nothing reads the legacy auth keys.
   it('ignores the legacy auth keys', async () => {
     const fb = loadFirebaseModule();
     globalThis.chrome = createMockChromeStorage({
@@ -216,7 +216,7 @@ describe('_loadAuth', () => {
 });
 
 describe('_clearAuth', () => {
-  // Stage 3a Task 2 (A2-8): one updateAuth writes the signed-out record with the Unknown baseline
+  // One updateAuth writes the signed-out record with the Unknown baseline
   // (CAS on the session), then the legacy keys are removed; firebase.js touches no storage.
   it('signs out through updateAuth with a CAS on the session and marks the stored baseline Unknown', async () => {
     const fb = loadFirebaseModule();
@@ -402,7 +402,7 @@ describe('_getToken', () => {
     await fb._loadAuth();
     const result = await fb._getToken();
     expect(result).toBe('fresh-id-token');
-    // A rotated refresh token is stored in the same session (A2-4).
+    // A rotated refresh token is stored in the same session.
     expect(storage._data.lithium_auth).toMatchObject({ refresh: 'refreshed-refresh-token', sessionId: 'seed-session', seq: 2 });
   });
 
@@ -465,7 +465,7 @@ describe('_getToken', () => {
     expect(fb.fbIsSignedIn()).toBe(false);
   });
 
-  // A2-5 (todos/refresh-token-fatal-codes.md): the code leading the message, matched exactly.
+  // The code leading the message is matched exactly.
   it.each([
     ['revoked refresh token signs out', 'INVALID_REFRESH_TOKEN', false],
     ['USER_NOT_FOUND signs out', 'USER_NOT_FOUND', false],
@@ -857,7 +857,7 @@ describe('_fsGet', () => {
 });
 
 // _fsSet sends one prepared PATCH: the caller passes the url (with its
-// precondition), the token and the body (see _pushCore's I4 block).
+// precondition), the token and the body (see the payload re-read block in _pushCore).
 function fsSetArgs(fb, body = '{"fields":{}}') {
   return {
     url: fb._docUrl() + fb._preconditionQuery({ updateTime: '2023-12-31T00:00:00.000000Z' }),
@@ -951,7 +951,7 @@ describe('_fsSet', () => {
   it('a signed-out upload rejects not-signed-in without fetching', async () => {
     const fb = loadFirebaseModule();
     globalThis.chrome = createMockChromeStorage({});
-    // The §8 re-read goes through the store's sync view (stage 2 Task 14).
+    // The re-read goes through the store's sync view.
     installGlobalsStore();
     let fetchCalls = 0;
     globalThis.fetch = async () => {
@@ -969,7 +969,7 @@ describe('_fsSet', () => {
       .rejects.toMatchObject({ code: 'not-signed-in' });
 
     // Queued, the dequeue guard stops it first: the empty store has no auth
-    // key, which spec §7.3 step 3 reports before the sign-in state.
+    // record, which the guard reports as a cleared baseline before it gets to the sign-in state.
     const run = fb._enqueueSync({
       kind: 'upload',
       auto: false,
@@ -1007,7 +1007,7 @@ describe('_fsSet', () => {
       clocks: fb._toFV(JSON.stringify(snap.clocks)),
       grid_columns: fb._toFV(5),
       updated_at: fb._toFV(123),
-      // Stage 3b Task 5 (D25, §8.4): an integer, so the rules' `is int` check passes (appendix A).
+      // An integer, so the Firestore rules' `is int` check passes.
       format_version: { integerValue: '1' },
     });
   });
@@ -1034,7 +1034,7 @@ describe('fbSignIn', () => {
     expect(fb.fbIsSignedIn()).toBe(true);
     expect(fb.fbGetEmail()).toBe('user@example.com');
     expect(fb.fbIsEmailVerified()).toBe(true);
-    // Stage 3a Task 2: a new session in lithium_auth, CAS on "no session" (A2-3).
+    // A new session in lithium_auth, compare-and-swap on "no session".
     expect(globalThis.LithiumStore.calls.updateAuth).toEqual([{
       next: { uid: 'uid-1', refresh: 'rt-123', email: 'user@example.com', emailVerified: true },
       expectSessionId: null, newSession: true,
@@ -1043,7 +1043,7 @@ describe('fbSignIn', () => {
     expect(storage._data).not.toHaveProperty('_fb_refresh');
   });
 
-  // A2-3: a sign-in whose auth write is refused keeps the session the page had and says why.
+  // A sign-in whose auth write is refused keeps the session the page had and says why.
   it.each([
     ['session-changed', 'session-changed'],
     ['read-only', 'storage-read-only'],
@@ -1069,8 +1069,8 @@ describe('fbSignIn', () => {
   });
 
   // The login form: a sign-in the store refused for a lock reason says so on the error line,
-  // not the generic "not saved" (s3a m6); a sign-in that ends following another page's session
-  // closes the overlay it was typed into, unless the followed account still has to verify (m7).
+  // not the generic "not saved"; a sign-in that ends following another page's session
+  // closes the overlay it was typed into, unless the followed account still has to verify.
   describe('the login form after a refused sign-in write', () => {
     async function openLoginForm(initialAuth) {
       const fb = loadFirebaseModule();

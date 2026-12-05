@@ -15,15 +15,15 @@ import {
 } from './helpers/setupSignedInFirebase.js';
 import { canonLink } from './helpers/canonicalItems.js';
 
-// Canonical fixtures (canonLink items, grid 8 on both sides): since stage 1 Task 5 firebase.js
-// compares and lands through LithiumNormalize (spec §4.6) instead of an identity fallback when
+// Canonical fixtures (canonLink items, grid 8 on both sides): firebase.js
+// compares and lands through LithiumNormalize instead of an identity fallback when
 // app.js is not loaded, so a reshaped value would be re-uploaded.
 async function setupSignedInFirebase(fb, options) {
   const result = await setupSignedInFirebaseBase(fb, { gridColumns: 8, ...options });
   return result;
 }
 
-// Spec §3.1 I3/I4, §5.3, §6.1: every PATCH carries a Firestore precondition
+// Every PATCH carries a Firestore precondition
 // taken from the cloud baseline in the same synchronous block as the payload;
 // an Unknown baseline is first established by a baseline pull.
 
@@ -70,7 +70,7 @@ async function flush() {
 }
 
 // Local state with one unsynced edit, without arming the debounce timer.
-// (Stage 2 Task 13: different globals are a new cid against the synced one.)
+// (Different globals are a new cid against the synced one.)
 async function seedDirty(fb, storage, items = [canonLink('local')]) {
   globalThis.items = items;
 }
@@ -175,7 +175,7 @@ describe('precondition helpers', () => {
   });
 });
 
-describe('I3: every PATCH carries a precondition', () => {
+describe('every PATCH carries a precondition', () => {
   it.each([
     '2024-06-02T00:00:00.123Z',
     '2024-06-02T00:00:00.123456Z',
@@ -220,7 +220,7 @@ describe('I3: every PATCH carries a precondition', () => {
   });
 });
 
-describe('§5.3 baseline pull for an Unknown baseline', () => {
+describe('baseline pull for an Unknown baseline', () => {
   it('GET 404 → PATCH with exists=false', async () => {
     const fb = loadFirebaseModule();
     const { log, patches, routes } = recordingRoutes();
@@ -325,7 +325,7 @@ describe('§5.3 baseline pull for an Unknown baseline', () => {
   });
 });
 
-describe('§6.1 error classification', () => {
+describe('error classification', () => {
   const patchArgs = (fb) => ({
     url: fb._docUrl() + fb._preconditionQuery({ exists: false }),
     token: 'tok',
@@ -367,7 +367,7 @@ describe('§6.1 error classification', () => {
   });
 });
 
-describe('I4: the synchronous block after the last await', () => {
+describe('the synchronous block after the last await', () => {
   it('a session switch during the token refresh sends no PATCH', async () => {
     const fb = loadFirebaseModule();
     const tokenGate = deferred();
@@ -448,7 +448,7 @@ describe('I4: the synchronous block after the last await', () => {
   });
 });
 
-describe('Review Focus 4: an unpersisted baseline is never used as a precondition', () => {
+describe('an unpersisted baseline is never used as a precondition', () => {
   it('after the baseline write fails, the next PATCH still sends the old baseline', async () => {
     const fb = loadFirebaseModule();
     const { patches, routes } = recordingRoutes();
@@ -457,14 +457,14 @@ describe('Review Focus 4: an unpersisted baseline is never used as a preconditio
     const local = storage.storage.local;
     const realSet = local.set;
     // The second sync write of the upload fails: the adoption after the PATCH (the first is the
-    // write before it, stage 3b A2-8).
+    // write before it).
     let syncWrites = 0;
     local.set = async (values) => {
       if ('lithium_sync' in values && (syncWrites += 1) === 2) throw new Error('quota');
       return realSet(values);
     };
 
-    // The store's sync view write failed (stage 2 ruling F8: written through updateSync).
+    // The store's sync view write failed (written through updateSync).
     await expect(fb.syncToCloud()).rejects.toMatchObject({ code: 'storage-unavailable' });
     expect(fb._getCloudBaseline().baseline).toMatchObject({ raw: SEED_UPDATE_TIME });
 
@@ -498,7 +498,7 @@ function watchHookAfterWrites(storage) {
   return state;
 }
 
-describe('§6.2 recovery pull after a failed precondition', () => {
+describe('recovery pull after a failed precondition', () => {
   it('auto upload, cloud differs and local is dirty → conflict, hook last, no toast', async () => {
     const fb = loadFirebaseModule();
     globalThis.showToast = vi.fn();
@@ -519,7 +519,7 @@ describe('§6.2 recovery pull after a failed precondition', () => {
     expect(hook.setCallsAtHook).toEqual([hook.setCalls]);
     expect(fb._isDirty()).toBe(true);
     expect(globalThis.showToast).not.toHaveBeenCalled();
-    // The conflict leaves the baseline as it was (upload-precondition-followups §1.2 (c)).
+    // The conflict leaves the baseline as it was.
     expect(fb._getCloudBaseline().baseline).toMatchObject({ kind: 'known', raw: SEED_UPDATE_TIME });
     expect(storedBaselineRaw(storage)).toBe(SEED_UPDATE_TIME);
   });
@@ -655,7 +655,7 @@ describe('§6.2 recovery pull after a failed precondition', () => {
     expect(preconditionOf(patches[1].url)).toEqual({ exists: 'false' });
     expect(patchedItems(patches[1])).toEqual([canonLink('local')]);
   });
-  // upload-precondition-followups §1.2 (a): the recovery GET failing on the network.
+  // The recovery GET failing on the network.
   it('a recovery GET network failure rejects with the baseline unchanged, still dirty, one PATCH', async () => {
     const fb = loadFirebaseModule();
     const { log, routes } = recordingRoutes({
@@ -672,7 +672,7 @@ describe('§6.2 recovery pull after a failed precondition', () => {
     expect(fb._isDirty()).toBe(true);
   });
 
-  // upload-precondition-followups §1.2 (b): a session change while the recovery GET is in flight.
+  // A session change while the recovery GET is in flight.
   it('a session change during the recovery GET ends session-changed with zero writes', async () => {
     const fb = loadFirebaseModule();
     let storage;
@@ -710,7 +710,7 @@ describe('§6.2 recovery pull after a failed precondition', () => {
   });
 });
 
-describe('§7.5 round limits within one hold', () => {
+describe('round limits within one hold', () => {
   it('worst path: baseline GET, PATCH, recovery GET, retry PATCH → retry-exhausted', async () => {
     const fb = loadFirebaseModule();
     const EMPTY_TS_2 = '2024-06-02T13:00:00.111111Z';
@@ -795,7 +795,7 @@ describe('§7.5 round limits within one hold', () => {
     expect(log).toEqual(['PATCH', 'GET']);
     expect(fb.fbGetSyncConflict()).not.toBeNull();
 
-    // Path 7 from a fresh session state: Unknown baseline, no pending conflict (stage 4: the pending
+    // Path 7 from a fresh session state: Unknown baseline, no pending conflict (the pending
     // is stored, and a reset only drops this page's mirror, so it is cleared in storage too).
     fb._resetSession();
     patchStoredSync(storage, { pending: null });

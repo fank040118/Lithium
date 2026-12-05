@@ -339,7 +339,7 @@ describe('_handleSyncBtn', () => {
     });
     mountAuthDom();
     globalThis._updateSyncUI = vi.fn();
-    // Stage 1 Task 5: the firewall signal is LithiumStore.status().readOnly (spec §4.6).
+    // The firewall signal is LithiumStore.status().readOnly.
     globalThis.LithiumStore = {
       status: () => ({ load: 'read-failed', readOnly: true, readOnlyReason: 'read-failed', quarantined: false }),
     };
@@ -387,7 +387,7 @@ describe('_handleSyncBtn', () => {
   });
 });
 
-describe('_handleSyncBtn result mapping (spec §5.4)', () => {
+describe('_handleSyncBtn result mapping', () => {
   function arrange() {
     const { showToast } = installUiMocks();
     const fb = loadFirebaseModule();
@@ -1140,9 +1140,9 @@ describe('_handleCheckVerified', () => {
   });
 });
 
-// 账号切换端到端回归：复现 /tmp/opencode/repro-verify-path-cross-account.mjs
+// 账号切换端到端回归：
 // （A 脏遗留 + 持久化基线=A → 登录未验证 B → 验证完成 → 拉取必须强制生效）。
-describe('账号切换验证邮箱路径（C1 回归）', () => {
+describe('账号切换验证邮箱路径（回归）', () => {
   afterEach(() => {
     delete globalThis.fetch;
     delete globalThis.items;
@@ -1718,10 +1718,10 @@ describe('_updateSyncUI conflict state', () => {
   it('prefers the conflict status over a transient downloading state', async () => {
     const fb = setup();
     const { promise, resolve } = deferred();
-    // The dequeue guard reads storage first (spec §7.3 step 3): it needs a
+    // The dequeue guard reads storage first: it needs a
     // readable store that still holds this page's signed-in auth record. The
     // baseline account is this one: the empty document that ends the GET is
-    // adopted (stage 4 S3: with none it would be the import ask).
+    // adopted (with another baseline account it would be the import ask).
     globalThis.chrome = createMockChromeStorage({ lithium_auth: authRecord(), lithium_sync: syncRecord({ baseUid: authRecord().uid }) });
     installGlobalsStore();
     await fb._loadAuth();
@@ -1760,8 +1760,8 @@ describe('_updateSyncUI conflict state', () => {
     expect(hintEl().classList.contains('hidden')).toBe(true);
   });
 
-  // Stage 4 Task 2 (A2-7): the import ask has its own status line, hint and pill
-  // label; the pill follows the hint's visibility rule (Task 1 review ruling).
+  // The import ask has its own status line, hint and pill
+  // label; the pill follows the hint's visibility rule.
   const pillEl = () => document.getElementById('sync-pending-pill');
   const pillLabel = () => document.getElementById('sync-pending-pill-label');
   it.each([

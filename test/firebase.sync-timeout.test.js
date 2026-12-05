@@ -3,7 +3,7 @@ import { loadFirebaseModule } from './helpers/loadFirebaseModule.js';
 import { jsonResponse, hangingFetchResponse } from './helpers/mockFetch.js';
 import { setupSignedInFirebase, firestoreGetRoute, firestorePatchRoute } from './helpers/setupSignedInFirebase.js';
 
-// Spec §7.6: every cloud request is bounded by a 20s timeout that covers the
+// Every cloud request is bounded by a 20s timeout that covers the
 // body read too, and a timeout always surfaces as a `network` error.
 
 const TIMEOUT_MS = 20000;

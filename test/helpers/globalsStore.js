@@ -1,17 +1,18 @@
-// A LithiumStore double for firebase.js unit tests (stage 2 Tasks 11, 13). In these tests the app's
+// A LithiumStore double for firebase.js unit tests. In these tests the app's
 // mirror globals (items, customEngines, selectedEngineId, clocks, mainGridColumns) ARE the local
 // state: tests edit them directly, as a page's committed edits would. The double exposes exactly
 // what firebase.js uses over them:
 //  - snapshot(): { fields, cid, anc, pristine (store.pristine, default false), editTs (store.editTs) } of the
-//    globals now (a test sets store.pristine for a record of defaults never edited, D7); the cid is their
-//    content, so a test that changes the globals makes the state dirty (cid vs syncedCid, Task 13)
-//    and, between a pull's snapshot and its landing, gets local-changed (D10). `anc` is the chain
-//    of the cids snapshot() has shown, newest first (stage 3b Task 3: an in-flight hit needs the
+//    globals now (a test sets store.pristine for a record of defaults never edited); the cid is their
+//    content, so a test that changes the globals makes the state dirty (cid vs syncedCid)
+//    and, between a pull's snapshot and its landing, gets local-changed (a landing that is not the
+//    user's own choice only goes ahead when the cid still equals the expected one). `anc` is the chain
+//    of the cids snapshot() has shown, newest first (an in-flight hit needs the
 //    upload's cidAtStart among the record's ancestors), plus the last synced cid when not among
-//    them: every edit descends from the synced record (the B2 non-descendant cases run against the
-//    real store). Content changed back to an earlier one moves that cid to the front;
+//    them: every edit descends from the synced record (the non-descendant cases, which compare
+//    content before uploading, run against the real store). Content changed back to an earlier one moves that cid to the front;
 //  - replace(fields, { expectedCid, sessionId, sync, syntheticCloud, quarantine }): like the store
-//    (stage 3a Task 3, D8), sessionId is required (a non-empty string or null; anything else
+//    (the sessionId compare-and-swap), sessionId is required (a non-empty string or null; anything else
 //    throws) and session-changed with nothing written when the stored lithium_auth has another
 //    sessionId; then local-changed when the globals moved, else writes `lithium_data`
 //    ({ cid, fields }) and the sync view in one set to chrome.storage.local and assigns the globals, then calls the page hooks the app's data event
@@ -21,16 +22,16 @@
 //  - readSyncView / updateSync(mutator, { sessionId }): the sync view in storage (updateSync with the
 //    same sessionId CAS as replace), through the store's own mapping
 //    (LithiumMigrate.syncViewFromRead / syncViewWrites): lithium_sync, read below migration level 3
-//    from the v1 baseline keys, the baseline uid and lithium_sync_transit (stage 3b A1-1b), so
+//    from the v1 baseline keys, the baseline uid and lithium_sync_transit, so
 //    baseline seeds of either shape and assertions on lithium_sync see the real shape. As the store,
 //    the result of updateSync's mutator and of replace's `sync` callback merges over the read view
 //    (LithiumMigrate.mergeSyncView: a field left out or undefined keeps its value, only null
 //    clears), and a pending of another session than the stored lithium_auth's is written as null
-//    (LithiumMigrate.withOwnPending; stage 4 B-3, B-6);
+//    (LithiumMigrate.withOwnPending);
 //  - pageId(): a fixed id ('globals-store'), the writer of the double's sync records;
-//  - readConsistent(): the store's I4 read (stage 3b A1-3) over the globals and the stored sync
+//  - readConsistent(): the store's single consistent read (data, sync record and auth together) over the globals and the stored sync
 //    view, lithium_auth and statusPatch.quarantined (quarantine: store.quarantineRecord, null);
-//  - withSyncLock(body, { signal }) (stage 3b A0-5): a pass-through with a grant that never
+//  - withSyncLock(body, { signal }): a pass-through with a grant that never
 //    expires (`syncGrants` lists them; a test may set `invalidated` on one); an aborted signal is
 //    'aborted', `nextSyncLockResults` are returned instead of running the body, in order;
 //  - markSynced(): records the current globals as the synced record (syncedCid = cid), what a
@@ -44,7 +45,7 @@
 // (test/app.commit-entries.test.js, test/characterization/*); test/firebase.sync-download.test.js
 // and test/firebase.cid-dirty.test.js run firebase.js against the real store.
 //
-// Known gaps against the real store (store-s3a-test-gaps.md, store-s3b-minors.md; tests needing these
+// Known gaps against the real store (tests needing these
 // use the real store): no data lock and no sync grant (syncGrant is ignored, never lock-lost / lock-timeout);
 // markCloudReland is accepted and ignored (no quarantine record); no read-only refusal for a
 // later-schema lithium_sync in updateSync / replace (updateAuth does freeze on one);
@@ -102,7 +103,7 @@ function authViewOf(raw) {
 const LEGACY_AUTH_KEYS = ['_fb_refresh', '_fb_uid', '_fb_email_verified', '_fb_email'];
 
 // The store's sessionId argument rule and the sessionId of the stored lithium_auth (null when none).
-// As the store (stage 3b A2-4): a sync view write without the sync task's grant is a TypeError.
+// As the store: a sync view write without the sync task's grant is a TypeError.
 function checkSyncGrant(name, syncGrant) {
   if (!syncGrant || typeof syncGrant !== 'object') {
     throw new TypeError(`LithiumStore.${name}: syncGrant (the sync task's sync lock grant) is required`);
@@ -263,19 +264,19 @@ export function installGlobalsStore() {
         authPresent,
         authSessionId,
         quarantined: store.status().quarantined === true,
-        // As the real store (D7): pristine data is clean too.
+        // As the real store: pristine data is clean too.
         clean: data.pristine === true || (sync.syncedCid !== null && data.cid === sync.syncedCid),
         descends: sync.syncedCid !== null && data.anc.includes(sync.syncedCid),
         baselineValid: authPresent && sync.baseUid === authUid && sync.baseline.kind !== 'unknown',
         sessionOk: (sessionId) => sessionId === authSessionId,
       };
     },
-    // The auth record (stage 3a Task 2): readAuth() is the stored lithium_auth as the store's view
+    // The auth record: readAuth() is the stored lithium_auth as the store's view
     // (the double has no cache: it reads the storage double's data directly). updateAuth follows the
     // store's rules that firebase.js relies on: CAS on the sessionId (session-changed, nothing
     // written), equal content apart from seq / writer is 'unchanged' (nothing written), a sign-out
     // or a uid change flags the baseline Unknown and clears pending in the same set (a sign-out also
-    // clears hold and inflight; stage 3b A1-4, stage 4 B-4), a same-uid new session clears a stored
+    // clears hold and inflight), a same-uid new session clears a stored
     // pending only, unless the stored lithium_data or lithium_sync has a newer schema (frozen: the
     // auth record only), a sign-out then removes the legacy auth keys. `nextAuthResults`:
     // results the next calls return instead of writing, in order (a test of firebase.js's mapping

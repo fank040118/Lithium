@@ -1,4 +1,4 @@
-// Seeded pseudo-random numbers for reproducible test interleavings (spec §10.3 "随机交错").
+// Seeded pseudo-random numbers for reproducible test interleavings (randomized interleaving tests).
 // seededRandom(seed) is a raw mulberry32 stream in [0, 1); createRng(seed) wraps one with the
 // helpers a randomized test needs. A string seed is hashed, so any printed seed can be re-run.
 

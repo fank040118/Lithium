@@ -2,10 +2,12 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import { seedStoreRecords } from './helpers/seedStoreRecords.js';
 import * as S from './characterization/support.js';
 
-// Stage 3b Task 3 (addendum A3-1 … A3-4b, S3): D5c judged on the I4 read of an upload, and the
+// The adoption rule (another page's sync record is adopted only when no pending, hold or quarantine
+// exists, the baseline is valid and the record descends from the synced one) judged on the upload's
+// in-lock re-read right before its payload, and the
 // persisted in-flight list lithium_sync.inflight = null | [{ uid, payloadHash, cidAtStart }] (at most
 // three, appended before each PATCH, recognition only). Pages of one profile against the cloud double
-// and the real broker, fake clock. Unit-level cases of the I4 block run against the globals store
+// and the real broker, fake clock. Unit-level cases of the in-lock re-read run against the globals store
 // double in test/firebase.d5c-i4.test.js.
 vi.setConfig({ testTimeout: 30000 });
 
@@ -23,15 +25,15 @@ const opsSince = (world, n) => world.cloud.requests.slice(n).map((r) => r.op).fi
 
 afterEach(() => S.assertWorldsClean());
 
-// Stage 3b A1-5: refresh() reports a changed sync view, which the page adopts lock-free
-// (_afterSyncEvent, S2). The D5c cases hold that adoption back so only the in-lock D5c can adopt.
+// refresh() reports a changed sync view, which the page adopts lock-free (_afterSyncEvent). The
+// adoption-rule cases hold that adoption back so only the in-lock adoption can happen.
 const REFRESH_DATA_ONLY = `(async () => {
   const real = _afterSyncEvent;
   _afterSyncEvent = async () => {};
   try { await LithiumStore.refresh(); } finally { _afterSyncEvent = real; }
 })()`;
 
-// Stage 3b A4-3: every page schedules an upload for dirty data, whoever wrote it, so page B would
+// Every page schedules an upload for dirty data, whoever wrote it, so page B would
 // upload (and recognise) page A's edit on its own. The cross-page cases below hold B back until the
 // step they test, so that the recognition happens there.
 const HOLD_SCHEDULING = 'globalThis.__realSchedule = scheduleSyncToCloud; scheduleSyncToCloud = () => {};';
@@ -73,7 +75,7 @@ function holdPatches(world) {
   return { held, restore: () => { world.cloud.fetch = orig; } };
 }
 
-describe('the persisted in-flight list (A3-2b): recognition across a rejection', () => {
+describe('the persisted in-flight list: recognition across a rejection', () => {
   it('a PATCH that timed out and landed is recognised after the next PATCH is rejected', async () => {
     const { world, pages: [a] } = await signedInPages(1);
     await editTimingOut(world, a, 'l1', 'FromA');
@@ -165,7 +167,7 @@ describe('the persisted in-flight list (A3-2b): recognition across a rejection',
   });
 });
 
-describe('the in-flight list never blocks an upload (A3-2b items 2, N-1, N-2)', () => {
+describe('the in-flight list never blocks an upload', () => {
   it('an unresolved inflight adds no GET', async () => {
     const { world, pages: [a] } = await signedInPages(1);
     await editTimingOut(world, a, 'l1', 'Lost', { apply: false });
@@ -255,10 +257,10 @@ describe('the in-flight list never blocks an upload (A3-2b items 2, N-1, N-2)', 
   });
 });
 
-describe('D5c on the I4 read (A3-1)', () => {
-  // B misses A's sync events and its lock-free adoption is held back (S2 suppressed), so only the
-  // in-lock D5c can take A's upload baseline.
-  it('page B adopts page A\'s upload baseline via D5c instead of a recovery pull', async () => {
+describe('the adoption rule on the in-lock re-read', () => {
+  // B misses A's sync events and its lock-free adoption is held back, so only the
+  // in-lock adoption can take A's upload baseline.
+  it('page B adopts page A\'s upload baseline through the adoption rule instead of a recovery pull', async () => {
     const { world, pages: [a, b] } = await signedInPages(2);
     world.storage.dropEvents(b.id, 1000);
     await S.runSettled(world, a, editItem('l1', { name: 'FromA' }));
@@ -279,7 +281,7 @@ describe('D5c on the I4 read (A3-1)', () => {
   });
 });
 
-describe('clear points of the persisted list (A3-4b)', () => {
+describe('clear points of the persisted list', () => {
   it('a landing clears the persisted inflight, so a later identical cloud is compared instead of matched', async () => {
     const { world, pages: [a] } = await signedInPages(1);
     await editTimingOut(world, a, 'l1', 'Mine', { apply: false });
@@ -302,7 +304,7 @@ describe('clear points of the persisted list (A3-4b)', () => {
     expect(r.outcome).toBe('conflict');
   });
 
-  // Review m5: the landing-after defence on the real store's ancestry (nextAnc), not the globals
+  // The landing-after defence on the real store's ancestry (nextAnc), not the globals
   // double. The entry is put back after the landing cleared it ("left in storage"): its cidAtStart
   // is still on the chain, but the synced cid sits after it, so it never hits.
   it('an entry older than the last landing never hits, though its cid is still on the real chain', async () => {

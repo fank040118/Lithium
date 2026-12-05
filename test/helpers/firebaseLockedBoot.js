@@ -11,7 +11,7 @@ import { createInProcessLockClient } from './inProcessLockClient.js';
 import { seedStoreRecords } from './seedStoreRecords.js';
 import { installUiMocks } from './uiMocks.js';
 
-// Stage 3b: firebase.js against the REAL store with the in-process lock double (real queues for the
+// firebase.js against the REAL store with the in-process lock double (real queues for the
 // sync and data locks, on real timers), signed in as TEST_UID, and a recording Firestore double.
 // Used by the sync lock and re-landing tests. Call disposeLockedBoot() in afterEach.
 
@@ -68,7 +68,7 @@ export function disposeLockedBoot() {
 
 // Signed in as TEST_UID with a Known baseline; the real store over `seed` (default: a dirty edit of
 // LOCAL_ITEMS on a synced parent). `acquires` records every lock request ({ lock, holderId }).
-// `onToken`: runs (awaited) inside the next token refresh (the upload's token await, I4).
+// `onToken`: runs (awaited) inside the next token refresh (the upload's token await, where the upload re-reads the state it decided on).
 // `beforeLoad({ lockClient, storage })`: runs (awaited) before the store's load, e.g. to hold the data
 // lock so the load ends with lock-timeout (pendingInit).
 export async function bootLocked({ seed, baseline = SEED_UPDATE_TIME, lockOptions = {}, onToken = null, beforeLoad = null } = {}) {

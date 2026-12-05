@@ -356,7 +356,7 @@ describe('runtimeDouble', () => {
     expect(() => port.postMessage({})).toThrow(/disconnected/i);
   });
 
-  it('a throwing port listener is isolated: the others still run and flush resolves (I6)', async () => {
+  it('a throwing port listener is isolated: the others still run and flush resolves', async () => {
     const { clock, runtime, accepted } = setup();
     const port = runtime.pageApi('p1').connect({ name: 'x' });
     await clock.flush();
@@ -375,7 +375,7 @@ describe('runtimeDouble', () => {
     ]);
   });
 
-  it('delayMessages(dir, Infinity) never delivers on that lane, nor anything queued behind it (I4)', async () => {
+  it('delayMessages(dir, Infinity) never delivers on that lane, nor anything queued behind it', async () => {
     const { clock, runtime, accepted } = setup();
     const port = runtime.pageApi('p1').connect({ name: 'x' });
     await clock.flush();

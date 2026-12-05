@@ -5,7 +5,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { seedStoreRecords, defaultFields, storedFields } from './seedStoreRecords.js';
 
-// Ruling F11: the seed must be a record the store loads on its 'ok' row.
+// The seed must be a record the store loads on its 'ok' row.
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const records = () => {
   const context = vm.createContext({ console, crypto: globalThis.crypto });
@@ -33,7 +33,7 @@ describe('seedStoreRecords', () => {
     expect(b.lithium_sync).toMatchObject({ syncedCid: b.lithium_data.cid, baseline: { kind: 'unknown' }, baseUid: null });
   });
 
-  it('sync: fields of the lithium_sync record over the other options (stage 3b A1-6)', () => {
+  it('sync: fields of the lithium_sync record over the other options', () => {
     const entry = { uid: 'u', payloadHash: 'h', cidAtStart: 'c' };
     const seed = seedStoreRecords({}, { syncedCid: 'p', baseUid: 'u', sync: { inflight: [entry], seq: 7 } });
     expect(records().isValidSyncRecord(seed.lithium_sync)).toBe(true);

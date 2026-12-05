@@ -52,7 +52,7 @@ describe('world', () => {
     // Init's own writes must be attributed to the repo script that made them (vm filename).
     const writes = world.storage.writes.filter((w) => w.area === 'local' && w.op === 'set');
     expect(writes.length).toBeGreaterThan(0);
-    // The store's first-load write (stage 2: lithium_data; firebase.js no longer writes rev keys).
+    // The store's first-load write (lithium_data; firebase.js no longer writes rev keys).
     const first = writes.find((w) => w.keys.includes('lithium_data'));
     expect(first).toBeDefined();
     expect(first.file).toMatch(/^store(-[\w]+)?\.js$/);
@@ -261,7 +261,7 @@ const PORT_AND_GET = `
   globalThis.doGet = () => chrome.storage.local.get('k').then((r) => log.push('get:' + r.k));
 `;
 
-describe('world: frozen pages settle nothing until thaw (spec §10.1, C1)', () => {
+describe('world: frozen pages settle nothing until thaw', () => {
   for (const [order, expected] of [
     [['storage-resolve', 'port-disconnect'], ['get:1', 'disconnect']],
     [['port-disconnect', 'storage-resolve'], ['disconnect', 'get:1']],
@@ -317,7 +317,7 @@ describe('world: frozen pages settle nothing until thaw (spec §10.1, C1)', () =
   });
 });
 
-describe('world: dead contexts run no more code (I1)', () => {
+describe('world: dead contexts run no more code', () => {
   it("a killed background's in-flight await chain does not write storage.session", async () => {
     const world = createWorld();
     world.startBackground({ source: `
@@ -360,7 +360,7 @@ describe('world: dead contexts run no more code (I1)', () => {
   });
 });
 
-describe('world: background start can be blocked (I4)', () => {
+describe('world: background start can be blocked', () => {
   const SRC = 'chrome.runtime.onConnect.addListener((p) => p.postMessage("hi"));';
   const CONNECT = "globalThis.got = []; globalThis.port = chrome.runtime.connect({ name: 'p' }); port.onMessage.addListener((m) => got.push(m));";
 
@@ -393,7 +393,7 @@ describe('world: background start can be blocked (I4)', () => {
   });
 });
 
-describe('world: WebCrypto is clock-tracked (I5)', () => {
+describe('world: WebCrypto is clock-tracked', () => {
   it('flush waits for a digest -> storage.set chain', async () => {
     const world = createWorld();
     const page = await world.openPage({ scripts: [] });
@@ -415,7 +415,7 @@ describe('world: WebCrypto is clock-tracked (I5)', () => {
     expect(page.run('done')).toBe(1);
   });
 
-  it('the background has crypto and the service-worker globals stage 2 needs', async () => {
+  it('the background has crypto and the service-worker globals the lock broker needs', async () => {
     const world = createWorld();
     const ctx = world.startBackground({ source: `
       globalThis.kinds = [typeof URL, typeof TextEncoder, typeof TextDecoder, typeof AbortController,
@@ -428,7 +428,7 @@ describe('world: WebCrypto is clock-tracked (I5)', () => {
   });
 });
 
-describe('world: one error policy (I6)', () => {
+describe('world: one error policy', () => {
   it('storage listener, port listener and timer errors all reach world.errors; flush still resolves', async () => {
     const world = createWorld();
     world.startBackground({ source: "chrome.runtime.onConnect.addListener((p) => { p.onMessage.addListener(() => { throw new Error('bg-port'); }); });" });
@@ -454,7 +454,7 @@ describe('world: one error policy (I6)', () => {
   });
 });
 
-describe('world: seedable randomness (m3)', () => {
+describe('world: seedable randomness', () => {
   it('the same seed gives the same Math.random / randomUUID per context; no seed stays real', async () => {
     const draw = async (seed) => {
       const world = createWorld({ seed });

@@ -3,7 +3,7 @@ import { createMockChromeStorage } from './mockChromeStorage.js';
 import { createInProcessLockClient } from './inProcessLockClient.js';
 import { loadStoreModule } from './loadStoreModule.js';
 
-// Shared setup of the stage-2 store write tests (Task 8): the store with the v2 loader on a mock
+// Shared setup of the store write tests: the store with the v2 loader on a mock
 // storage whose `set` / `remove` calls are observable spies, and an in-process lock client whose
 // acquire calls are recorded.
 
@@ -15,7 +15,7 @@ export const record = (over = {}) => ({
   writer: 'p', grant: { instanceId: 'i', grantId: 'i:1' }, fields: { ...defaults(), items: [link()] }, ...over,
 });
 
-// The lithium_migration marker of a store at the current migration level (stage 3b: 3), so a valid
+// The lithium_migration marker of a store at the current migration level (3), so a valid
 // record loads on the 'ok' row with zero writes (below the level it completes lithium_auth and
 // lithium_sync first).
 export const LEVEL = Object.freeze({ from: 'v1', to: 3, at: 1 });
@@ -26,10 +26,10 @@ export function atLevel(initial) {
   return 'lithium_data' in initial && !('lithium_migration' in initial) ? { lithium_migration: LEVEL, ...initial } : initial;
 }
 
-// A storage.onChanged double for the mock storage (Task 9): writes through the mock's set / remove
+// A storage.onChanged double for the mock storage: writes through the mock's set / remove
 // announce their changes to the listeners (areaName 'local'), after the write committed and before
 // its promise resolves to the caller; `fire(changes, areaName)` delivers a hand-made batch.
-// `sameValue`: 'chrome' drops unchanged keys from a batch, 'firefox' keeps them (T2).
+// `sameValue`: 'chrome' drops unchanged keys from a batch, 'firefox' keeps them, like the two browsers.
 function attachChangeHub(local, { sameValue = 'chrome' } = {}) {
   // storage.onChanged (every area) and storage.local.onChanged (local only), counted apart so a
   // test can tell how many listeners the store registered.

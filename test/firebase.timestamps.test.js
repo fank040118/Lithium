@@ -38,7 +38,7 @@ describe('_rfc3339ToMs', () => {
 });
 
 describe('sync timestamp persistence', () => {
-  // Stage 2 ruling F8: the baseline is read through the store's sync view (here the globals store
+  // The baseline is read through the store's sync view (here the globals store
   // double over the same mock storage, which maps the keys with the store's own LithiumMigrate).
   it('_loadCloudBaseline reads the raw updateTime and its ms through the sync view', async () => {
     const raw = '2023-11-14T22:13:20.123456Z';
@@ -52,7 +52,7 @@ describe('sync timestamp persistence', () => {
     expect(fb._getCloudBaseline().lastCloudTs).toBe(Date.parse('2023-11-14T22:13:20.123Z'));
   });
 
-  // Ruling F9: a ms-only (pre-1.0.5) baseline or a transit flagged baselineInvalid is Unknown in the
+  // A ms-only (pre-1.0.5) baseline or a transit flagged baselineInvalid is Unknown in the
   // store's view; firebase.js only reads the kind.
   it.each([
     ['a ms-only baseline', { _fb_cloud_sync_ts: 1600000000000 }],
