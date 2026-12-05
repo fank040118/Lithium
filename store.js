@@ -607,6 +607,20 @@
     }
   }
 
+  // Whether the page `pageId` of this profile is open now, as the lock broker sees its port (a
+  // closed or reloaded page has dropped it): true / false, or null when that cannot be told (a
+  // client without the query, no port, no answer in time, an error). Never rejects.
+  async function pageLive(pageId) {
+    try {
+      const client = getLockClient();
+      if (typeof client.queryPage !== 'function') return null;
+      const live = await client.queryPage(pageId);
+      return typeof live === 'boolean' ? live : null;
+    } catch {
+      return null;
+    }
+  }
+
   // ---- context ------------------------------------------------------------------
   //
   // What the store's parts share (Task 11c): the state, the storage area, the lock client, the
@@ -660,6 +674,7 @@
     // This page's id, fresh for every page load: the writer of its records and the initiator of a
     // pending it writes.
     pageId: () => PAGE_ID,
+    pageLive,
     readAuth: storeAuth.readAuth,
     updateAuth: storeAuth.updateAuth,
     isOwnCid,

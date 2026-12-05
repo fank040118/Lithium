@@ -434,3 +434,22 @@ describe('background lock broker: protocol, FIFO and lock order', () => {
     expect(a.grantFor('r2')).not.toBeNull();
   });
 });
+
+describe('page-query: whether a page has its port open', () => {
+  it('answers live for a page whose port is open, not for a closed or unknown one', async () => {
+    startWorld();
+    const a = await hello('pa');
+    const b = await hello('pb');
+    const ask = async (reqId, pageId) => {
+      a.send('page-query', { reqId, pageId });
+      await world.clock.flush();
+      return a.inbox.find((m) => m.type === 'page-answer' && m.reqId === reqId);
+    };
+
+    expect(await ask('q1', 'pb')).toEqual({ type: 'page-answer', reqId: 'q1', live: true });
+    expect(await ask('q2', 'nobody')).toEqual({ type: 'page-answer', reqId: 'q2', live: false });
+    b.port.disconnect();
+    await world.clock.flush();
+    expect(await ask('q3', 'pb')).toEqual({ type: 'page-answer', reqId: 'q3', live: false });
+  });
+});

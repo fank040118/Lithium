@@ -66,6 +66,8 @@ const LithiumLockBroker = (() => {
     let retryTimer = null;
     let retryCount = 0;
     const awaitingWelcome = new Set(); // connections that said hello while unavailable
+    // Every open page port (page-query: a page is live while its port is open).
+    const conns = new Set();
     // Acks that extend a data grant and wait for one shared session write (n1).
     let pendingAcks = [];
 
@@ -465,6 +467,15 @@ const LithiumLockBroker = (() => {
       cancel(conn, msg) {
         removeQueued(conn, (entry) => entry.reqId === msg.reqId);
       },
+
+      // Whether a page (by the pageId of its hello) has its port open now. A closed or reloaded
+      // page has dropped its port, and so has one Chrome put in the bfcache. Answered at once, also
+      // while unavailable: it reads only this instance's connections.
+      'page-query'(conn, msg) {
+        if (!isId(msg.reqId) || typeof msg.pageId !== 'string') return;
+        const live = [...conns].some((c) => c.pageId === msg.pageId);
+        post(conn, { type: 'page-answer', reqId: msg.reqId, live });
+      },
     };
 
     function holdsData(conn) {
@@ -496,6 +507,7 @@ const LithiumLockBroker = (() => {
     function onDisconnect(conn) {
       if (conn.closed) return;
       conn.closed = true;
+      conns.delete(conn);
       awaitingWelcome.delete(conn);
       removeQueued(conn, () => true);
       // Not released: the page may not know it is gone (bfcache, frozen) and may still have a write
@@ -518,6 +530,7 @@ const LithiumLockBroker = (() => {
     function onConnect(port) {
       if (!port || port.name !== PORT_NAME) return;
       const conn = { port, pageId: null, grants: new Map(), closed: false };
+      conns.add(conn);
       port.onMessage.addListener((msg) => {
         const type = msg && typeof msg.type === 'string' ? msg.type : null;
         if (!type || !Object.hasOwn(handlers, type)) {

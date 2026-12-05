@@ -14,6 +14,8 @@
 //    only after the write settles.
 //  - A write still in flight when the port drops is reported in the next hello (rule 6, n3), and
 //    `settled` follows when it lands.
+// queryPage(pageId): whether the broker has that page's port open now (page-query / page-answer);
+// null when it cannot say (no welcomed port, the port drops, no answer in time).
 // Degradation (spec 4.4 降级): context invalidated -> 'terminal'; connect failure, no welcome in W,
 // M missing acks in a row (n7) or deny 'unavailable' -> 'unavailable' with backoff reconnects. A
 // wait past waitTimeout is 'lock-timeout' and leaves the state alone (D26). Nothing ever falls back
@@ -26,6 +28,7 @@
 
   const PORT_NAME = 'lithium-lock';
   const LOCKS = ['data', 'sync'];
+  const PAGE_QUERY_TIMEOUT_MS = 1000;
 
   class LockError extends Error {
     constructor(code, message) {
@@ -69,6 +72,8 @@
     const inflight = new Set();
     // guardedWrite calls waiting for the ack of their pre-write heartbeat.
     const waiters = new Set();
+    // queryPage calls waiting for their page-answer: reqId -> { conn, settle }.
+    const pageQueries = new Map();
 
     let hbTimer = null;
     let lastRegularHb = null; // n7 counts misses on the H-periodic heartbeats only, not pre-write ones
@@ -159,6 +164,7 @@
       welcomeTimer = null;
       stopHeartbeats();
       for (const entry of pending) if (entry.sentConn === conn) entry.sentConn = null;
+      for (const q of [...pageQueries.values()]) if (q.conn === conn) q.settle(null);
       invalidateAll(reason);
     }
 
@@ -265,6 +271,11 @@
         case 'grant': onGrant(conn, msg); break;
         case 'ack': onAck(conn, msg); break;
         case 'deny': onDeny(conn, msg); break;
+        case 'page-answer': {
+          const q = pageQueries.get(msg.reqId);
+          if (q && q.conn === conn) q.settle(msg.live === true);
+          break;
+        }
         default: say('unknown message ignored', msg.type);
       }
     }
@@ -668,6 +679,29 @@
       post(conn, { type: 'settled' });
     }
 
+    // ---- page query -----------------------------------------------------------------------------
+
+    // Whether the broker has the port of the page `otherPageId` open now: true / false, or null when
+    // it cannot say (no welcomed port of this page; it opens none for this, the port drops, or no
+    // answer within PAGE_QUERY_TIMEOUT_MS). Never rejects.
+    function queryPage(otherPageId) {
+      const conn = current;
+      if (disposed || !conn || !conn.welcomed || conn.closed) return Promise.resolve(null);
+      reqSeq += 1;
+      const reqId = `page-${reqSeq}`;
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => settle(null), PAGE_QUERY_TIMEOUT_MS);
+        function settle(live) {
+          if (!pageQueries.has(reqId)) return;
+          pageQueries.delete(reqId);
+          clearTimeout(timer);
+          resolve(live);
+        }
+        pageQueries.set(reqId, { conn, settle });
+        post(conn, { type: 'page-query', reqId, pageId: otherPageId });
+      });
+    }
+
     // ---- public ---------------------------------------------------------------------------------
 
     function checkAll() {
@@ -681,6 +715,7 @@
       reconnectTimer = null;
       failPending('aborted');
       closeConnection();
+      for (const q of [...pageQueries.values()]) q.settle(null);
       invalidateAll('disposed');
       setState('idle');
     }
@@ -688,6 +723,7 @@
     return {
       acquire,
       guardedWrite,
+      queryPage,
       state: () => state,
       onStateChange(cb) {
         stateListeners.add(cb);

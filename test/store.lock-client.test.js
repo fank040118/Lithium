@@ -825,3 +825,21 @@ describe('lock order and cancellation', () => {
     await finish(a, 'w3');
   });
 });
+
+describe('queryPage', () => {
+  it('is null without a welcomed port (opens none for it), then the broker\'s answer', async () => {
+    startWorld('query-page');
+    const a = await openClientPage();
+    a.run('client.queryPage("PAGE").then((v) => { R.before = v; });');
+    await flush();
+    expect(result(a, 'before')).toBeNull();
+    expect(get(a, 'T.connects')).toBe(0);
+
+    expect((await acquire(a, 'g', 'sync', 'ha')).status).toBe('granted');
+    a.run('client.queryPage("PAGE").then((v) => { R.self = v; }); client.queryPage("nobody").then((v) => { R.none = v; });');
+    await flush();
+    expect(result(a, 'self')).toBe(true);
+    expect(result(a, 'none')).toBe(false);
+    expect(sent(a, 'page-query').map((m) => m.pageId)).toEqual(['PAGE', 'nobody']);
+  });
+});
